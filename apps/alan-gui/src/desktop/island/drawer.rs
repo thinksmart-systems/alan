@@ -15,6 +15,7 @@ use crate::{
 use nsh_core::prelude::*;
 
 mod project;
+mod streams;
 
 type ColorFn = fn() -> Hsla;
 
@@ -84,13 +85,19 @@ fn activity_line(entry: &AgentEntry, label: Option<&str>) -> String {
     line
 }
 
-fn review_entry(store: Store, key: &str, agent: &str, request_id: Option<&str>) {
-    let found = store.attention().into_iter().find(|att| {
-        att.key == key && att.agent == agent && request_id.is_none_or(|id| att.request.id == id)
-    });
+fn review_entry(
+    store: Store,
+    key: &str,
+    agent: &str,
+    request: Option<&crate::model::PendingRequest>,
+) {
+    let found = store
+        .attention()
+        .into_iter()
+        .find(|att| att.key == key && att.agent == agent && request == Some(&att.request));
     if let Some(att) = found {
         store.desktop.monitor_detail.set(None);
-        store.review_yield(&att);
+        store.review_from_monitor(&att);
     }
 }
 
@@ -145,7 +152,7 @@ fn agent_detail(store: Store, entry: AgentEntry, label: Option<String>) -> impl 
     let primary_action: Option<View> = if entry.state == AgentState::NeedsYou {
         let key = entry.instance_key.clone();
         let agent = entry.agent_path.clone();
-        let request = entry.first_request_id.clone();
+        let request = entry.first_request.clone();
         Some(button_sized(
             "Review",
             Tone::Primary,
@@ -271,13 +278,24 @@ fn render_agent_row(
     store: Store,
     entry: AgentEntry,
     host_label: Option<String>,
-    group_count: usize,
     multiple: bool,
     label: Option<String>,
+    team: Option<streams::Team>,
+    expanded: Signal<Option<(String, String)>>,
 ) -> View {
-    let name = entry.display_title().to_owned();
-    let inset = if entry.parent.is_some() { 16. } else { 8. };
-    let relation = entry.relationship();
+    let name = team
+        .as_ref()
+        .map_or_else(|| entry.display_title().to_owned(), |t| t.title.clone());
+    let inset = if team.is_none() && entry.parent.is_some() {
+        16.
+    } else {
+        8.
+    };
+    let relation = if team.is_some() {
+        "Workstream".into()
+    } else {
+        entry.relationship()
+    };
     let dot_color = status_dot_color(entry.state);
     let activity_line = activity_line(&entry, label.as_deref());
     let key = (entry.instance_key, entry.agent_path);
@@ -374,7 +392,7 @@ fn render_agent_row(
             if entry.state == AgentState::NeedsYou
                 && store.desktop.monitor_filter.get_untracked() != MonitorFilter::External
             {
-                review_entry(store, &key.0, &key.1, entry.first_request_id.as_deref());
+                review_entry(store, &key.0, &key.1, entry.first_request.as_deref());
             } else {
                 store.yield_inspect_open.set(false);
                 store.desktop.monitor_detail.set(Some(key.clone()));
@@ -393,15 +411,18 @@ fn render_agent_row(
                 }
             },
         ));
-    if group_count == 0 {
-        clickable_body
-    } else {
+    if let Some(team) = team {
         column()
             .gap(px(0.))
-            .child(row().h(px(22.)).px(px(8.)).child(
-                section(format!("{}  {group_count}", entry.state.label())).text_color(dot_color),
-            ))
-            .child(clickable_body)
+            .child(
+                row()
+                    .gap(px(0.))
+                    .child(clickable_body.min_w(px(0.)).flex_1())
+                    .child(team.disclosure(store, expanded)),
+            )
+            .child(team.detail(store, expanded))
+    } else {
+        clickable_body
     }
 }
 
@@ -443,6 +464,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
         })
     });
 
+    let expanded = signal(None);
     let visible = computed(move || {
         let entries = all_entries.with(|list| select(list, active_filter.get()));
         let multiple = entries.first().is_some_and(|first| {
@@ -450,9 +472,14 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                 e.instance_key != first.instance_key || e.instance_label != first.instance_label
             })
         });
+        let entries = if active_filter.get() == MonitorFilter::All {
+            streams::project(store, &entries)
+        } else {
+            entries.into_iter().map(|e| (e, None)).collect()
+        };
         let mut rows = Vec::with_capacity(entries.len());
-        for group in entries.chunk_by(|a, b| a.state == b.state) {
-            for (idx, entry) in group.iter().enumerate() {
+        for group in entries.chunk_by(|a, b| a.0.state == b.0.state) {
+            for (idx, (entry, team)) in group.iter().enumerate() {
                 let host_label = host_label_for_instance(store, &entry.instance_key);
                 rows.push((
                     entry.clone(),
@@ -460,6 +487,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                     if idx == 0 { group.len() } else { 0 },
                     multiple,
                     label(entry),
+                    team.clone(),
                 ));
             }
         }
@@ -571,15 +599,31 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                     ))
                     .child(each(
                         move || visible.get(),
-                        |(entry, host_label, count, multiple, label)| {
+                        |(entry, host_label, count, multiple, label, team)| {
                             format!(
-                                "{}:{host_label:?}:{count}:{multiple}:{label:?}",
-                                entry.row_key()
+                                "{}:{host_label:?}:{count}:{multiple}:{label:?}:{:?}",
+                                entry.row_key(),
+                                team.as_ref().map(streams::Team::key)
                             )
                         },
                         move |item, _| {
-                            let (entry, host_label, count, multiple, label) = item.get();
-                            render_agent_row(store, entry, host_label, count, multiple, label)
+                            let (entry, host_label, count, multiple, label, team) = item.get();
+                            let state = entry.state;
+                            let content = render_agent_row(
+                                store, entry, host_label, multiple, label, team, expanded,
+                            );
+                            if count == 0 {
+                                return content;
+                            }
+                            column()
+                                .gap(px(0.))
+                                .child(
+                                    row().h(px(22.)).px(px(8.)).child(
+                                        section(format!("{}  {count}", state.label()))
+                                            .text_color(status_dot_color(state)),
+                                    ),
+                                )
+                                .child(content)
                         },
                     )),
             )
@@ -696,7 +740,10 @@ mod tests {
             let rows = super::super::order::entries(store);
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].instance_key, "remote");
-            assert_eq!(rows[0].first_request_id.as_deref(), Some("other-id"));
+            assert_eq!(
+                rows[0].first_request.as_ref().map(|r| r.id.as_str()),
+                Some("other-id")
+            );
             store.desktop.scope.set(MachineScope::All);
             assert_eq!(super::super::order::entries(store).len(), 2);
         });
@@ -720,7 +767,7 @@ mod tests {
             evidence: Default::default(),
             delegation: None,
             pending_requests: 0,
-            first_request_id: None,
+            first_request: None,
             paused_queue_count: 0,
             queue_paused: false,
             preview: preview.into(),

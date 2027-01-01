@@ -487,7 +487,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{AgentPhase, Instance, Store};
     use crate::{
         agent_bridge::tests::mock_live_instance,
@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(i.agent_phase(false), Some(AgentPhase::Error));
     }
 
-    fn root_with_waiting_children(boot: &str) -> crate::state::Instance {
+    pub(crate) fn root_with_waiting_children(boot: &str) -> crate::state::Instance {
         use crate::client::Peer;
         use crate::model::{Activity, PendingRequest, ProcessNode};
         let mut inst = crate::agent_bridge::tests::mock_live_instance(boot, "/agent/8", "/agent/8");

@@ -227,7 +227,7 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                                 .any(|r| r.identity() == a.identity() && r.request == a.request)
                         }) {
                             store.desktop.monitor_detail.set(None);
-                            store.review_yield(&a);
+                            store.review_from_monitor(&a);
                         }
                     },
                 )

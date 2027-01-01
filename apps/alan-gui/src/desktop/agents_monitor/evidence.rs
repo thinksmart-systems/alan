@@ -78,7 +78,8 @@ impl AgentEntry {
             "{}\n{} · activity {:?}\nRequests · {coverage} · {} observed",
             e.reason, e.observation, e.activity, self.pending_requests
         );
-        if let Some(id) = &self.first_request_id {
+        if let Some(request) = &self.first_request {
+            let id = &request.id;
             text.push_str(&format!("\nFirst request · {id}"));
         }
         if let Some((state, rev)) = self.delegation {
