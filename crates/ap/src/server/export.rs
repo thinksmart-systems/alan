@@ -322,8 +322,14 @@ mod tests {
             Err(ErrorCode::RateLimited)
         );
         assert_eq!(a.call(&fs, write(g, 0)).await, Err(ErrorCode::RateLimited));
-        assert!(a.call(&fs, Request::Clunk { fid: g }).await.is_err());
         a.call(&fs, Request::Discard { fid: f }).await.unwrap();
+        // Restored credit does not revive a rejected document. MemFs
+        // reports the original error on write and accepts a clean release.
+        assert_eq!(a.call(&fs, write(g, 0)).await, Err(ErrorCode::BadRequest));
+        assert_eq!(
+            a.call(&fs, Request::Clunk { fid: g }).await,
+            Ok(Response::Clunk)
+        );
         assert_eq!(a.budget.available_permits(), 4);
         assert_eq!(b.budget.available_permits(), 0);
         a.call(&fs, walk(f)).await.unwrap();

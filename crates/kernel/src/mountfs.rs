@@ -389,8 +389,13 @@ impl MountFs {
     async fn target(&self, fid: Fid, required: Option<OpenMode>) -> Result<Target, ErrorCode> {
         let state = self.state.lock().await;
         let entry = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-        if entry.cancel.is_some() {
-            return Err(ErrorCode::BadRequest);
+        if let Some(cancel) = &entry.cancel {
+            // A cancelled open may have allocated a clone before the lost
+            // reply. Its owner can reconcile that same id by reading it, but
+            // cannot reopen, write or commit an uncertain allocation.
+            if required != Some(OpenMode::Read) || !cancel.is_closed() || entry.mode.is_none() {
+                return Err(ErrorCode::BadRequest);
+            }
         }
         if let Some(intent) = required
             && fid != Fid::ROOT
@@ -480,24 +485,22 @@ impl FileServer for MountFs {
             );
             let pending =
                 PendingBinding::new(self.state.clone(), newfid, first.clone(), backing_fid);
-            (path, candidates, Some(pending), Some(backing_fid))
+            (path, candidates, pending, backing_fid)
         };
 
         // Backing awaits run outside the namespace lock. Union fallback retains
         // the same outer reservation/cancellation signal between contributors.
         for (index, resolved) in candidates.into_iter().enumerate() {
             let backing_fid = if index == 0 {
-                previous_fid.ok_or(ErrorCode::Io)?
+                previous_fid
             } else {
                 let backing_fid = Fid::fresh();
                 let mut state = self.state.lock().await;
-                let Some(entry) = state.fids.get_mut(&newfid).filter(|entry| {
-                    entry.cancel.is_some()
-                        && entry
-                            .backing
-                            .as_ref()
-                            .is_some_and(|backing| Some(backing.backing_fid) == previous_fid)
-                }) else {
+                let Some(entry) = state
+                    .fids
+                    .get_mut(&newfid)
+                    .filter(|entry| entry.owns(previous_fid))
+                else {
                     return Err(ErrorCode::BadRequest);
                 };
                 entry.backing = Some(Backing {
@@ -505,27 +508,14 @@ impl FileServer for MountFs {
                     backing_fid,
                     is_dir: false,
                 });
-                if let Some(prev) = pending.as_mut() {
-                    prev.transfer();
-                }
-                pending = Some(PendingBinding::new(
-                    self.state.clone(),
-                    newfid,
-                    resolved.clone(),
-                    backing_fid,
-                ));
-                previous_fid = Some(backing_fid);
+                pending.transfer();
+                pending =
+                    PendingBinding::new(self.state.clone(), newfid, resolved.clone(), backing_fid);
+                previous_fid = backing_fid;
                 backing_fid
             };
-            let Some(walked) = pending
-                .as_ref()
-                .ok_or(ErrorCode::Io)?
-                .wait(&mut cancelled)
-                .await
-            else {
-                if let Some(owner) = pending.as_mut() {
-                    owner.close().await;
-                }
+            let Some(walked) = pending.wait(&mut cancelled).await else {
+                pending.close().await;
                 return Err(ErrorCode::BadRequest);
             };
             if let Ok(Response::Walk { qid }) = walked {
@@ -538,9 +528,7 @@ impl FileServer for MountFs {
                     .is_some_and(|entry| entry.owns(backing_fid))
                 {
                     drop(state);
-                    if let Some(owner) = pending.as_mut() {
-                        owner.close().await;
-                    }
+                    pending.close().await;
                     return Err(ErrorCode::BadRequest);
                 }
                 debug_assert!(newfid != Fid::ROOT && backing_fid != Fid::ROOT);
@@ -558,14 +546,10 @@ impl FileServer for MountFs {
                         cancel: None,
                     },
                 );
-                if let Some(owner) = pending.as_mut() {
-                    owner.transfer();
-                }
+                pending.transfer();
                 return Ok(qid);
             }
-            if let Some(owner) = pending.as_ref() {
-                owner.close_backing().await;
-            }
+            pending.close_backing().await;
         }
 
         // No backing tree resolved this path. Fall through to the synthetic check:
@@ -576,15 +560,11 @@ impl FileServer for MountFs {
         if path.is_empty() || self.is_synthetic_dir(&path) {
             let qid = synthetic_qid(&path, self.ns.generation());
             let mut state = self.state.lock().await;
-            if let Some(previous) = previous_fid {
-                if !state
-                    .fids
-                    .get(&newfid)
-                    .is_some_and(|entry| entry.owns(previous))
-                {
-                    return Err(ErrorCode::BadRequest);
-                }
-            } else if state.fids.contains_key(&newfid) {
+            if !state
+                .fids
+                .get(&newfid)
+                .is_some_and(|entry| entry.owns(previous_fid))
+            {
                 return Err(ErrorCode::BadRequest);
             }
             state.fids.insert(
@@ -597,15 +577,11 @@ impl FileServer for MountFs {
                     cancel: None,
                 },
             );
-            if let Some(pending) = pending.as_mut() {
-                pending.transfer();
-            }
+            pending.transfer();
             return Ok(qid);
         }
 
-        if let Some(mut pending) = pending
-            && !pending.close().await
-        {
+        if !pending.close().await {
             return Err(ErrorCode::BadRequest);
         }
         Err(ErrorCode::NotFound)
@@ -613,7 +589,7 @@ impl FileServer for MountFs {
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
         let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-        let (resolved, private, mut owner) = {
+        let (resolved, private) = {
             let mut state = self.state.lock().await;
             let entry = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
             if entry.cancel.is_some() {
@@ -640,9 +616,10 @@ impl FileServer for MountFs {
             }
             entry.cancel = Some(cancel);
             entry.lease = lease;
-            let owner =
-                PendingBinding::new(self.state.clone(), fid, b.resolved.clone(), b.backing_fid);
-            (b.resolved.clone(), b.backing_fid, owner)
+            // The caller already owns this walked fid. Keep its lease until
+            // the owner releases it, including when the open reply is lost.
+            entry.mode = Some(mode);
+            (b.resolved.clone(), b.backing_fid)
         };
         let result = tokio::select! {
             biased;
@@ -656,12 +633,11 @@ impl FileServer for MountFs {
             .filter(|e| e.owns(private))
             .ok_or(ErrorCode::BadRequest)?;
         entry.cancel = None;
-        owner.transfer();
         if let Ok(Response::Open { qid }) = result {
-            entry.mode = Some(mode);
             Ok(qid)
         } else {
             entry.lease = None;
+            entry.mode = None;
             Err(result.err().unwrap_or(ErrorCode::Io))
         }
     }
