@@ -21,7 +21,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 #[cfg(target_os = "macos")]
-const IMAGE: &str = "docker.io/library/rust@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900";
+pub(super) const IMAGE: &str = "docker.io/library/rust@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900";
 
 #[cfg(target_os = "macos")]
 const APPLE_CLI: &str = r#"-R=anchor apple generic and identifier "com.apple.container.cli" and certificate leaf[subject.OU] = "UPBK2H6LZM""#;
