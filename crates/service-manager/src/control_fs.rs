@@ -607,16 +607,16 @@ impl FileServer for ServiceManagerFs {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid == Fid::ROOT {
-            return Ok(());
-        }
-        let state = self
-            .fids
-            .lock()
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        crate::flat_fs::take_control_fid(&self.fids, fid)
             .await
-            .remove(&fid)
-            .ok_or(ErrorCode::NotFound)?;
+            .map(drop)
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let Some(state) = crate::flat_fs::take_control_fid(&self.fids, fid).await? else {
+            return Ok(());
+        };
         if let Some(bytes) = state.document.finish()? {
             self.commit_ctl(&bytes).await?;
         }
@@ -686,7 +686,7 @@ mod tests {
             crate::ConnectionService::in_memory().file_server(),
         ] {
             let fid = Fid::fresh();
-            for mode in ["untouched", "failed", "empty"] {
+            for mode in ["untouched", "failed", "discarded", "empty"] {
                 fs.walk(Fid::ROOT, fid, &["ctl".into()]).await.unwrap();
                 fs.open(fid, OpenMode::Write).await.unwrap();
                 if mode == "failed" {
@@ -696,6 +696,12 @@ mod tests {
                         Err(ErrorCode::BadRequest)
                     );
                     assert_eq!(fs.write(fid, 0, b"{}").await, Err(ErrorCode::BadRequest));
+                }
+                if mode == "discarded" {
+                    fs.write(fid, 0, b"invalid").await.unwrap();
+                    fs.discard(fid).await.unwrap();
+                    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::NotFound));
+                    continue;
                 }
                 if mode == "empty" {
                     assert_eq!(fs.write(fid, 0, b"").await, Ok(0));
@@ -740,6 +746,10 @@ mod tests {
             Err(ErrorCode::BadRequest)
         );
         assert_eq!(fs.clunk(failed).await, Err(ErrorCode::BadRequest));
+        fs.walk(Fid::ROOT, failed, &["ctl".into()]).await.unwrap();
+        fs.open(failed, OpenMode::Write).await.unwrap();
+        fs.write(failed, 0, b"retry root-agent").await.unwrap();
+        fs.discard(failed).await.unwrap();
         assert!(state.lock().await.take_retry_requests().is_empty());
 
         let shell = Shell::new(InProcessTransport::new(fs));

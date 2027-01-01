@@ -124,6 +124,11 @@ impl FileServer for SupervisedFileserver {
         self.timed(self.server().await?.remove(fid)).await
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.stream_fids.lock().await.remove(&fid);
+        self.timed(self.server().await?.discard(fid)).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.stream_fids.lock().await.remove(&fid);
         self.timed(self.server().await?.clunk(fid)).await

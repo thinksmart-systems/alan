@@ -214,6 +214,12 @@ impl FileServerActor for Discovery {
             writable: self.port.is_some() && self.path(fid, &tree)? == "call",
         })
     }
+    fn discard(&mut self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid != Fid::ROOT {
+            self.handles.remove(&fid).ok_or(ErrorCode::NotFound)?;
+        }
+        Ok(())
+    }
     fn clunk(&mut self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
             let h = self.handles.remove(&fid).ok_or(ErrorCode::NotFound)?;
@@ -282,6 +288,11 @@ mod tests {
         assert_eq!(actor.write(fid, 1, b"!"), Err(ErrorCode::BadRequest));
         assert_eq!(actor.write(fid, 2, b" "), Err(ErrorCode::BadRequest));
         assert_eq!(actor.clunk(fid), Err(ErrorCode::BadRequest));
+        assert_eq!(actor.clunk(fid), Err(ErrorCode::NotFound));
+        let fid = walked(&mut actor, "call");
+        actor.handles.get_mut(&fid).unwrap().write = Some(Default::default());
+        assert_eq!(actor.write(fid, 0, b"{}"), Ok(2));
+        actor.discard(fid).unwrap();
         assert_eq!(actor.clunk(fid), Err(ErrorCode::NotFound));
     }
 

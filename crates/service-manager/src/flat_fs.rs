@@ -8,6 +8,21 @@ use tokio::sync::Mutex;
 
 const MAX_WRITE_BYTES: usize = 1 << 20;
 
+/// Detach the private open state once. Only the explicit clunk path may publish it.
+pub(crate) async fn take_control_fid<T>(
+    fids: &Mutex<HashMap<Fid, T>>,
+    fid: Fid,
+) -> Result<Option<T>, ErrorCode> {
+    if fid == Fid::ROOT {
+        return Ok(None);
+    }
+    fids.lock()
+        .await
+        .remove(&fid)
+        .map(Some)
+        .ok_or(ErrorCode::NotFound)
+}
+
 #[async_trait]
 pub(crate) trait FlatFileService: Send + Sync {
     fn files(&self) -> &'static [(&'static str, bool)];
@@ -219,16 +234,14 @@ impl FileServer for FlatServiceFs {
         Err(ErrorCode::Unsupported)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        take_control_fid(&self.fids, fid).await.map(drop)
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid == Fid::ROOT {
+        let Some(state) = take_control_fid(&self.fids, fid).await? else {
             return Ok(());
-        }
-        let state = self
-            .fids
-            .lock()
-            .await
-            .remove(&fid)
-            .ok_or(ErrorCode::NotFound)?;
+        };
         if let Node::File(name) = state.node
             && state.mode == Some(OpenMode::Write)
             && let Some(bytes) = state.document.written()

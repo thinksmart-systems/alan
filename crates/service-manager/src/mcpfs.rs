@@ -314,6 +314,9 @@ impl FileServer for McpFileServer {
         self.same(&tree)?;
         Ok(stat)
     }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.actor.discard(fid).await
+    }
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.actor.clunk(fid).await
     }

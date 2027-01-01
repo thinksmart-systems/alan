@@ -128,6 +128,10 @@ async fn bounded_line_reader_and_supervised_proxy_enforce_limits() {
     assert!(*mock.0.lock().unwrap().iter().max().unwrap() <= p.max_payload_chunk);
     let n = p.read(Fid::new(1), 0, 500).await.unwrap().len();
     assert_eq!(n, p.max_payload_chunk);
+
+    // A legacy target accepts clunk, but must never see it as discard.
+    assert_eq!(p.discard(Fid::new(2)).await, Err(ErrorCode::Unsupported));
+    assert_eq!(p.read(Fid::new(2), 0, 64).await, Err(ErrorCode::Io));
 }
 
 #[tokio::test]

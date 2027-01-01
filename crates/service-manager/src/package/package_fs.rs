@@ -611,16 +611,16 @@ impl FileServer for PackageFs {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid == Fid::ROOT {
-            return Ok(());
-        }
-        let state = self
-            .fids
-            .lock()
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        crate::flat_fs::take_control_fid(&self.fids, fid)
             .await
-            .remove(&fid)
-            .ok_or(ErrorCode::NotFound)?;
+            .map(drop)
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let Some(state) = crate::flat_fs::take_control_fid(&self.fids, fid).await? else {
+            return Ok(());
+        };
         if state.node.writable()
             && state.mode == Some(OpenMode::Write)
             && let Ok(Some(write_buf)) = state.document.finish()
