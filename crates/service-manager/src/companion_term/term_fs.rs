@@ -660,7 +660,7 @@ impl FileServer for CompanionTermFs {
         self.ensure_active()?;
         if fid == Fid::ROOT {
             let bytes = self.render_node_bytes(&TermNode::Root).await?;
-            return Ok(slice_bytes(&bytes, offset, count));
+            return Ok(alan_ap::slice_bytes(&bytes, offset, count));
         }
 
         let (node, backing_fid, cached) = {
@@ -696,12 +696,12 @@ impl FileServer for CompanionTermFs {
             {
                 return Err(ErrorCode::NoAccess);
             }
-            return Ok(slice_bytes(&bytes, offset, count));
+            return Ok(alan_ap::slice_bytes(&bytes, offset, count));
         }
 
         let bytes = self.render_node_bytes(&node).await?;
         self.ensure_active()?;
-        let slice = slice_bytes(&bytes, offset, count);
+        let slice = alan_ap::slice_bytes(&bytes, offset, count);
         let mut state = self.state.lock().await;
         if let Some(entry) = state.fids.get_mut(&fid) {
             entry.read_snapshot = Some(bytes);
@@ -823,12 +823,4 @@ impl CompanionTermFs {
         }
         Ok(())
     }
-}
-
-fn slice_bytes(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = start.saturating_add(count as usize).min(bytes.len());
-    bytes[start..end].to_vec()
 }

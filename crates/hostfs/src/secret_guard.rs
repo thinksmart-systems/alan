@@ -438,12 +438,6 @@ pub(crate) fn validate_name(name: &str) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-pub(crate) fn slice(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

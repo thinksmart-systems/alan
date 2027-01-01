@@ -432,7 +432,11 @@ impl FileServer for EditFs {
             return Ok(stream.read(offset, count).await);
         }
         let state = self.state.lock().await;
-        Ok(slice(state.computed_bytes(&node)?, offset, count))
+        Ok(alan_ap::slice_bytes(
+            &state.computed_bytes(&node)?,
+            offset,
+            count,
+        ))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
@@ -559,10 +563,4 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut h);
     (kind, h.finish())
-}
-
-fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

@@ -542,7 +542,7 @@ impl FileServer for PackageFs {
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         if fid == Fid::ROOT {
             let bytes = self.render_bytes(&Node::Root)?;
-            return Ok(slice_bytes(&bytes, offset, count));
+            return Ok(alan_ap::slice_bytes(&bytes, offset, count));
         }
         let stream_check = {
             let fids = self.fids.lock().await;
@@ -553,7 +553,7 @@ impl FileServer for PackageFs {
             if state.node == Node::Events {
                 None
             } else {
-                Some(slice_bytes(&state.read_buf, offset, count))
+                Some(alan_ap::slice_bytes(&state.read_buf, offset, count))
             }
         };
         if let Some(chunk) = stream_check {
@@ -633,14 +633,6 @@ impl FileServer for PackageFs {
         }
         Ok(())
     }
-}
-
-fn slice_bytes(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = start.saturating_add(count as usize).min(bytes.len());
-    bytes[start..end].to_vec()
 }
 
 fn encode_json_pretty<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ErrorCode> {

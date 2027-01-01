@@ -24,7 +24,6 @@ use namespace::{
     OutputLeaseTable, agent_children_qid, is_agent_output_proc_path,
     is_agent_overlay_reserved_name, is_proc_overlay_name, namespace_agent_qid, proc_child_names,
     read_file_text, read_listing, release_node, resolved_target_of, rollback_created_fid, root_qid,
-    slice,
 };
 use process_event_bridge::{
     agent_event_sink, input_event_sink, io_event_sink, output_event_sink, process_event_sink,
@@ -777,21 +776,23 @@ impl FileServer for AgentRootFs {
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         match self.node(fid).await? {
-            Node::Root => Ok(slice(
-                self.root_listing().await?.join("\n").into_bytes(),
+            Node::Root => Ok(alan_ap::slice_bytes(
+                &self.root_listing().await?.join("\n").into_bytes(),
                 offset,
                 count,
             )),
-            Node::AgentRoot { pid, backing } => Ok(slice(
-                self.agent_listing(&pid, backing)
+            Node::AgentRoot { pid, backing } => Ok(alan_ap::slice_bytes(
+                &self
+                    .agent_listing(&pid, backing)
                     .await?
                     .join("\n")
                     .into_bytes(),
                 offset,
                 count,
             )),
-            Node::AgentChildren { pid } => Ok(slice(
-                self.agent_child_listing(&pid)
+            Node::AgentChildren { pid } => Ok(alan_ap::slice_bytes(
+                &self
+                    .agent_child_listing(&pid)
                     .await?
                     .join("\n")
                     .into_bytes(),

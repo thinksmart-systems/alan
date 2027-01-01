@@ -3,7 +3,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use alan_ap::{ErrorCode, FileKind, Offset};
+use alan_ap::{ErrorCode, FileKind};
 
 /// Parse a single-line UTF-8 control command written to a `ctl` file.
 pub fn parse_single_line_ctl(bytes: &[u8]) -> Result<String, ErrorCode> {
@@ -35,13 +35,7 @@ pub fn encode_pretty_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Err
 }
 
 /// Return the bounded `[offset, offset + count)` slice of `bytes` for an `aP` `read`.
-pub fn slice_bytes(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = start.saturating_add(count as usize).min(bytes.len());
-    bytes[start..end].to_vec()
-}
+pub use alan_ap::slice_bytes;
 
 /// Compute a deterministic `(FileKind, qid.path)` identity pair for a virtual node.
 pub fn node_identity<N: Hash>(kind: FileKind, node: &N) -> (FileKind, u64) {
