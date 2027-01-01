@@ -25,6 +25,6 @@ edits and commands are still authorized when a grant ends.
 ## Impact
 
 Tracks #1828–#1830, #1833, #1837 and #1838 under #1824. Existing Seatbelt
-requirements apply without a new command policy. Search belongs to
-`evolve-alan-development` (#1825, #1831). Non-committing fid release belongs
+requirements apply without a new command policy. Search follows the contract delivered
+by `evolve-alan-development` (#1825, #1831, #1853). Non-committing fid release belongs
 to `harden-ap-file-lifetimes`.

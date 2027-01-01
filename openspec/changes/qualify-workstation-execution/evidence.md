@@ -58,7 +58,7 @@ The earlier candidate was `411ba7d713a3a48a2463c3f1dc3f1304d762db2a`, tree `8945
 | Harness | 46 passed, zero skipped across Golden E2E guards, transport, scorecard and workflow tests. |
 | Eval | Dry-run catalog size 12. Receipt reports zero tasks, zero cost and passed=false. No model score or comparable live baseline. |
 | Earlier integrated Rust suites | At `c8f379da5`, 620 core tests passed with one skipped, and 3,406 service and application tests passed with 16 skipped. The latter includes the Iroh attachment and the revised package protocol fixture. |
-| Coverage by issue | See [file lifetimes](../harden-ap-file-lifetimes/evidence.md), [Host](../align-host-file-access/evidence.md), [search](../evolve-alan-development/search-evidence.md), [Memory](../unify-mounted-memory-recall/evidence.md) and the execution sections above. |
+| Coverage by issue | See [file lifetimes](../harden-ap-file-lifetimes/evidence.md), [Host](../align-host-file-access/evidence.md), [search](search-evidence.md), [Memory](../unify-mounted-memory-recall/evidence.md) and the execution sections above. |
 
 The successful-read vocabulary remains compatible with the legacy fixture. Writers require the revised operation on both ends. A lost commit response cannot be retried automatically. Independent writers outside the filesystem protocol can still race the final replacement. Large memory queries and mount listings may hit their explicit limits.
 
@@ -126,7 +126,7 @@ The broader verify-fast run stopped at a stale source assertion, with 4,966 pass
 
 The independent `just quality` gate passed at this revision. Both clean snapshots identified tree `039cc387522004c34731397bf98b125b3b54ddf2`. All 37 static suites, Clippy for the full workspace and minimal CLI, Rust documentation including private items, standalone CLI build, temporary install, upgrade, uninstall and distribution tests passed. The gate generated a debug distribution for the packaging test and did not publish it. PR checks run on separate merge commits.
 
-The [Host results](../align-host-file-access/evidence.md), [file lifetimes](../harden-ap-file-lifetimes/evidence.md), [search measurements](../evolve-alan-development/search-evidence.md) and [Memory results](../unify-mounted-memory-recall/evidence.md) retain their respective baselines. Coverage of a platform in one of these checks does not qualify other backends.
+The [Host results](../align-host-file-access/evidence.md), [file lifetimes](../harden-ap-file-lifetimes/evidence.md), [search measurements](search-evidence.md) and [Memory results](../unify-mounted-memory-recall/evidence.md) retain their respective baselines. Coverage of a platform in one of these checks does not qualify other backends.
 
 Commit `17ee94d10fbc9af7cc68c6be8cfb097f982e9bf2` has tree `039cc387522004c34731397bf98b125b3b54ddf2`. The only change since `0edfd6da4` was in the Root ownership test. Its direct regression and its Cargo-built test both passed. Against upstream `6551967a6` the local merge-tree check succeeded. The tested tree is still based on `241446052`.
 
@@ -173,5 +173,17 @@ env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor \
 | iOS client | 2 | 133 | 0 |
 
 All three Clippy steps and execution-count checks passed. These counts exclude supplemental invocations, even when a separately verified test is in the default skip set. None of the iOS tests ran on a device. The default workspace included all 14 macOS NFS tests, including the temporary live mount. The complete rerun retained the explicit ASCII and no-color controls. Independent CI, physical device and deployment status must be checked separately.
+
+## Follow-up checks through `3fbc2c38c`
+
+The delivery PR retains the original `17ee94d10` base. Three later commits change the Linux fixture, test workflow and recovery diagnostics only.
+
+- [The first Linux job](https://github.com/thinksmart-systems/alan/actions/runs/53211373447/job/164781210502) submitted a private Git program and inspected Rust tools in one request. The existing policy correctly rejected the sequence. At `97a39f852`, [independent read requests](https://github.com/thinksmart-systems/alan/actions/runs/53214473663/job/164791011360) identified Git, rustc 1.97.0 and Cargo 1.97.0 on the selected backend. The test thread then exhausted its stack. The next fixture separates the asynchronous stages and runs native and Guest qualification in independent jobs with the same verified inputs.
+- [Linux J3](https://github.com/thinksmart-systems/alan/actions/runs/53211373565/job/164780937509) reported a change to the B receipt during cleanup. A regression test demonstrated that this assertion could hide a prior error. The harness now preserves all errors and still checks final writes. [The rerun](https://github.com/thinksmart-systems/alan/actions/runs/53214473661/job/164790999979) passed all ten Linux checks. Only the Mac GUI was outside scope. The first failure remains unexplained.
+- [AlanOS](https://github.com/thinksmart-systems/alan/actions/runs/53211373286/job/164785726033) installed, booted, switched versions and rolled back under QEMU/KVM on merge `817feb986`. This verifies the booted image lifecycle. It leaves the offline Cargo workload inside that system untested.
+- On macOS `97a39f852` and `3fbc2c38c` each passed the full quality gate and all 11 Golden checks. Both CLI copies had digest `a1393a9a5e133f3e33fe25da2be750e47005b9a6807356e619d99f21bcd97f67`. Both Eval rehearsals bound those bytes and ran zero model tasks. Each full Nextest rerun passed 6,715 tests with 40 default skips. All 51 harness tests, five bounded models, strict OpenSpec checks and Linux arm64 cross-Clippy passed.
+- The latter head repeated the 52-document CLI/RPC comparison, 12 GUI client checks and eight offline checks. Initially the temporary empty environment could not resolve a pnpm launcher. Pointing to pnpm 12.29.0 itself passed the targeted control and full repeat. Final recall stayed at 11/18 and correct abstention at 2/6. Two subsequent ABBA rounds gave first usable medians of 111.40 and 139.60 ms for a single cached file and 1,254.84 and 177.05 ms for 2,048 files, in fallback and native order respectively. The 512 KiB plus seven byte check took ten reads and 26 frames in both trials.
+
+Current CI status and outstanding platform evidence are tracked in [#1847](https://github.com/thinksmart-systems/alan/issues/1847).
 
 Operated runtime: macOS arm64 with temporary filesystems, local Seatbelt processes, a real temporary NFS mount, scoped CLI, GUI and TUI fixtures, local loopback services, and isolated Linux containers. No paid provider, release, installed runtime replacement or automatic merge.

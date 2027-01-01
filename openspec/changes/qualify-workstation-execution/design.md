@@ -19,5 +19,5 @@
 `align-host-file-access` owns Host projection and Seatbelt repairs.
 `add-local-vm-workstation-and-browser` owns persistent placement and disk
 lifecycle. `define-alan-os-and-compositor-boundary` owns the OS image base.
-Use the search measurements from `evolve-alan-development` with matching
-inputs. Daily development qualification and Stable promotion remain separate.
+Compare the [search measurements](search-evidence.md) with matching inputs
+from the archived `evolve-alan-development` trial. Daily development qualification and Stable promotion remain separate.

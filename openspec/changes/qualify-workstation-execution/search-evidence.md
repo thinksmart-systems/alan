@@ -1,5 +1,7 @@
 # Search component measurements for #1831
 
+[The supervised development trial](https://github.com/thinksmart-systems/alan/blob/b26e3778f6279f9ccd086b84da9d7bbab63e03d6/openspec/changes/archive/2027-01-02-evolve-alan-development/verification.md) is archived by #1853. These measurements belong to #1847 and supplement its search results under #1831. They introduce no separate search contract.
+
 The comparison baseline `241446052` includes [#1825](https://github.com/thinksmart-systems/alan/pull/1825), merged as `f486cdb31`. The candidate is `213035967`. Both use the same ignored `production_search_fixture` test from `crates/tools/src/namespace_fs_tests/search_cost.rs` on the same macOS arm64 workstation. The fixture calls GrepTool through the Native adapter and the namespace backed by MountFs and HostDirFs. It checks ordered paths, totals, line numbers and truncation. It contains 200 files with 3090 content bytes. The encoded directory occupies 1799 bytes. Only the final file passes the late-case glob.
 
 Each ABBA round uses fresh fixtures. Within one process the first invocation of each case is followed by three repeats. Each first value is the median of two invocations. Each repeated value is the median of six. Values below are milliseconds, rounded. OS caches were not flushed. First invocation is not a cold disk measurement.
