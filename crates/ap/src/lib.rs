@@ -27,7 +27,7 @@ pub use actor::{
     spawn_file_actor,
 };
 
-pub use document::Document;
+pub use document::{Document, FidBuffer};
 pub use server::{
     FileServer, ImportedFileServer, InProcessTransport, OwnedFid, ProcessEvent, ProcessEventSink,
     ProcessEventSource, ProcessInputEventSink, ProcessInputEventSource, ProcessIoEventKind,

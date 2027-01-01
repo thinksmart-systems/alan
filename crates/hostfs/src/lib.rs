@@ -71,7 +71,7 @@ pub(crate) struct HostDirState {
 struct HostFid {
     rel: Vec<String>,
     mode: Option<OpenMode>,
-    listing: Option<Arc<OnceCell<Vec<u8>>>>,
+    listing: Option<Arc<OnceCell<alan_ap::FidBuffer>>>,
     write_identity: Option<HostFileIdentity>,
     document: Document,
     writer: Option<std::fs::File>,
@@ -386,7 +386,7 @@ impl HostDirFs {
             self.policy.check_read(&rel)?;
             let listing = open.and_then(|entry| entry.listing.clone());
             if let Some(bytes) = listing.as_ref().and_then(|cell| cell.get()) {
-                return Ok(alan_ap::slice_bytes(bytes, offset, count));
+                return Ok(bytes.read(offset, count));
             }
             let handle = self.existing_handle(&rel)?;
             if handle.metadata.is_file() && count as usize > MAX_BUFFERED_FILE_BYTES {
@@ -415,11 +415,12 @@ impl HostDirFs {
             let listing = listing.unwrap_or_default();
             let bytes = listing
                 .get_or_try_init(|| async move {
-                    tokio::task::spawn_blocking(move || {
+                    let snapshot = tokio::task::spawn_blocking(move || {
                         directory_listing(handle.file, &rel, &policy)
                     })
                     .await
-                    .map_err(|_| ErrorCode::Io)?
+                    .map_err(|_| ErrorCode::Io)??;
+                    alan_ap::FidBuffer::new(snapshot)
                 })
                 .await?;
             let state = self.live_state()?;
@@ -432,7 +433,7 @@ impl HostDirFs {
             {
                 return Err(ErrorCode::NotFound);
             }
-            return Ok(alan_ap::slice_bytes(bytes, offset, read_count));
+            return Ok(bytes.read(offset, read_count));
         }
         if !handle.metadata.is_file() {
             return Err(ErrorCode::Unsupported);

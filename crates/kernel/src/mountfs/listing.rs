@@ -68,7 +68,7 @@ impl Contributor {
 
 pub(super) struct Listing {
     generation: u32,
-    bytes: Vec<u8>,
+    bytes: alan_ap::FidBuffer,
     sources: Vec<Contributor>,
 }
 
@@ -88,7 +88,7 @@ impl Listing {
         if fs.ns.generation() != self.generation {
             return Err(ErrorCode::NoAccess);
         }
-        Ok(alan_ap::slice_bytes(&self.bytes, offset, count))
+        Ok(self.bytes.read(offset, count))
     }
 }
 
@@ -132,7 +132,7 @@ impl MountFs {
         }
         Ok(Listing {
             generation,
-            bytes,
+            bytes: alan_ap::FidBuffer::new(bytes)?,
             sources,
         })
     }
