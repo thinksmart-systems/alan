@@ -159,6 +159,7 @@ async fn two_wrappers_sharing_a_backing_server_do_not_collide_backing_fids() {
 /// A read-only directory server whose root lists a fixed set of file names, so a
 /// union of two of them (with different names) proves listing merge.
 struct DirFs {
+    scans: AtomicUsize,
     entries: Vec<String>,
     fids: tokio::sync::Mutex<HashMap<Fid, bool>>, // fid -> is the root dir
 }
@@ -166,6 +167,7 @@ struct DirFs {
 impl DirFs {
     fn transport(entries: &[&str]) -> InProcessTransport {
         InProcessTransport::new(Arc::new(DirFs {
+            scans: AtomicUsize::new(0),
             entries: entries.iter().map(|s| s.to_string()).collect(),
             fids: tokio::sync::Mutex::new(HashMap::new()),
         }))
@@ -196,6 +198,7 @@ impl FileServer for DirFs {
     }
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         let is_root = *self.fids.lock().await.get(&fid).unwrap_or(&false);
+        if is_root && offset == 0 { self.scans.fetch_add(1, Ordering::SeqCst); }
         let bytes = if is_root {
             self.entries.join("\n").into_bytes()
         } else {
@@ -227,6 +230,7 @@ impl FileServer for DirFs {
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> { self.fids.lock().await.remove(&fid); Ok(()) }
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids.lock().await.remove(&fid);
         Ok(())
@@ -485,4 +489,35 @@ async fn walk_does_not_hold_the_namespace_lock_across_the_backing_walk() {
         .expect("join gated task")
         .expect("gated walk");
     assert_eq!(gated.kind, FileKind::Dir);
+}
+
+#[tokio::test]
+async fn union_pages_scan_once_per_open_and_stop_after_revocation() {
+    let source = Arc::new(DirFs {
+        scans: AtomicUsize::new(0),
+        entries: vec!["first".into(), "same".into()],
+        fids: Default::default(),
+    });
+    let mut ns = Namespace::new();
+    ns.mount("/bin", InProcessTransport::new(source.clone()), Access::ReadOnly);
+    ns.mount("/bin", DirFs::transport(&["same", "last"]), Access::ReadOnly);
+    let fs = MountFs::new(ns);
+    for n in 1..=2 {
+        let fid = Fid::fresh();
+        fs.walk(Fid::ROOT, fid, &["bin".into()]).await.unwrap();
+        fs.open(fid, OpenMode::Read).await.unwrap();
+        let mut data = Vec::new();
+        loop {
+            let part = fs.read(fid, data.len() as u64, 2).await.unwrap();
+            if part.is_empty() { break; }
+            data.extend(part);
+        }
+        assert_eq!(data, b"same\nlast\nfirst");
+        assert_eq!(source.scans.load(Ordering::SeqCst), n);
+        if n == 2 {
+            fs.live_namespace().unmount("/bin");
+            assert_eq!(fs.read(fid, 0, 2).await, Err(ErrorCode::NoAccess));
+        }
+        fs.discard(fid).await.unwrap();
+    }
 }

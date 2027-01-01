@@ -30,6 +30,8 @@ use crate::lease::{ExclusiveLeaseTable, LeaseGuard};
 use crate::namespace::{Namespace, Resolved};
 
 mod binding;
+mod listing;
+use listing::Listing;
 #[cfg(test)]
 #[path = "mountfs/dispatch_tests.rs"]
 mod dispatch_tests;
@@ -55,7 +57,7 @@ enum Target {
     Backing {
         resolved: Resolved,
         backing_fid: Fid,
-        is_dir: bool,
+        listing: Option<Arc<tokio::sync::OnceCell<Listing>>>,
         path: Vec<String>,
     },
     /// A synthetic namespace directory at this path.
@@ -76,6 +78,7 @@ struct Entry {
     /// interrupts it and always abandons the private backing handle.
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     mode: Option<OpenMode>,
+    listing: Option<Arc<tokio::sync::OnceCell<Listing>>>,
 }
 
 impl Entry {
@@ -231,6 +234,7 @@ impl MountFs {
                 backing: None,
                 lease: None,
                 mode: None,
+                listing: None,
                 cancel: None,
             },
         );
@@ -334,55 +338,6 @@ impl MountFs {
             .any(|prefix| prefix.len() > path.len() && prefix[..path.len()] == *path)
     }
 
-    /// Merge a directory listing across every union contributor at `path` plus the
-    /// synthetic mount-point children, deduplicated by name. Each contributor is
-    /// read through its own fresh backing fid (walk → open → read → discard); a
-    /// contributor that does not resolve the path is skipped. Runs without the
-    /// state lock held (it only reads the immutable namespace).
-    async fn merged_dir_listing(&self, path: &[String]) -> Result<Vec<u8>, ErrorCode> {
-        let mut names: Vec<String> = Vec::new();
-        let push = |name: String, names: &mut Vec<String>| {
-            if !name.is_empty() && !names.contains(&name) {
-                names.push(name);
-            }
-        };
-        for cand in self.resolve_candidates(path) {
-            let backing_fid = Fid::fresh();
-            // A contributor that simply lacks this path (NotFound) is skipped; any
-            // other error (Io/RateLimited/NoAccess) is an operational failure and
-            // must surface, not be masked as a partial/empty listing.
-            match cand
-                .call(Request::Walk {
-                    fid: Fid::ROOT,
-                    newfid: backing_fid,
-                    names: cand.rel.clone(),
-                })
-                .await
-            {
-                Ok(Response::Walk { .. }) => {}
-                Err(ErrorCode::NotFound) => continue,
-                Err(e) => return Err(e),
-                Ok(_) => return Err(ErrorCode::Io),
-            }
-            // Read this contributor's listing, discarding on every path.
-            let listing = read_contributor_listing(&cand, backing_fid).await;
-            let _ = cand.call(Request::Discard { fid: backing_fid }).await;
-            let bytes = match listing {
-                Ok(bytes) => bytes,
-                Err(ErrorCode::NotFound) => continue,
-                Err(e) => return Err(e),
-            };
-            let text = String::from_utf8_lossy(&bytes);
-            for line in text.lines() {
-                push(line.to_string(), &mut names);
-            }
-        }
-        for child in self.synthetic_children(path) {
-            push(child, &mut names);
-        }
-        Ok(names.join("\n").into_bytes())
-    }
-
     /// Resolve a fid to its leaf [`Target`] and release the state lock, so a leaf
     /// op forwards to the backing tree **without** holding the namespace lock — a
     /// tail parked on a stream's live edge must not freeze every other operation.
@@ -409,7 +364,7 @@ impl MountFs {
             Some(b) => Target::Backing {
                 resolved: b.resolved.clone(),
                 backing_fid: b.backing_fid,
-                is_dir: b.is_dir,
+                listing: entry.listing.clone(),
                 path: entry.path.clone(),
             },
             None => Target::Synthetic(entry.path.clone()),
@@ -462,6 +417,7 @@ impl FileServer for MountFs {
                         backing: None,
                         lease: None,
                         mode: None,
+                        listing: None,
                         cancel: None,
                     },
                 );
@@ -480,6 +436,7 @@ impl FileServer for MountFs {
                     }),
                     lease: None,
                     mode: None,
+                    listing: None,
                     cancel: Some(cancel),
                 },
             );
@@ -543,6 +500,7 @@ impl FileServer for MountFs {
                         }),
                         lease: None,
                         mode: None,
+                        listing: None,
                         cancel: None,
                     },
                 );
@@ -574,6 +532,7 @@ impl FileServer for MountFs {
                     backing: None,
                     lease: None,
                     mode: None,
+                    listing: None,
                     cancel: None,
                 },
             );
@@ -634,6 +593,12 @@ impl FileServer for MountFs {
             .ok_or(ErrorCode::BadRequest)?;
         entry.cancel = None;
         if let Ok(Response::Open { qid }) = result {
+            if qid.kind == FileKind::Dir
+                && (self.resolve_candidates(&entry.path).len() > 1
+                    || !self.synthetic_children(&entry.path).is_empty())
+            {
+                entry.listing = Some(Arc::default());
+            }
             Ok(qid)
         } else {
             entry.lease = None;
@@ -650,20 +615,12 @@ impl FileServer for MountFs {
             Target::Backing {
                 resolved,
                 backing_fid,
-                is_dir,
+                listing,
                 path,
             } => {
-                // A directory listing must merge every contributor at this prefix
-                // (a union mount such as `/bin`) plus the synthetic mount-point
-                // children (deeper mounts under a broad mount), so neither a union
-                // sibling nor a nested mount is hidden. A single non-union directory
-                // with no mounted descendants, and every file, is forwarded
-                // byte-for-byte.
-                if is_dir {
-                    let is_union = self.ns.resolve_candidates(&join_path(&path)).len() > 1;
-                    if is_union || !self.synthetic_children(&path).is_empty() {
-                        return Ok(slice(self.merged_dir_listing(&path).await?, offset, count));
-                    }
+                if let Some(cache) = listing {
+                    let listing = cache.get_or_try_init(|| self.merge_listing(&path)).await?;
+                    return listing.page(self, offset, count).await;
                 }
                 match resolved
                     .call(Request::Read {
@@ -775,6 +732,7 @@ impl FileServer for MountFs {
                     }),
                     lease: None,
                     mode: None,
+                    listing: None,
                     cancel: Some(cancel),
                 },
             );
@@ -894,46 +852,6 @@ impl MountFs {
         }
         Ok(())
     }
-}
-
-/// Open an already-walked contributor directory fid for read and return its full
-/// listing, propagating the open/read error (the caller discards the fid).
-async fn read_contributor_listing(resolved: &Resolved, fid: Fid) -> Result<Vec<u8>, ErrorCode> {
-    match resolved
-        .call(Request::Open {
-            fid,
-            mode: OpenMode::Read,
-        })
-        .await?
-    {
-        Response::Open { .. } => {}
-        _ => return Err(ErrorCode::Io),
-    }
-    read_all(resolved, fid).await
-}
-
-/// Read a backing node's full contents by looping until a read returns empty
-/// (used to get a whole directory listing before overlaying mount points).
-async fn read_all(resolved: &Resolved, fid: Fid) -> Result<Vec<u8>, ErrorCode> {
-    let mut out = Vec::new();
-    loop {
-        let chunk = match resolved
-            .call(Request::Read {
-                fid,
-                offset: out.len() as u64,
-                count: 4096,
-            })
-            .await?
-        {
-            Response::Read { data } => data,
-            _ => return Err(ErrorCode::Io),
-        };
-        if chunk.is_empty() {
-            break;
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
 }
 
 /// Split an absolute path into its non-empty components. `/` → `[]`.

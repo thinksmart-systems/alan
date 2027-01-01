@@ -20,6 +20,10 @@ use crate::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 /// Maximum newline-delimited aP wire frame accepted by the v1 byte transport.
 pub const MAX_WIRE_FRAME_BYTES: usize = 1 << 20; // 1 MiB
 
+/// Preferred read size for finite byte ranges. Even a JSON array of
+/// three-digit octets fits the wire envelope with space for tags and framing.
+pub const READ_CHUNK_BYTES: u32 = 64 * 1024;
+
 /// Connection-local request tag used to pair responses with concurrent calls.
 pub type WireTag = u64;
 
@@ -170,6 +174,7 @@ pub fn decode_request_frame(frame: &[u8]) -> Result<Request, WireError> {
 }
 
 pub fn decode_tagged_request_frame(frame: &[u8]) -> Result<(WireTag, Request), WireError> {
+    check_frame_size(frame.len())?;
     let frame: WireRequestFrame = serde_json::from_slice(frame)?;
     Ok((frame.tag, frame.request))
 }
@@ -192,6 +197,7 @@ pub fn decode_response_frame(frame: &[u8]) -> Result<Result<Response, ErrorCode>
 pub fn decode_tagged_response_frame(
     frame: &[u8],
 ) -> Result<(WireTag, Result<Response, ErrorCode>), WireError> {
+    check_frame_size(frame.len())?;
     let frame: WireResponseFrame = serde_json::from_slice(frame)?;
     Ok(frame.into_result())
 }
@@ -290,6 +296,7 @@ where
     T: Serialize,
 {
     let mut frame = serde_json::to_vec(value)?;
+    check_frame_size(frame.len().saturating_add(1))?;
     frame.push(b'\n');
     Ok(frame)
 }
@@ -314,11 +321,7 @@ where
         } else {
             available.len()
         };
-        if frame.len().saturating_add(consumed) > MAX_WIRE_FRAME_BYTES {
-            return Err(WireError::FrameTooLarge {
-                max: MAX_WIRE_FRAME_BYTES,
-            });
-        }
+        check_frame_size(frame.len().saturating_add(consumed))?;
         frame.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
 
@@ -326,4 +329,13 @@ where
             return Ok(Some(frame));
         }
     }
+}
+
+fn check_frame_size(len: usize) -> Result<(), WireError> {
+    if len > MAX_WIRE_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge {
+            max: MAX_WIRE_FRAME_BYTES,
+        });
+    }
+    Ok(())
 }

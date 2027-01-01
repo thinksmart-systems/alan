@@ -135,6 +135,10 @@ impl Bindings {
         transport: &InProcessTransport,
         mut request: Request,
     ) -> Result<Response, ErrorCode> {
+        // Cap before asking a service to allocate memory.
+        if let Request::Read { count, .. } = &mut request {
+            *count = (*count).min(super::MAX_WIRE_PAYLOAD_CHUNK_BYTES as u32);
+        }
         match &mut request {
             Request::Create { fid, newfid, .. } | Request::Walk { fid, newfid, .. } => {
                 if *newfid == Fid::ROOT {

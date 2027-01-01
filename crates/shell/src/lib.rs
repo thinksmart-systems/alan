@@ -59,7 +59,7 @@ impl Shell {
 
     async fn read_at(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         match self.fs.call(Request::Read { fid, offset, count }).await? {
-            Response::Read { data } => Ok(data),
+            Response::Read { data } if data.len() <= count as usize => Ok(data),
             _ => Err(ErrorCode::Io),
         }
     }
@@ -112,7 +112,8 @@ impl Shell {
             // lands on the (blocking) live edge.
             let len = self.length(fid).await?;
             while (out.len() as u64) < len {
-                let want = (len - out.len() as u64).min(4096) as u32;
+                let want =
+                    (len - out.len() as u64).min(u64::from(alan_ap::READ_CHUNK_BYTES)) as u32;
                 let chunk = self.read_at(fid, out.len() as u64, want).await?;
                 if chunk.is_empty() {
                     break;
@@ -122,7 +123,9 @@ impl Shell {
         } else {
             // A finite file returns empty at EOF.
             loop {
-                let chunk = self.read_at(fid, out.len() as u64, 4096).await?;
+                let chunk = self
+                    .read_at(fid, out.len() as u64, alan_ap::READ_CHUNK_BYTES)
+                    .await?;
                 if chunk.is_empty() {
                     break;
                 }
@@ -165,15 +168,7 @@ impl Shell {
         if kind != FileKind::Dir {
             return Err(ErrorCode::NotDirectory);
         }
-        self.open(fid, OpenMode::Read).await?;
-        let mut bytes = Vec::new();
-        loop {
-            let chunk = self.read_at(fid, bytes.len() as u64, 4096).await?;
-            if chunk.is_empty() {
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = self.cat_body(fid, kind).await?;
         let text = String::from_utf8(bytes).map_err(|_| ErrorCode::Io)?;
         Ok(text
             .lines()
@@ -199,7 +194,9 @@ impl Shell {
         let mut newline_count = 0usize;
         loop {
             let remaining = max_bytes.saturating_sub(bytes.len());
-            let count = remaining.saturating_add(1).min(4096) as u32;
+            let count = remaining
+                .saturating_add(1)
+                .min(alan_ap::READ_CHUNK_BYTES as usize) as u32;
             let chunk = self
                 .read_at(fid, bytes.len() as u64, count)
                 .await
@@ -804,7 +801,8 @@ impl Tail {
         let length = shell.length(fid).await?;
         let mut bytes = Vec::new();
         while (bytes.len() as u64) < length {
-            let count = (length - bytes.len() as u64).min(4096) as u32;
+            let count =
+                (length - bytes.len() as u64).min(u64::from(alan_ap::READ_CHUNK_BYTES)) as u32;
             let chunk = shell.read_at(fid, bytes.len() as u64, count).await?;
             if chunk.is_empty() {
                 break;

@@ -97,7 +97,8 @@ impl Shell {
             }
             let mut bytes = Vec::new();
             while (bytes.len() as u64) < length {
-                let count = (length - bytes.len() as u64).min(4096) as u32;
+                let count =
+                    (length - bytes.len() as u64).min(u64::from(alan_ap::READ_CHUNK_BYTES)) as u32;
                 let chunk = self
                     .read_at(fid, offset + bytes.len() as u64, count)
                     .await?;
