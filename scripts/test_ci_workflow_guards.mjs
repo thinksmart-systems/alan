@@ -606,6 +606,22 @@ test('Repository Quality Gate jq expression enforces strict boolean change outpu
   );
 });
 
+test('Linux qualification requires a passing process and actual tests in one binary', () => {
+  const check = (output, code = 0) => spawnSync(
+    path.join(repoRoot, 'scripts/require-linux-tests.sh'),
+    ['bash', '-c', 'cat; exit "$1"', 'fixture', String(code)],
+    { input: output, encoding: 'utf8' },
+  );
+  const passed = 'test result: ok. 1 passed; 0 failed; 0 ignored; 5 filtered out\n';
+  assert.equal(check(passed).status, 0);
+  assert.equal(check('test result: ok. 4 passed; 0 failed; 1 ignored;\n').status, 0);
+  assert.notEqual(check('test result: ok. 0 passed; 0 failed; 1 ignored;\n').status, 0);
+  assert.notEqual(check('test result: ok. 0 passed; 0 failed; 0 ignored;\n').status, 0);
+  assert.notEqual(check('').status, 0);
+  assert.notEqual(check(passed + passed).status, 0);
+  assert.notEqual(check(passed, 1).status, 0);
+});
+
 test('Guest inputs bind each release target to the checked out revision and pinned toolchain', (t) => {
   const root = createFixtureRepo(t);
   const revision = git(root, 'rev-parse', 'HEAD');
