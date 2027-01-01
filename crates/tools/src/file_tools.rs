@@ -1,5 +1,4 @@
 use crate::namespace_fs::{MAX_NAMESPACE_READ_BYTES, NamespaceFs, resolve_namespace_path};
-use alan_agent_engine::tools::alan_ap::FileKind;
 use alan_agent_engine::tools::{Tool, ToolContext, ToolResult};
 use alan_agent_protocol::{ContentPart, DiffHunk, DiffLine, ToolResultPresentation};
 use anyhow::{Result, anyhow};
@@ -291,68 +290,42 @@ impl Tool for EditFileTool {
         let new_string = args["new_string"].as_str().unwrap_or("").to_string();
         let replace_all = args["replace_all"].as_bool().unwrap_or(false);
 
-        if let Some(transport) = ctx.namespace().cloned() {
-            let path = match resolve_namespace_path(&ctx.namespace_cwd, Some(requested)) {
-                Ok(path) => path,
-                Err(err) => return Box::pin(async move { Err(err) }),
-            };
-            let ns = NamespaceFs::new(transport);
-            return Box::pin(async move {
-                if old_string.is_empty() {
-                    return Err(anyhow!("old_string must not be empty"));
-                }
-                let stat = ns.stat(&path).await?;
-                if stat.qid.kind != FileKind::File {
-                    return Err(anyhow!("Path '{path}' is not a regular file"));
-                }
-                if !stat.writable {
-                    return Err(anyhow!("Failed to edit '{path}': no access"));
-                }
-                let bytes = ns.read_file_bytes(&path, MAX_NAMESPACE_READ_BYTES).await?;
-                let content = String::from_utf8(bytes)
-                    .map_err(|_| anyhow!("File '{path}' is not valid UTF-8"))?;
-                let (new_content, match_count, presentation) =
-                    apply_edit(&content, &path, &old_string, &new_string, replace_all)?;
-                ns.write_file(&path, new_content.as_bytes()).await?;
-                Ok(json!({
-                    "success": true,
-                    "path": path,
-                    "replacements": match_count,
-                    "presentation": serde_json::to_value(&presentation)?
-                }))
-            });
-        }
-
-        let sandbox = match ctx.sandbox() {
-            Ok(sandbox) => sandbox,
-            Err(err) => return Box::pin(async move { Err(err) }),
-        };
-        let path = match ctx.resolve_path(requested) {
-            Ok(path) => path,
-            Err(err) => return Box::pin(async move { Err(err) }),
-        };
-        let visible_path = ctx.visible_path(&path).to_string_lossy().to_string();
-
+        let requested = requested.to_string();
+        let ctx = ctx.clone();
         Box::pin(async move {
             if old_string.is_empty() {
                 return Err(anyhow!("old_string must not be empty"));
             }
-            let content = sandbox.read_string(&path).await?;
-            let (new_content, match_count, presentation) = apply_edit(
-                &content,
-                &visible_path,
-                &old_string,
-                &new_string,
-                replace_all,
-            )?;
-            sandbox.write(&path, new_content.as_bytes()).await?;
+            let transform = |bytes: &[u8], path: &str| {
+                let content = std::str::from_utf8(bytes)
+                    .map_err(|_| anyhow!("File '{path}' is not valid UTF-8"))?;
+                let (replacement, count, presentation) =
+                    apply_edit(content, path, &old_string, &new_string, replace_all)?;
+                Ok((
+                    replacement,
+                    json!({
+                        "success": true,
+                        "path": path,
+                        "replacements": count,
+                        "presentation": presentation
+                    }),
+                ))
+            };
+            if let Some(transport) = ctx.namespace().cloned() {
+                let path = resolve_namespace_path(&ctx.namespace_cwd, Some(&requested))?;
+                return NamespaceFs::with_observer(transport, ctx.clone())
+                    .edit_file(&path, |bytes| transform(bytes, &path))
+                    .await;
+            }
 
-            Ok(json!({
-                "success": true,
-                "path": visible_path,
-                "replacements": match_count,
-                "presentation": serde_json::to_value(&presentation)?
-            }))
+            let path = ctx.resolve_path(&requested)?;
+            let visible = ctx.visible_path(&path).to_string_lossy().into_owned();
+            ctx.sandbox()?
+                .edit_file(&path, MAX_NAMESPACE_READ_BYTES, |bytes| {
+                    ctx.record_observed_read_path(&visible);
+                    transform(bytes, &visible)
+                })
+                .await
         })
     }
 
@@ -446,6 +419,16 @@ fn apply_edit(
         ));
     }
 
+    let growth = new_string.len().saturating_sub(old_string.len());
+    if content
+        .len()
+        .saturating_add(match_count.saturating_mul(growth))
+        > MAX_NAMESPACE_READ_BYTES
+    {
+        return Err(anyhow!(
+            "Edited file exceeds {MAX_NAMESPACE_READ_BYTES} byte limit"
+        ));
+    }
     let hunks = build_edit_diff_hunks(content, old_string, new_string, replace_all);
     let presentation = ToolResultPresentation::Diff {
         path: visible_path.to_string(),

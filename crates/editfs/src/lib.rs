@@ -393,6 +393,11 @@ impl FileServer for EditFs {
         if mode.is_write() && !is_writable(&node) {
             return Err(ErrorCode::NoAccess);
         }
+        // Only body and tag accept leased document replacement. The address
+        // and control files interpret writes as commands against a revision.
+        if mode == OpenMode::WriteExclusive && matches!(node, Node::Addr | Node::Ctl) {
+            return Err(ErrorCode::Unsupported);
+        }
         let read_write_seed = if matches!(mode, OpenMode::ReadWrite)
             && matches!(node, Node::Body | Node::Tag | Node::Addr)
         {

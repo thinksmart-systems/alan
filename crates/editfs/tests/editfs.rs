@@ -321,3 +321,20 @@ async fn failed_or_discarded_document_does_not_publish_a_valid_prefix() {
     assert_eq!(read_text(&fs, &["body"], Fid::fresh()).await, "original");
     assert_eq!(event_len(&fs, Fid::fresh()).await, before);
 }
+
+#[tokio::test]
+async fn leased_document_replacement_is_limited_to_body_and_tag() {
+    let fs = EditFs::new();
+    for name in ["body", "tag", "ctl", "addr"] {
+        let fid = Fid::fresh();
+        fs.walk(Fid::ROOT, fid, &[name.into()]).await.expect("walk");
+        let opened = fs.open(fid, OpenMode::WriteExclusive).await;
+        if matches!(name, "body" | "tag") {
+            opened.expect("lease document");
+        } else {
+            assert_eq!(opened, Err(ErrorCode::Unsupported));
+        }
+        fs.discard(fid).await.expect("abandon");
+    }
+    assert_eq!(event_len(&fs, Fid::fresh()).await, 0);
+}

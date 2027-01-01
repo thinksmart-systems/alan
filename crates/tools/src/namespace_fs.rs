@@ -207,18 +207,18 @@ impl NamespaceFs {
         max_bytes: usize,
         reject_if_exceeds: bool,
     ) -> std::result::Result<Vec<u8>, ReadCoreError> {
-        let (fid, qid) = self
-            .walk_to(path)
+        let (reader, qid) = OwnedFid::walk(&self.transport, &split_path(path))
             .await
             .map_err(|err| ReadCoreError::Protocol(ReadStage::Walk, err))?;
+        let fid = reader.fid();
         if qid.kind != FileKind::File {
-            self.clunk_quietly(fid).await;
+            let _ = reader.commit().await;
             return Err(ReadCoreError::SpecialFile(qid.kind));
         }
         let stat = match self.stat_fid(fid).await {
             Ok(stat) => stat,
             Err(err) => {
-                self.clunk_quietly(fid).await;
+                let _ = reader.commit().await;
                 return Err(ReadCoreError::Protocol(ReadStage::Stat, err));
             }
         };
@@ -236,11 +236,11 @@ impl NamespaceFs {
         reject_if_exceeds: bool,
     ) -> std::result::Result<Vec<u8>, ReadCoreError> {
         if stat.qid.kind != FileKind::File {
-            self.clunk_quietly(fid).await;
+            let _ = reader.commit().await;
             return Err(ReadCoreError::SpecialFile(stat.qid.kind));
         }
         if reject_if_exceeds && stat.length.saturating_sub(offset) > max_bytes as u64 {
-            self.clunk_quietly(fid).await;
+            let _ = reader.commit().await;
             return Err(ReadCoreError::TooLarge {
                 actual: Some(stat.length),
                 limit: max_bytes,
@@ -253,7 +253,7 @@ impl NamespaceFs {
                 .unwrap_or(usize::MAX)
                 .min(max_bytes);
             let Some(res) = budget.reserve_exact(expected_read) else {
-                self.clunk_quietly(fid).await;
+                let _ = reader.commit().await;
                 return Err(ReadCoreError::BudgetExceeded {
                     limit: budget.limit(),
                 });
@@ -263,7 +263,7 @@ impl NamespaceFs {
             None
         };
         if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
-            self.clunk_quietly(fid).await;
+            let _ = reader.commit().await;
             return Err(ReadCoreError::Protocol(ReadStage::Open, err));
         }
         #[cfg(feature = "codemode")]
@@ -283,7 +283,7 @@ impl NamespaceFs {
             self.read_slice_opened(fid, offset, max_bytes, reject_if_exceeds)
                 .await
         };
-        self.clunk_quietly(fid).await;
+        let _ = reader.commit().await;
         match read_res {
             Ok(bytes) => {
                 self.observe_read(path);
@@ -414,6 +414,52 @@ impl NamespaceFs {
             }
         });
         Ok((entries, truncated))
+    }
+
+    /// Hold the original writer until commit. Reading uses an independent fid,
+    /// so the read sees the current document even on truncating write opens.
+    pub(crate) async fn edit_file<T>(
+        &self,
+        path: &str,
+        edit: impl FnOnce(&[u8]) -> Result<(String, T)>,
+    ) -> Result<T> {
+        let (owner, qid) = OwnedFid::walk(&self.transport, &split_path(path))
+            .await
+            .map_err(|err| anyhow!("Failed to edit '{path}': {err}"))?;
+        let staged = async {
+            ensure_regular_file(path, qid.kind)?;
+            let fid = owner.fid();
+            let stat = self.stat_fid(fid).await?;
+            ensure_regular_file(path, stat.qid.kind)?;
+            if !stat.writable {
+                bail!("Failed to edit '{path}': no access");
+            }
+            let opened = self
+                .open_fid(fid, OpenMode::WriteExclusive)
+                .await
+                .map_err(|err| anyhow!("Failed to acquire edit lease for '{path}': {err}"))?;
+            let bytes = self.read_file_bytes(path, MAX_NAMESPACE_READ_BYTES).await?;
+            let (replacement, result) = edit(&bytes)?;
+            if self.stat_fid(fid).await?.qid != opened {
+                bail!("Edit conflict: '{path}' changed while reading");
+            }
+            owner.write_all(replacement.as_bytes()).await?;
+            Ok(result)
+        }
+        .await;
+        match staged {
+            Ok(result) => {
+                owner
+                    .commit()
+                    .await
+                    .map_err(|err| anyhow!("Failed to publish edit of '{path}': {err}"))?;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = owner.discard().await;
+                Err(err)
+            }
+        }
     }
 
     /// Create or overwrite a regular file over aP, creating missing parent directories.
