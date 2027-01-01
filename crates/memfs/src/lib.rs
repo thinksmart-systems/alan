@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat, VersionTable};
+use alan_ap::{
+    Document, ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat, VersionTable,
+};
 use alan_knowledge::recall::{IndexedDoc, Ranker, SearchHit, format_hits_json};
 use alan_knowledge::{BoundRoot, ContentHash, KnowledgeError, KnowledgeStore, RootAccess};
 use async_trait::async_trait;
@@ -58,9 +60,7 @@ struct MemoryFile {
 struct MemFid {
     node: Node,
     mode: Option<OpenMode>,
-    write_buf: Vec<u8>,
-    wrote: bool,
-    write_failed: bool,
+    document: Document,
     file_generation: Option<u64>,
 }
 
@@ -544,9 +544,7 @@ impl FileServer for MemFs {
             MemFid {
                 node,
                 mode: None,
-                write_buf: Vec::new(),
-                wrote: false,
-                write_failed: false,
+                document: Document::default(),
                 file_generation,
             },
         );
@@ -577,10 +575,10 @@ impl FileServer for MemFs {
         };
         if fid != Fid::ROOT {
             let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-            f.mode = Some(mode);
             if let Some(bytes) = read_write_base {
-                f.write_buf = bytes;
+                f.document = Document::seeded(bytes)?;
             }
+            f.mode = Some(mode);
         }
         Ok(state.qid(&node))
     }
@@ -611,33 +609,13 @@ impl FileServer for MemFs {
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let mut state = self.state.lock().await;
         let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-        if f.write_failed {
-            return Err(ErrorCode::BadRequest);
-        }
         if !f.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         if !matches!(f.node, Node::File(_)) {
             return Err(ErrorCode::Unsupported);
         }
-        let Some(start) = usize::try_from(offset).ok() else {
-            f.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        let Some(end) = start.checked_add(data.len()) else {
-            f.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        if end > MAX_DOC_BYTES {
-            f.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        }
-        if f.write_buf.len() < end {
-            f.write_buf.resize(end, 0);
-        }
-        f.write_buf[start..end].copy_from_slice(data);
-        f.wrote = true;
-        Ok(data.len() as u32)
+        f.document.write(offset, data, MAX_DOC_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -692,9 +670,7 @@ impl FileServer for MemFs {
             MemFid {
                 node,
                 mode: None,
-                write_buf: Vec::new(),
-                wrote: false,
-                write_failed: false,
+                document: Document::default(),
                 file_generation: Some(file_generation),
             },
         );
@@ -730,12 +706,13 @@ impl FileServer for MemFs {
         }
         let mut state = self.state.lock().await;
         let f = state.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
+        // The write already reported its failure. A failed or untouched
+        // document releases cleanly without advancing the checkpoint.
         if let Node::File(name) = f.node
-            && f.wrote
-            && !f.write_failed
+            && let Ok(Some(bytes)) = f.document.finish()
         {
             let generation = f.file_generation.ok_or(ErrorCode::NotFound)?;
-            state.put_existing_file(name, generation, &f.write_buf)?;
+            state.put_existing_file(name, generation, &bytes)?;
         }
         Ok(())
     }
@@ -766,9 +743,7 @@ impl FileServer for ReadOnlyMemFs {
             MemFid {
                 node,
                 mode: None,
-                write_buf: Vec::new(),
-                wrote: false,
-                write_failed: false,
+                document: Document::default(),
                 file_generation: None,
             },
         );

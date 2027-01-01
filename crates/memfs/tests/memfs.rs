@@ -397,3 +397,57 @@ async fn discarded_writes_preserve_created_memory_file_and_its_content() {
     assert_eq!(fs.clunk(fid).await, Err(ErrorCode::NotFound));
     assert_eq!(fs.materialize("notes.md").await.unwrap(), b"original");
 }
+
+#[tokio::test]
+async fn exported_sparse_writes_and_read_write_seeds_share_the_attachment_budget() {
+    use std::sync::Arc;
+    use tokio::io::{BufReader, duplex, split};
+
+    let fs = Arc::new(MemFs::new());
+    create_file(&fs, "notes", Fid::fresh(), b"prior").await;
+    let (client, server) = duplex(4096);
+    let (reader, writer) = split(server);
+    let task = tokio::spawn(alan_ap::export_file_server(
+        fs.clone(),
+        BufReader::new(reader),
+        writer,
+    ));
+    let (reader, writer) = split(client);
+    let remote = alan_ap::ImportedFileServer::new(BufReader::new(reader), writer);
+    let path = ["notes".into()];
+    // Each one-byte sparse write retains a full MiB. Use the real 128 MiB
+    // attachment limit without sending large payloads through the codec.
+    for id in 1..=128 {
+        let fid = Fid::new(id);
+        remote.walk(Fid::ROOT, fid, &path).await.unwrap();
+        remote.open(fid, OpenMode::Write).await.unwrap();
+        remote.write(fid, (1 << 20) - 1, b"x").await.unwrap();
+    }
+    let edit = Fid::new(129);
+    remote.walk(Fid::ROOT, edit, &path).await.unwrap();
+    assert_eq!(
+        remote.open(edit, OpenMode::ReadWrite).await,
+        Err(ErrorCode::RateLimited)
+    );
+    let blocked = Fid::new(130);
+    remote.walk(Fid::ROOT, blocked, &path).await.unwrap();
+    remote.open(blocked, OpenMode::Write).await.unwrap();
+    assert_eq!(
+        remote.write(blocked, 0, b"new").await,
+        Err(ErrorCode::RateLimited)
+    );
+    remote.discard(Fid::new(1)).await.unwrap();
+    assert_eq!(
+        remote.write(blocked, 0, b"retry").await,
+        Err(ErrorCode::BadRequest)
+    );
+    remote.clunk(blocked).await.unwrap();
+    assert_eq!(fs.materialize("notes").await.unwrap(), b"prior");
+    remote.open(edit, OpenMode::ReadWrite).await.unwrap();
+    remote.write(edit, 0, b"new").await.unwrap();
+    remote.clunk(edit).await.unwrap();
+    assert_eq!(fs.materialize("notes").await.unwrap(), b"newor");
+    drop(remote);
+    task.await.unwrap().unwrap();
+    assert_eq!(fs.materialize("notes").await.unwrap(), b"newor");
+}
