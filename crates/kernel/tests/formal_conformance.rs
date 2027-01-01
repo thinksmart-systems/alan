@@ -5,7 +5,7 @@
 //!
 //! Every transition mirrors a Quint action:
 //! - Process lifecycle: `cloneBegin`, `cloneDiscard`, `cloneCommit`, `processExit`
-//! - MountFs lifecycle: `reserve`, `publish`, `cancel`, `release`
+//! - MountFs lifecycle: `reserve`, `complete`, `cancel`, `openOnce`, `release`
 //!
 //! After every single step we assert the Quint safety invariants
 //! (`noRunningLinkedChildAfterParentExit`, `monotonicProcessState`, and
@@ -212,7 +212,7 @@ proptest! {
 enum MountAction {
     Reserve { ofid_idx: usize, create: bool },
     OpenOnce { ofid_idx: usize },
-    Publish { ofid_idx: usize },
+    Complete { ofid_idx: usize },
     Cancel { ofid_idx: usize, via_drop: bool },
     Release { ofid_idx: usize },
 }
@@ -222,7 +222,7 @@ fn mount_action_strategy() -> impl Strategy<Value = MountAction> {
         (0usize..3, any::<bool>())
             .prop_map(|(ofid_idx, create)| MountAction::Reserve { ofid_idx, create }),
         (0usize..3).prop_map(|ofid_idx| MountAction::OpenOnce { ofid_idx }),
-        (0usize..3).prop_map(|ofid_idx| MountAction::Publish { ofid_idx }),
+        (0usize..3).prop_map(|ofid_idx| MountAction::Complete { ofid_idx }),
         (0usize..3, any::<bool>())
             .prop_map(|(ofid_idx, via_drop)| MountAction::Cancel { ofid_idx, via_drop }),
         (0usize..3).prop_map(|ofid_idx| MountAction::Release { ofid_idx }),
@@ -232,7 +232,7 @@ fn mount_action_strategy() -> impl Strategy<Value = MountAction> {
 struct MockBackingState {
     live_fids: BTreeSet<Fid>,
     pending_gates: BTreeMap<Fid, oneshot::Sender<()>>,
-    last_started: Option<Fid>,
+    pause_reply: Option<std::sync::mpsc::Receiver<()>>,
     started_notify: Option<oneshot::Sender<Fid>>,
 }
 
@@ -245,7 +245,7 @@ impl GatedBackingServer {
         let state = Arc::new(Mutex::new(MockBackingState {
             live_fids: BTreeSet::new(),
             pending_gates: BTreeMap::new(),
-            last_started: None,
+            pause_reply: None,
             started_notify: None,
         }));
         (
@@ -269,19 +269,27 @@ impl FileServer for GatedBackingServer {
             });
         }
         let (gate_tx, gate_rx) = oneshot::channel();
-        {
+        let pause_reply = {
             let mut st = self.state.lock().expect("mock backing lock");
             assert!(
                 st.live_fids.insert(newfid),
                 "noLeakedFids violated: duplicate backing fid {newfid:?} allocated"
             );
             st.pending_gates.insert(newfid, gate_tx);
-            st.last_started = Some(newfid);
             if let Some(notify) = st.started_notify.take() {
                 let _ = notify.send(newfid);
             }
+            st.pause_reply.take()
+        };
+        if let Some(resume) = pause_reply {
+            // Only used on a dedicated blocking thread. Yielding here would
+            // re-poll the biased cancellation branch before returning success.
+            resume
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        } else {
+            let _ = gate_rx.await;
         }
-        let _ = gate_rx.await;
         Ok(Qid {
             kind: FileKind::File,
             version: 0,
@@ -289,7 +297,10 @@ impl FileServer for GatedBackingServer {
         })
     }
 
-    async fn open(&self, _fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
+    async fn open(&self, fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
+        if !self.state.lock().unwrap().live_fids.contains(&fid) {
+            return Err(ErrorCode::NotFound);
+        }
         Ok(Qid {
             kind: FileKind::File,
             version: 0,
@@ -392,6 +403,80 @@ async fn wait_until_backing_clunked(backing_state: &Arc<Mutex<MockBackingState>>
     }
 }
 
+async fn mount_fixture() -> (Arc<MountFs>, Arc<Mutex<MockBackingState>>, Fid) {
+    let (server, backing_state) = GatedBackingServer::new();
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/mnt",
+        InProcessTransport::new(Arc::new(server)),
+        Access::ReadWrite,
+    );
+    let mountfs = Arc::new(MountFs::new(ns));
+
+    let parent = Fid::new(4);
+    mountfs
+        .walk(Fid::ROOT, parent, &["mnt".into()])
+        .await
+        .unwrap();
+    (mountfs, backing_state, parent)
+}
+
+#[tokio::test]
+async fn late_reply_after_reuse_preserves_the_replacement() {
+    for create in [false, true] {
+        let (fs, backing, parent) = mount_fixture().await;
+        let outer = Fid::new(1);
+        let (resume, pause) = std::sync::mpsc::channel();
+        let (started, old) = oneshot::channel();
+        {
+            let mut state = backing.lock().unwrap();
+            state.pause_reply = Some(pause);
+            state.started_notify = Some(started);
+        }
+        let worker = fs.clone();
+        let delayed = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                if create {
+                    worker.create(parent, outer, "old", FileKind::File).await
+                } else {
+                    worker.walk(parent, outer, &["old".into()]).await
+                }
+            })
+        });
+        let timeout = std::time::Duration::from_secs(10);
+        let old = tokio::time::timeout(timeout, old).await.unwrap().unwrap();
+        fs.clunk(outer).await.unwrap();
+        let (started, replacement) = oneshot::channel();
+        backing.lock().unwrap().started_notify = Some(started);
+        let worker = fs.clone();
+        let next = tokio::spawn(async move { worker.walk(parent, outer, &["new".into()]).await });
+        let replacement = tokio::time::timeout(timeout, replacement)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(old, replacement);
+
+        resume.send(()).unwrap();
+        assert_eq!(delayed.await.unwrap(), Err(ErrorCode::BadRequest));
+        assert_mountfs_invariants(
+            &BTreeMap::from([(outer, OuterFidState::Reserved(replacement))]),
+            &backing,
+        );
+        backing
+            .lock()
+            .unwrap()
+            .pending_gates
+            .remove(&replacement)
+            .unwrap()
+            .send(())
+            .unwrap();
+        next.await.unwrap().unwrap();
+        fs.open(outer, OpenMode::Read).await.unwrap();
+        fs.clunk(outer).await.unwrap();
+        assert_mountfs_invariants(&BTreeMap::from([(outer, OuterFidState::Free)]), &backing);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -405,17 +490,7 @@ proptest! {
             .expect("tokio current_thread runtime");
 
         rt.block_on(async move {
-            let (server, backing_state) = GatedBackingServer::new();
-            let mut ns = Namespace::new();
-            ns.mount(
-                "/mnt",
-                InProcessTransport::new(Arc::new(server)),
-                Access::ReadWrite,
-            );
-            let mountfs = Arc::new(MountFs::new(ns));
-
-            let parent = Fid::new(4);
-            mountfs.walk(Fid::ROOT, parent, &["mnt".into()]).await.unwrap();
+            let (mountfs, backing_state, parent) = mount_fixture().await;
             let pool = [Fid::new(1), Fid::new(2), Fid::new(3)];
             let mut outer_fids: BTreeMap<Fid, OuterFidState> =
                 pool.into_iter().map(|f| (f, OuterFidState::Free)).collect();
@@ -450,7 +525,7 @@ proptest! {
                         outer_fids.insert(ofid, OuterFidState::Reserved(bfid));
                         in_flight.insert(ofid, handle);
                     }
-                    MountAction::Publish { ofid_idx } => {
+                    MountAction::Complete { ofid_idx } => {
                         let ofid = pool[ofid_idx % pool.len()];
                         let OuterFidState::Reserved(bfid) = outer_fids[&ofid] else {
                             continue;
