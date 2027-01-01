@@ -9,6 +9,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 mod policy;
 mod qid;
+mod replace;
 mod secret_guard;
 
 pub use policy::{
@@ -19,12 +20,11 @@ pub use secret_guard::{MAX_SINGLE_USE_SECRET_READ_BYTES, is_layer2_secret_filena
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::{Read as _, SeekFrom, Write as _};
+use std::io::{Read as _, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
@@ -37,7 +37,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::OnceCell;
 
 const MAX_BUFFERED_FILE_BYTES: usize = 64 * 1024 * 1024;
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostDirAccess {
@@ -608,12 +607,16 @@ impl HostDirFs {
         caller_id: Option<u64>,
         fid: Fid,
     ) -> Result<(), ErrorCode> {
-        let mut state = self.live_state()?;
-        if fid == Fid::ROOT {
-            return Ok(());
-        }
-        let fids = &mut state.fids;
-        let fid_state = fids.remove(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
+        let fid_state = {
+            let mut state = self.live_state()?;
+            if fid == Fid::ROOT {
+                return Ok(());
+            }
+            state
+                .fids
+                .remove(&(caller_id, fid))
+                .ok_or(ErrorCode::NotFound)?
+        };
         if fid_state.wrote && !fid_state.write_failed {
             self.policy.check_write(&fid_state.rel)?;
             debug_assert_ne!(
@@ -622,12 +625,16 @@ impl HostDirFs {
                 "Layer 2 secret path must never commit buffered write on clunk"
             );
             let identity = fid_state.write_identity.ok_or(ErrorCode::BadRequest)?;
-            atomic_replace_file(
-                &self.root_dir,
-                &fid_state.rel,
-                identity,
-                &fid_state.write_buf,
-            )?;
+            let root = self.root_dir.try_clone().map_err(|_| ErrorCode::Io)?;
+            let staged = tokio::task::spawn_blocking(move || {
+                replace::StagedFile::prepare(&root, fid_state.rel, identity, fid_state.write_buf)
+            })
+            .await
+            .map_err(|_| ErrorCode::Io)??;
+            // Revocation and publication share a linearization point. A cancelled
+            // or revoked save only drops its uncommitted staging file.
+            let _live = self.live_state()?;
+            staged.publish(&self.root_dir)?;
         }
         Ok(())
     }
@@ -929,62 +936,6 @@ fn ensure_same_file_identity(
     } else {
         Err(ErrorCode::NoAccess)
     }
-}
-
-fn atomic_replace_file(
-    root_dir: &std::fs::File,
-    rel: &[String],
-    expected_identity: HostFileIdentity,
-    bytes: &[u8],
-) -> Result<(), ErrorCode> {
-    let (parent, name) = open_parent_for_entry(root_dir, rel)?;
-    let existing = openat_file(
-        parent.file.as_raw_fd(),
-        &name,
-        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        0,
-    )?;
-    let existing_metadata = existing.metadata().map_err(|_| ErrorCode::Io)?;
-    if !existing_metadata.is_file() {
-        return Err(ErrorCode::Unsupported);
-    }
-    reject_multiply_linked_file(&existing_metadata)?;
-    ensure_same_file_identity(&existing_metadata, expected_identity)?;
-    let mode = existing_metadata.mode() & 0o7777;
-    drop(existing);
-
-    let (temp_name, mut temp_file) = create_replacement_temp_file(parent.file.as_raw_fd(), mode)?;
-    let write_result = temp_file
-        .set_permissions(std::fs::Permissions::from_mode(mode))
-        .and_then(|_| temp_file.write_all(bytes))
-        .and_then(|_| temp_file.sync_all());
-    if write_result.is_err() {
-        drop(temp_file);
-        let _ = unlink_child(parent.file.as_raw_fd(), &temp_name, 0);
-        return Err(ErrorCode::Io);
-    }
-    drop(temp_file);
-    if let Err(error) = rename_child(parent.file.as_raw_fd(), &temp_name, &name) {
-        let _ = unlink_child(parent.file.as_raw_fd(), &temp_name, 0);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn create_replacement_temp_file(
-    parent_fd: RawFd,
-    mode: u32,
-) -> Result<(String, std::fs::File), ErrorCode> {
-    for _ in 0..16 {
-        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".alan-hostfs-replace-{}-{counter}", std::process::id());
-        match create_child_file_with_mode(parent_fd, &name, mode as libc::mode_t) {
-            Ok(file) => return Ok((name, file)),
-            Err(ErrorCode::BadRequest) => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(ErrorCode::Io)
 }
 
 #[cfg(test)]
