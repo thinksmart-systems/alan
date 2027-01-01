@@ -139,7 +139,17 @@ function exercise(cli, tests, root, inline) {
         assert.equal(provider.decisions, 3, "only one reviewed continuation");
         assert.deepEqual(provider.received, [], "no old request was answered");
         const restarted = lab.boot_id;
+        // A changed binding hides the other question. It must not let a
+        // continuation silently delete that unrelated reference.
+        const after = JSON.parse(fs.readFileSync(file, "utf8"));
+        const resumed = after.filter((p) => p.delivered && !p.pending);
+        assert.equal(resumed.length, 1);
+        const untouched = JSON.parse(pins).filter((p) =>
+          p.target.project_key !== resumed[0].target.project_key);
+        assert.equal(untouched.length, 1);
+        assert.deepEqual(after.filter((p) => p.pending), untouched);
         await verifyResults("continued");
+        assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), untouched);
         return { old, restarted, reviewed: 1, rebound: 1, verified: lab.boot_id };
       }
       const before = lab.cli("ns", "ls", "/agent");
