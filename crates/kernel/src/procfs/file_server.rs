@@ -2,17 +2,13 @@
 
 use std::sync::Arc;
 
+use super::{Exits, Receipt, delivered};
 use super::{Node, ProcFid, ProcFidKey, ProcFs, ProcessInvocation, State, parse_pid};
-use crate::{
-    CANCELLED_EXIT_CODE, ExecSpec, ExitReason, LiveNamespace, Pid, ProcessExit, ProcessWaitRecord,
-    Status,
-};
+use crate::{CANCELLED_EXIT_CODE, ExecSpec, ExitReason, LiveNamespace, Pid, ProcessExit, Status};
 use alan_ap::{
     ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, ProcessEvent, Qid, Stat, Stream,
 };
 use async_trait::async_trait;
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
 
 const MAX_EXEC_SPEC_BYTES: usize = 1 << 16; // 64 KiB
 const MAX_PROCESS_INPUT_BYTES: usize = 1 << 20; // 1 MiB
@@ -203,16 +199,8 @@ impl State {
 }
 
 enum ProcStreamWrite {
-    Output {
-        pid: Pid,
-        io_lock: Arc<Mutex<()>>,
-        stream: Stream,
-        events: Stream,
-    },
-    Exits {
-        exits: Vec<ProcessExit>,
-        tasks_to_abort: Vec<JoinHandle<()>>,
-    },
+    Output(Receipt),
+    Exits(Exits),
 }
 
 #[async_trait]
@@ -366,16 +354,12 @@ impl FileServer for ProcFs {
                     }
                     match data {
                         b"cancel" | b"interrupt" => {
-                            let (exits, tasks_to_abort) = state.apply_exit_locked(
+                            ProcStreamWrite::Exits(state.apply_exit_locked(
                                 pid,
                                 CANCELLED_EXIT_CODE,
                                 ExitReason::Cancelled,
                                 true,
-                            );
-                            ProcStreamWrite::Exits {
-                                exits,
-                                tasks_to_abort,
-                            }
+                            ))
                         }
                         _ => return Err(ErrorCode::BadRequest),
                     }
@@ -395,47 +379,22 @@ impl FileServer for ProcFs {
                     if !has_write_intent {
                         return Err(ErrorCode::NoAccess);
                     }
-                    let stream = state
-                        .outputs
-                        .get(&pid)
-                        .cloned()
-                        .ok_or(ErrorCode::NotFound)?;
-                    let events = state
-                        .io_events
-                        .get(&pid)
-                        .cloned()
-                        .ok_or(ErrorCode::NotFound)?;
-                    let io_lock = state
-                        .io_locks
-                        .entry(pid)
-                        .or_insert_with(|| Arc::new(Mutex::new(())))
-                        .clone();
-                    ProcStreamWrite::Output {
+                    let count = u32::try_from(data.len()).map_err(|_| ErrorCode::BadRequest)?;
+                    ProcStreamWrite::Output(state.commit_io(
                         pid,
-                        io_lock,
-                        stream,
-                        events,
-                    }
+                        ProcessEvent::Output { count },
+                        data,
+                        false,
+                    )?)
                 }
                 _ => return Err(ErrorCode::Unsupported),
             }
         };
         let count = data.len() as u32;
         match stream_write {
-            ProcStreamWrite::Output {
-                pid,
-                io_lock,
-                stream,
-                events,
-            } => {
-                self.commit_io_output(pid, io_lock, stream, events, data, count)
-                    .await;
-            }
-            ProcStreamWrite::Exits {
-                exits,
-                tasks_to_abort,
-            } => {
-                self.finish_exits(exits, tasks_to_abort).await;
+            ProcStreamWrite::Output(receipt) => delivered(receipt).await,
+            ProcStreamWrite::Exits(exits) => {
+                exits.finish().await;
             }
         }
         Ok(count)
@@ -560,32 +519,21 @@ impl FileServer for ProcFs {
                             namespace: process.namespace.clone(),
                             exec: process.exec.clone(),
                         };
-                        let input = Stream::new();
-                        let output = Stream::new();
-                        let io_events = Stream::new();
-                        let wait_stream = Stream::new();
+                        state.inputs.insert(committed, Stream::new());
+                        state.outputs.insert(committed, Stream::new());
+                        state.io_events.insert(committed, Stream::new());
+                        state.wait_streams.insert(committed, Stream::new());
                         if let Some(exit) = immediate_exit {
-                            wait_stream
-                                .append_sync(&ProcessWaitRecord::from_exit(exit).to_json_line());
-                        }
-                        let io_lock = Arc::new(Mutex::new(()));
-                        state.inputs.insert(committed, input);
-                        state.outputs.insert(committed, output.clone());
-                        state.io_events.insert(committed, io_events.clone());
-                        state.wait_streams.insert(committed, wait_stream);
-                        state.io_locks.insert(committed, io_lock.clone());
-                        state.event_history.insert(committed, Vec::new());
-                        let runner_launch = if immediate_exit.is_some() {
-                            None
+                            state.seal_process(exit);
+                            (None, None)
                         } else {
-                            self.runner.clone().map(|runner| {
-                                (runner, io_lock, output, io_events, invocation, self.clone())
-                            })
-                        };
-                        (
-                            Some((committed, immediate_exit.is_some(), runner_launch)),
-                            None,
-                        )
+                            state.observations.entry(committed).or_default().publish(
+                                ProcessEvent::Status {
+                                    status: "running".into(),
+                                },
+                            );
+                            (self.runner.clone().map(|runner| (runner, invocation)), None)
+                        }
                     }
                     Err(_) => {
                         // Reject at commit and discard the fid-private slot — it was
@@ -597,103 +545,72 @@ impl FileServer for ProcFs {
             } else if let Node::Input(pid) = f.node
                 && f.wrote
             {
-                let stream = state.inputs.get(&pid).cloned().ok_or(ErrorCode::NotFound)?;
-                let events = state
-                    .io_events
-                    .get(&pid)
-                    .cloned()
-                    .ok_or(ErrorCode::NotFound)?;
-                let io_lock = state
-                    .io_locks
-                    .entry(pid)
-                    .or_insert_with(|| Arc::new(Mutex::new(())))
-                    .clone();
                 let count = f.write_buf.len() as u32;
                 let mut framed = format!("{}\n", f.write_buf.len()).into_bytes();
                 framed.extend_from_slice(&f.write_buf);
-                (None, Some((pid, io_lock, stream, events, framed, count)))
+                (
+                    None,
+                    state.commit_io(pid, ProcessEvent::Input { count }, &framed, false)?,
+                )
             } else {
                 (None, None)
             }
         };
-        if let Some((pid, io_lock, stream, events, framed, count)) = committed_input {
-            self.commit_io_input(pid, io_lock, stream, events, &framed, count)
-                .await;
-        }
-        if let Some((committed, immediate_exit, runner_launch)) = committed_process {
-            if immediate_exit {
-                self.publish_process_event(
-                    committed,
-                    ProcessEvent::Status {
-                        status: "exited".to_string(),
-                    },
-                )
-                .await;
-            } else {
-                self.publish_process_event(
-                    committed,
-                    ProcessEvent::Status {
-                        status: "running".to_string(),
-                    },
-                )
-                .await;
-                if let Some((runner, io_lock, output, io_events, invocation, events)) =
-                    runner_launch
-                {
-                    let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
-                    let task = tokio::spawn(async move {
-                        let _ = start_rx.await;
-                        let outcome = runner.run(invocation.clone()).await;
-                        if let Some(bytes) = outcome.isolation {
-                            let evidence = Arc::<[u8]>::from(bytes);
-                            let mut state = events.state.lock().await;
-                            state
-                                .table
-                                .record_isolation(invocation.pid, evidence.clone());
-                            if let Some(parent) = invocation.parent {
-                                state.table.record_isolation(parent, evidence);
-                            }
-                        }
-                        if !outcome.output.is_empty() {
-                            let count = outcome.output.len() as u32;
-                            events
-                                .commit_io_output(
-                                    invocation.pid,
-                                    io_lock,
-                                    output,
-                                    io_events,
-                                    &outcome.output,
-                                    count,
-                                )
-                                .await;
-                        }
-                        events
-                            .finalize_exit(
-                                invocation.pid,
-                                outcome.exit_code,
-                                ExitReason::from_exit_code(outcome.exit_code),
-                                false,
-                            )
-                            .await;
-                    });
-                    let should_start = {
-                        let mut state = self.state.lock().await;
-                        if state
-                            .table
-                            .get(committed)
-                            .is_some_and(|process| process.status != Status::Exited)
-                        {
-                            state.runner_tasks.insert(committed, task);
-                            true
-                        } else {
-                            task.abort();
-                            false
-                        }
-                    };
-                    if should_start {
-                        let _ = start_tx.send(());
+        delivered(committed_input).await;
+        if let Some((runner, invocation)) = committed_process {
+            let committed = invocation.pid;
+            let events = self.clone();
+            let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let _ = start_rx.await;
+                let outcome = runner.run(invocation.clone()).await;
+                if let Some(bytes) = outcome.isolation {
+                    let evidence = Arc::<[u8]>::from(bytes);
+                    let mut state = events.state.lock().await;
+                    state
+                        .table
+                        .record_isolation(invocation.pid, evidence.clone());
+                    if let Some(parent) = invocation.parent {
+                        state.table.record_isolation(parent, evidence);
                     }
                 }
+                if !outcome.output.is_empty() {
+                    let count = outcome.output.len() as u32;
+                    let receipt = events.state.lock().await.commit_io(
+                        invocation.pid,
+                        ProcessEvent::Output { count },
+                        &outcome.output,
+                        true,
+                    );
+                    if let Ok(receipt) = receipt {
+                        delivered(receipt).await;
+                    }
+                }
+                events
+                    .finalize_exit(
+                        invocation.pid,
+                        outcome.exit_code,
+                        ExitReason::from_exit_code(outcome.exit_code),
+                        false,
+                    )
+                    .await;
+            });
+            let should_start = {
+                let mut state = self.state.lock().await;
+                if state
+                    .table
+                    .get(committed)
+                    .is_some_and(|process| process.status != Status::Exited)
+                {
+                    state.runner_tasks.insert(committed, task);
+                    true
+                } else {
+                    task.abort();
+                    false
+                }
+            };
+            if should_start {
+                let _ = start_tx.send(());
             }
         }
         Ok(())

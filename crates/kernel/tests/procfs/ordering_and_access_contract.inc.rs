@@ -363,3 +363,109 @@ async fn concurrent_procfs_input_and_output_preserve_exact_cross_stream_order() 
         .collect();
     assert_eq!(io_event_output_lengths, output_chunk_lengths);
 }
+
+#[tokio::test]
+async fn observer_can_write_back_to_same_process_during_replay_and_live_delivery() {
+    struct ReentrantSink {
+        fs: ProcFs,
+        output: Fid,
+        counts: Mutex<Vec<u32>>,
+    }
+    #[async_trait::async_trait]
+    impl ProcessOutputEventSink for ReentrantSink {
+        async fn output_appended(&self, _: &str, count: u32) {
+            self.counts.lock().unwrap().push(count);
+            if count < 3 {
+                self.fs
+                    .write(self.output, 0, &vec![b'x'; count as usize + 1])
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    let fs = proc();
+    let pid = spawn(&fs, Fid::fresh()).await;
+    let output = Fid::fresh();
+    fs.walk(
+        Fid::ROOT,
+        output,
+        &[pid.clone(), "io".into(), "output".into()],
+    )
+    .await
+    .unwrap();
+    fs.open(output, OpenMode::Write).await.unwrap();
+    fs.write(output, 0, b"x").await.unwrap();
+    let sink = Arc::new(ReentrantSink {
+        fs: fs.clone(),
+        output,
+        counts: Mutex::new(vec![]),
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        fs.subscribe_process_output(&pid, sink.clone())
+            .await
+            .unwrap();
+        while sink.counts.lock().unwrap().len() != 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("callbacks must not wait for their own delivery");
+    assert_eq!(*sink.counts.lock().unwrap(), [1, 2, 3]);
+    assert_eq!(
+        read_at(&fs, &[&pid, "io", "output"], Fid::fresh())
+            .await
+            .unwrap(),
+        b"xxxxxx"
+    );
+    let weak = Arc::downgrade(&sink);
+    drop(sink);
+    fs.record_exit(Pid::new(pid.parse().unwrap()), 0).await;
+    tokio::task::yield_now().await;
+    assert!(weak.upgrade().is_none(), "exit releases the observer");
+    assert_eq!(fs.write(output, 0, b"late").await, Err(ErrorCode::NotFound));
+    fs.clunk(output).await.unwrap();
+}
+
+#[tokio::test]
+async fn process_exit_wakes_all_finite_files_and_preserves_terminal_bytes() {
+    let fs = proc();
+    let pid = spawn(&fs, Fid::fresh()).await;
+    let mut tails = Vec::new();
+    for leaf in ["input", "output", "events", "wait"] {
+        let fid = Fid::fresh();
+        let mut path = vec![pid.clone()];
+        if leaf != "wait" {
+            path.push("io".into());
+        }
+        path.push(leaf.into());
+        fs.walk(Fid::ROOT, fid, &path).await.unwrap();
+        fs.open(fid, OpenMode::Read).await.unwrap();
+        let mut tail = Box::pin(fs.read(fid, 0, 4096));
+        tokio::select! {
+            biased;
+            _ = &mut tail => panic!("live stream returned early: {leaf}"),
+            _ = std::future::ready(()) => {}
+        }
+        tails.push((leaf, fid, tail));
+    }
+    fs.record_exit(Pid::new(pid.parse().unwrap()), 42).await;
+    for (leaf, fid, tail) in tails {
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), tail)
+            .await
+            .unwrap()
+            .unwrap();
+        if leaf == "wait" {
+            assert_wait_record(&bytes, pid.parse().unwrap(), 42, "failed");
+        } else {
+            assert!(bytes.is_empty());
+        }
+        assert!(
+            fs.read(fid, bytes.len() as u64, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        fs.clunk(fid).await.unwrap();
+    }
+}
