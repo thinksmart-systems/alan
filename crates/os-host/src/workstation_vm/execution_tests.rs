@@ -223,7 +223,11 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
     wait_for_turn_idle(&mut events, "vm bash execution").await;
     let owner = format!("/agent/{}", vm.root_pid().unwrap().as_u64());
     let path = alan_agent_protocol::CommandIsolation::path_for(&owner).unwrap();
-    let first = json!({"required": "sandbox", "actual": "simulated", "workspace": "persistent VM", "services": []});
+    // Both clients consume this same recording through their /proc readers.
+    let first: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../agent-protocol/tests/fixtures/simulated-vm-command.json"
+    ))
+    .unwrap();
     check_command_observation(&shell, "call-vm-write", 0, &first).await;
     check_command_observation(&shell, "call-vm-bad-cwd", 1, &serde_json::Value::Null).await;
     assert_eq!(

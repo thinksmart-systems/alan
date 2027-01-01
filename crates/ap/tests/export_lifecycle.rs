@@ -40,19 +40,34 @@ impl FileServer for Owner {
         })
     }
     async fn write(&self, fid: Fid, _: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        self.staged.lock().await.get_mut(&fid).unwrap().extend(data);
+        self.staged
+            .lock()
+            .await
+            .get_mut(&fid)
+            .ok_or(ErrorCode::NotFound)?
+            .extend(data);
         Ok(data.len() as u32)
     }
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.submitted.notify_one();
         self.proceed.notified().await;
-        let data = self.staged.lock().await.remove(&fid).unwrap();
+        let data = self
+            .staged
+            .lock()
+            .await
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
         self.commits.lock().await.push(data);
         self.finished.notify_one();
         Ok(())
     }
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let data = self.staged.lock().await.remove(&fid).unwrap();
+        let data = self
+            .staged
+            .lock()
+            .await
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
         self.abandoned.lock().await.push(data);
         self.finished.notify_one();
         Ok(())
@@ -89,13 +104,11 @@ fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 const WIRE: Fid = Fid::new(42);
 const LIMIT: Duration = Duration::from_secs(5);
-async fn stage(client: &dyn FileServer, doc: &[u8]) {
-    client
-        .walk(Fid::ROOT, WIRE, &["submit".into()])
-        .await
-        .unwrap();
-    client.open(WIRE, OpenMode::Write).await.unwrap();
-    client.write(WIRE, 0, doc).await.unwrap();
+async fn stage(client: &dyn FileServer, doc: &[u8]) -> Result<(), ErrorCode> {
+    client.walk(Fid::ROOT, WIRE, &["submit".into()]).await?;
+    client.open(WIRE, OpenMode::Write).await?;
+    assert_eq!(client.write(WIRE, 0, doc).await? as usize, doc.len());
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -108,8 +121,8 @@ async fn tcp_disconnect_and_unix_commit_with_identical_wire_ids_are_independent(
         .unwrap();
     let (a, first) = connect(owner.clone(), (tcp, listener.accept().await.unwrap().0));
     let (b, second) = connect(owner.clone(), tokio::net::UnixStream::pair().unwrap());
-    stage(a.as_ref(), b"{}").await;
-    stage(b.as_ref(), b"[]").await;
+    stage(a.as_ref(), b"{}").await.unwrap();
+    stage(b.as_ref(), b"[]").await.unwrap();
     drop(a);
     timeout(LIMIT, first).await.unwrap().unwrap().unwrap();
     assert_eq!(*owner.abandoned.lock().await, [b"{}"]);
@@ -117,7 +130,7 @@ async fn tcp_disconnect_and_unix_commit_with_identical_wire_ids_are_independent(
     owner.proceed.notify_one();
     b.clunk(WIRE).await.unwrap();
     assert_eq!(b.discard(WIRE).await, Err(ErrorCode::NotFound));
-    stage(b.as_ref(), b"42").await;
+    stage(b.as_ref(), b"42").await.unwrap();
     drop(b);
     timeout(LIMIT, second).await.unwrap().unwrap().unwrap();
     assert_eq!(*owner.commits.lock().await, [b"[]"]);
@@ -130,7 +143,7 @@ async fn aborting_export_settles_a_submitted_commit_once_but_discards_otherwise(
     for submitted in [false, true] {
         let owner = Arc::new(Owner::default());
         let (client, export) = connect(owner.clone(), tokio::io::duplex(4096));
-        stage(client.as_ref(), b"{}").await;
+        stage(client.as_ref(), b"{}").await.unwrap();
         let commit = if submitted {
             let job = tokio::spawn(async move { client.clunk(WIRE).await });
             timeout(LIMIT, owner.submitted.notified()).await.unwrap();
@@ -196,7 +209,7 @@ async fn malformed_frame_after_valid_prefix_releases_the_writer() {
 async fn cancelled_partial_frame_disconnects_even_while_a_mount_retains_the_import() {
     let owner = Arc::new(Owner::default());
     let (client, export) = connect(owner.clone(), tokio::io::duplex(16));
-    stage(client.as_ref(), b"{}").await;
+    stage(client.as_ref(), b"{}").await.unwrap();
 
     // On this single-threaded runtime one poll fills the tiny pipe but cannot
     // fit a complete frame. Cancel before the exporter can drain the prefix.

@@ -258,3 +258,40 @@ fn lost_resume_reply_only_looks_up_the_original_request_and_legacy_hosts_fail_cl
     assert_eq!(received[2]["op"], "resume_session");
     assert_eq!(received[2]["request_id"], received[1]["request_id"]);
 }
+
+#[tokio::test]
+async fn snapshot_reads_the_selected_vm_process_command_for_inspector_rows() {
+    let evidence = include_bytes!(
+        "../../../../crates/agent-protocol/tests/fixtures/simulated-vm-command.json"
+    );
+    let tree = alan_ap::reference::MemFs::with_read_only_tree([
+        (ROOT_PID_PATH.into(), b"8".to_vec()),
+        ("agent/8/machine/tape".into(), Vec::new()),
+        ("agent/9/machine/tape".into(), Vec::new()),
+        ("proc/8/isolation".into(), evidence.to_vec()),
+    ]);
+    let session = Session {
+        shell: Shell::new(InProcessTransport::new(Arc::new(tree))),
+        boot_id: "fixture".into(),
+        runtime_dir: PathBuf::new(),
+    };
+    let agent = session.root_agent().await.unwrap();
+    let snapshot = session.snapshot(&agent).await.unwrap();
+    assert_eq!(
+        snapshot.command.unwrap().rows(),
+        [
+            ("Required", "sandbox".into()),
+            ("Actual", "simulated".into()),
+            ("Workspace", "persistent VM".into()),
+            ("Guest aP", "none".into()),
+        ]
+    );
+    assert!(
+        session
+            .snapshot("/agent/9")
+            .await
+            .unwrap()
+            .command
+            .is_none()
+    );
+}

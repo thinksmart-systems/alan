@@ -2,7 +2,7 @@
 //! may omit the complete set. Distribution builds require it explicitly.
 use std::{env, fs, path::Path};
 
-fn main() {
+fn main() -> Result<(), &'static str> {
     for key in [
         "ALAN_GUEST_MOUNT",
         "ALAN_GUEST_BUSYBOX",
@@ -20,22 +20,22 @@ fn main() {
     let busybox = env::var_os("ALAN_GUEST_BUSYBOX");
     let rust = env::var("ALAN_GUEST_RUST_SHA256").ok();
     if !required && helper.is_none() && busybox.is_none() && rust.is_none() {
-        return;
+        return Ok(());
     }
     let machine = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => 183,
         Ok("x86_64") => 62,
-        _ => panic!("unsupported Guest architecture"),
+        _ => return Err("unsupported Guest architecture"),
     };
-    let helper = helper.expect("a Guest build requires ALAN_GUEST_MOUNT");
+    let helper = helper.ok_or("a Guest build requires ALAN_GUEST_MOUNT")?;
     validate("ALAN_GUEST_MOUNT", Path::new(&helper), machine);
     println!("cargo:rustc-cfg=embedded_guest_mount");
     if linux {
-        let busybox = busybox.expect("a Linux Guest build requires ALAN_GUEST_BUSYBOX");
+        let busybox = busybox.ok_or("a Linux Guest build requires ALAN_GUEST_BUSYBOX")?;
         validate("ALAN_GUEST_BUSYBOX", Path::new(&busybox), machine);
         println!("cargo:rustc-cfg=embedded_busybox");
         if required || rust.is_some() {
-            let hash = rust.expect("a Linux release requires ALAN_GUEST_RUST_SHA256");
+            let hash = rust.ok_or("a Linux release requires ALAN_GUEST_RUST_SHA256")?;
             assert!(
                 hash.len() == 64
                     && hash
@@ -45,6 +45,7 @@ fn main() {
             );
         }
     }
+    Ok(())
 }
 
 fn validate(name: &str, path: &Path, machine: u16) {

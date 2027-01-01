@@ -1,4 +1,3 @@
-
 /// A backing server with one stream file `out` (blocks at the live edge) under a
 /// directory root, used to prove a parked tail does not freeze the namespace.
 struct StreamFs {
@@ -160,21 +159,24 @@ async fn two_wrappers_sharing_a_backing_server_do_not_collide_backing_fids() {
         .unwrap();
 }
 
-/// A read-only directory server whose root lists a fixed set of file names, so a
-/// union of two of them (with different names) proves listing merge.
+/// A directory whose listing can change or be held mid-scan by the test.
 struct DirFs {
     scans: AtomicUsize,
-    entries: Vec<String>,
+    listing: tokio::sync::Mutex<String>,
     fids: tokio::sync::Mutex<HashMap<Fid, bool>>, // fid -> is the root dir
 }
 
 impl DirFs {
-    fn transport(entries: &[&str]) -> InProcessTransport {
-        InProcessTransport::new(Arc::new(DirFs {
+    fn shared(entries: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
             scans: AtomicUsize::new(0),
-            entries: entries.iter().map(|s| s.to_string()).collect(),
-            fids: tokio::sync::Mutex::new(HashMap::new()),
-        }))
+            listing: tokio::sync::Mutex::new(entries.join("\n")),
+            fids: Default::default(),
+        })
+    }
+
+    fn transport(entries: &[&str]) -> InProcessTransport {
+        InProcessTransport::new(Self::shared(entries))
     }
 }
 
@@ -183,7 +185,9 @@ impl FileServer for DirFs {
     async fn walk(&self, _fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
         let (is_root, kind) = match names {
             [] => (true, FileKind::Dir),
-            [n] if self.entries.contains(n) => (false, FileKind::File),
+            [n] if self.listing.lock().await.lines().any(|name| name == n) => {
+                (false, FileKind::File)
+            }
             _ => return Err(ErrorCode::NotFound),
         };
         self.fids.lock().await.insert(newfid, is_root);
@@ -202,15 +206,14 @@ impl FileServer for DirFs {
     }
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
         let is_root = *self.fids.lock().await.get(&fid).unwrap_or(&false);
-        if is_root && offset == 0 { self.scans.fetch_add(1, Ordering::SeqCst); }
-        let bytes = if is_root {
-            self.entries.join("\n").into_bytes()
-        } else {
-            Vec::new()
-        };
-        let start = (offset as usize).min(bytes.len());
-        let end = bytes.len().min(start + count as usize);
-        Ok(bytes[start..end].to_vec())
+        if !is_root {
+            return Ok(Vec::new());
+        }
+        if offset == 0 {
+            self.scans.fetch_add(1, Ordering::SeqCst);
+        }
+        let listing = self.listing.lock().await;
+        Ok(alan_ap::slice_bytes(listing.as_bytes(), offset, count))
     }
     async fn write(&self, _: Fid, _: Offset, _: &[u8]) -> Result<u32, ErrorCode> {
         Err(ErrorCode::Unsupported)
@@ -332,7 +335,9 @@ async fn a_union_listing_surfaces_a_contributor_failure() {
     );
     let fs = MountFs::new(ns);
 
-    fs.walk(Fid::ROOT, Fid::new(1), &["bin".into()]).await.unwrap();
+    fs.walk(Fid::ROOT, Fid::new(1), &["bin".into()])
+        .await
+        .unwrap();
     fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
     assert_eq!(fs.read(Fid::new(1), 0, 4096).await, Err(ErrorCode::Io));
 }
@@ -508,14 +513,18 @@ async fn walk_does_not_hold_the_namespace_lock_across_the_backing_walk() {
 
 #[tokio::test]
 async fn union_pages_scan_once_per_open_and_stop_after_revocation() {
-    let source = Arc::new(DirFs {
-        scans: AtomicUsize::new(0),
-        entries: vec!["first".into(), "same".into()],
-        fids: Default::default(),
-    });
+    let source = DirFs::shared(&["first", "same"]);
     let mut ns = Namespace::new();
-    ns.mount("/bin", InProcessTransport::new(source.clone()), Access::ReadOnly);
-    ns.mount("/bin", DirFs::transport(&["same", "last"]), Access::ReadOnly);
+    ns.mount(
+        "/bin",
+        InProcessTransport::new(source.clone()),
+        Access::ReadOnly,
+    );
+    ns.mount(
+        "/bin",
+        DirFs::transport(&["same", "last"]),
+        Access::ReadOnly,
+    );
     let fs = MountFs::new(ns);
     for n in 1..=2 {
         let fid = Fid::fresh();
@@ -524,7 +533,9 @@ async fn union_pages_scan_once_per_open_and_stop_after_revocation() {
         let mut data = Vec::new();
         loop {
             let part = fs.read(fid, data.len() as u64, 2).await.unwrap();
-            if part.is_empty() { break; }
+            if part.is_empty() {
+                break;
+            }
             data.extend(part);
         }
         assert_eq!(data, b"same\nlast\nfirst");
@@ -535,4 +546,101 @@ async fn union_pages_scan_once_per_open_and_stop_after_revocation() {
         }
         fs.discard(fid).await.unwrap();
     }
+}
+
+async fn open_union(primary: &Arc<DirFs>, lower: &Arc<DirFs>) -> (MountFs, Fid) {
+    let mut ns = Namespace::new();
+    for source in [lower, primary] {
+        ns.mount(
+            "/bin",
+            InProcessTransport::new(source.clone()),
+            Access::ReadOnly,
+        );
+    }
+    let fs = MountFs::new(ns);
+    let fid = Fid::fresh();
+    fs.walk(Fid::ROOT, fid, &["bin".into()]).await.unwrap();
+    fs.open(fid, OpenMode::Read).await.unwrap();
+    (fs, fid)
+}
+
+// Contributor Drop schedules release. The outer directory still owns a
+// separate backing fid on the primary until its caller closes it.
+async fn wait_for_union_release(primary: &DirFs, lower: &DirFs, outer_open: bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let live = primary.fids.lock().await.len();
+            if live == usize::from(outer_open) && lower.fids.lock().await.is_empty() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn large_listing() -> String {
+    // 8,192 distinct, ordinary names and separators occupy 1 MiB minus one.
+    (0..8192)
+        .map(|i| format!("{i:0127}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn check_union_overflow_retry(first: &[&str], mut text: String) {
+    const LIMIT: usize = 1 << 20;
+    let primary = DirFs::shared(first);
+    let lower = DirFs::shared(&[&text]);
+    let (fs, fid) = open_union(&primary, &lower).await;
+    assert_eq!(fs.read(fid, 0, 1).await, Err(ErrorCode::BadRequest));
+    wait_for_union_release(&primary, &lower, true).await;
+
+    // Shortening by one byte puts the listing exactly at the permitted limit.
+    text.pop();
+    *lower.listing.lock().await = text.clone();
+    let expected = [first, &[text.as_str()]].concat().join("\n");
+    assert_eq!(expected.len(), LIMIT);
+    let page = fs.read(fid, 0, LIMIT as u32).await.unwrap();
+    assert!(page == expected.as_bytes());
+    assert!(fs.read(fid, LIMIT as u64, 1).await.unwrap().is_empty());
+    assert_eq!(lower.scans.load(Ordering::SeqCst), 2);
+    fs.clunk(fid).await.unwrap();
+    wait_for_union_release(&primary, &lower, false).await;
+}
+
+#[tokio::test]
+async fn oversized_union_source_rejects_before_splitting_lines_and_allows_retry() {
+    // The final newline is one byte over the source limit but disappears
+    // during merging. This specifically exercises the raw source check.
+    check_union_overflow_retry(&[], format!("{}x\n", large_listing())).await;
+}
+
+#[tokio::test]
+async fn oversized_merged_union_rejects_even_when_sources_fit_and_allows_retry() {
+    check_union_overflow_retry(&["x"], large_listing()).await;
+}
+
+#[tokio::test]
+async fn cancelled_union_scan_releases_sources_and_retries_on_the_same_open() {
+    let primary = DirFs::shared(&["first"]);
+    let lower = DirFs::shared(&["last"]);
+    let (fs, fid) = open_union(&primary, &lower).await;
+    let blocked = lower.listing.lock().await;
+    tokio::select! {
+        result = fs.read(fid, 0, 1) => panic!("unexpected first page: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while lower.scans.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }) => result.unwrap(),
+    }
+    wait_for_union_release(&primary, &lower, true).await;
+    drop(blocked);
+    *primary.listing.lock().await = "new".into();
+    assert_eq!(fs.read(fid, 0, 8).await.unwrap(), b"new\nlast");
+    assert_eq!(primary.scans.load(Ordering::SeqCst), 2);
+    assert_eq!(lower.scans.load(Ordering::SeqCst), 2);
+    fs.discard(fid).await.unwrap();
+    wait_for_union_release(&primary, &lower, false).await;
 }

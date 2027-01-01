@@ -8,10 +8,10 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alan-ap = { path = "../ap" }
+tokio.workspace = true
 fuser = "0.23"
 nix = { version = "0.32", features = ["socket", "user"] }
 rustix = { version = "1.1", features = ["thread"] }

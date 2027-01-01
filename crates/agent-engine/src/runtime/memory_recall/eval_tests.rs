@@ -548,7 +548,10 @@ fn eval_stage1_and_bm25_baseline() {
     let mut stage1_bytes_by_cap = vec![0usize; caps.len()];
     let mut exported = Vec::new();
 
-    println!("\n=== OFFLINE MEMORY ROUTING EVAL (52-file store, 24 cases) ===");
+    println!(
+        "\n=== OFFLINE MEMORY ROUTING EVAL ({} cases) ===",
+        cases.len()
+    );
     for case in &cases {
         let input = vec![ContentPart::text(case.query)];
         let bm25_bundle = build_turn_recall_bundle_for_turn(
