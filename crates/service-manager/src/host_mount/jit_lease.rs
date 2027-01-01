@@ -79,6 +79,12 @@ impl HostMountService {
         let _ = self.catalog.set(Arc::downgrade(catalog));
     }
 
+    fn start_process_events(&self, pid: Pid) {
+        // Retain early records even before the Process opens its first view.
+        self.request_events.stream(Some(pid.as_u64()));
+        self.events.stream(Some(pid.as_u64()));
+    }
+
     /// Register a Process with an explicit [`ProcessLaunchOrigin`].
     pub fn register_process_with_origin(
         &self,
@@ -86,18 +92,16 @@ impl HostMountService {
         namespace: LiveNamespace,
         origin: ProcessLaunchOrigin,
     ) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .processes
-            .insert(
-                pid,
-                ProcessEntry {
-                    namespace,
-                    pinned_guest_services: None,
-                    origin,
-                },
-            );
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.start_process_events(pid);
+        state.processes.insert(
+            pid,
+            ProcessEntry {
+                namespace,
+                pinned_guest_services: None,
+                origin,
+            },
+        );
     }
 
     /// Register a child Process with explicit host-mount delegations and monotonic origin narrowing.
@@ -122,6 +126,7 @@ impl HostMountService {
             .map(|entry| entry.origin)
             .unwrap_or(ProcessLaunchOrigin::ExternalTrigger);
         let origin = ProcessLaunchOrigin::narrow(parent_origin, requested_origin);
+        self.start_process_events(pid);
 
         state.processes.insert(
             pid,

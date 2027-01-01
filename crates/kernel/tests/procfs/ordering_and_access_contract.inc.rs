@@ -519,3 +519,34 @@ async fn old_processes_release_io_on_last_clunk_without_losing_exit_evidence() {
         Err(ErrorCode::NotFound)
     );
 }
+
+#[tokio::test]
+async fn cancelled_replay_drops_pending_sink_and_unblocks_exit() {
+    struct Blocked(Arc<Notify>);
+    #[async_trait::async_trait]
+    impl ProcessEventSink for Blocked {
+        async fn process_event(&self, _: &str, _: ProcessEvent) {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let fs = proc();
+    let pid = spawn(&fs, Fid::fresh()).await;
+    let entered = Arc::new(Notify::new());
+    let sink = Arc::new(Blocked(entered.clone()));
+    let weak = Arc::downgrade(&sink);
+    let mut pending = Box::pin(fs.subscribe_process_events(&pid, sink));
+    tokio::select! {
+        result = &mut pending => panic!("unexpected completed replay {result:?}"),
+        _ = entered.notified() => {}
+    }
+    drop(pending);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fs.record_exit(Pid::new(pid.parse().unwrap()), 12),
+    )
+    .await
+    .expect("cancelled replay held the delivery queue");
+    assert!(weak.upgrade().is_none());
+}
