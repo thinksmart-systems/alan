@@ -202,6 +202,8 @@ impl ProjectStart {
         request["op"] = "start_project".into();
         if let Some((target, _)) = &self.interrupted {
             crate::submissions::recovery::claim(target)?;
+        } else {
+            crate::submissions::recovery::check_capacity()?;
         }
         let response: OpenSessionWireResponse = host.local_query(&request).await?;
         let opened = response.confirmed(&self.boot_id, &self.submission_id)?;

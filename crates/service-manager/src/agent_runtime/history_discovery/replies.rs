@@ -31,7 +31,10 @@ fn recorded(
     let scope = HistoryProjectScope::default()
         .session(session_key)
         .project_fingerprint?;
-    if scope != target.scope || target.submission.is_empty() || target.request.is_empty() {
+    // An empty request identifies a direct submission, never an answer or
+    // wildcard. Its own dispatch must establish provenance instead of a resume.
+    let direct = target.request.is_empty();
+    if scope != target.scope || target.submission.is_empty() || (question && direct) {
         return None;
     }
     let id = uuid::Uuid::parse_str(&target.rollout_id).ok()?;
@@ -53,7 +56,7 @@ fn recorded(
         return None;
     }
     let mut reader = BufReader::new(file);
-    let mut resumed = false;
+    let mut attributed = false;
     let mut last = None;
     let mut reply = None;
     let mut completed = false;
@@ -119,32 +122,44 @@ fn recorded(
                 let p = event.payload;
                 let same = p["input"] == target.submission;
                 match event.event_type.as_str() {
-                    "machine_input_dispatched_v1" | "machine_inputs_dispatched_v1" if question => {
-                        if dispatched {
-                            return None;
-                        }
-                        // begin_turn_dispatch can join queued inputs to the explicit
-                        // one. A later dispatch ends this window for every member.
-                        dispatched = if event.event_type == "machine_inputs_dispatched_v1" {
+                    "machine_input_dispatched_v1" | "machine_inputs_dispatched_v1"
+                        if question || direct =>
+                    {
+                        // A grouped input can own a pending question but does not
+                        // prove that a particular dispatch alone produced a reply.
+                        let selected = if event.event_type == "machine_inputs_dispatched_v1" {
                             let ids: Vec<String> =
                                 serde_json::from_value(p.get("submission_ids")?.clone()).ok()?;
-                            ids.contains(&target.submission)
+                            let member = ids.contains(&target.submission);
+                            if member && direct {
+                                return None;
+                            }
+                            member
                         } else {
-                            p["submission_id"] == target.submission
+                            p["submission_id"].as_str()? == target.submission
                         };
+                        if dispatched && (!completed || selected) {
+                            return None;
+                        }
+                        if selected {
+                            dispatched = true;
+                            attributed = direct;
+                            last = None;
+                        }
                     }
+                    "decision_resume" if direct && same => return None,
                     // The recorded resume names the primary input, even when the
                     // selected submission was another member of the same batch.
                     "decision_resume" if pending.is_some() => return None,
                     "decision_resume" if same && p["request"] == target.request => {
-                        if question || resumed || completed {
+                        if question || attributed {
                             return None;
                         }
-                        resumed = true;
+                        attributed = true;
                         last = None;
                     }
                     "final_response" if same => {
-                        if !resumed || completed || reply.is_some() {
+                        if !attributed || reply.is_some() {
                             return None;
                         }
                         let text = last.take()?;

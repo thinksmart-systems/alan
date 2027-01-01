@@ -188,6 +188,75 @@ fn reviewed_reply_needs_its_request_content_and_successful_terminal_record() {
     let read = || recorded_project_reply(&stores, "original", &locator);
     assert_eq!(read().as_deref(), Some("original"));
     assert_eq!(recorded_project_reply(&stores, "rebound", &locator), None);
+    // No decision took place on a direct dispatch or a fresh continuation.
+    let direct = DecisionRef {
+        request: String::new(),
+        ..locator.clone()
+    };
+    let result = || recorded_project_reply(&stores, "original", &direct);
+    fs::write(&path, open.replace("r0", "")).unwrap();
+    assert!(recorded_project_question(&stores, "original", &direct).is_none());
+    fs::write(&path, &history).unwrap();
+    assert!(result().is_none(), "a decision requires its exact request");
+    let plain = history
+        .lines()
+        .filter(|s| !s.contains("decision_resume"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&path, &plain).unwrap();
+    assert_eq!(result().as_deref(), Some("original"));
+    assert!(read().is_none());
+    assert!(recorded_project_question(&stores, "original", &direct).is_none());
+    // Unrelated turns cannot claim a reply or invalidate it.
+    let previous = [
+        batch(json!(["other"])),
+        event("decision_resume", json!({"input":"other","request":"prev"})),
+        event(
+            "final_response",
+            json!({"input":"other","sha256":"irrelevant"}),
+        ),
+    ]
+    .join("\n");
+    fs::write(
+        &path,
+        plain.replace(&single, &format!("{previous}\n{single}")),
+    )
+    .unwrap();
+    assert_eq!(result().as_deref(), Some("original"));
+    let resume = event("decision_resume", json!({"input":"in1","request":"r0"}));
+    let final_line = plain
+        .lines()
+        .find(|s| s.contains("final_response"))
+        .unwrap();
+    let answer = history.replace(&single, &format!("{single}\n{single}"));
+    fs::write(&path, answer).unwrap();
+    assert_eq!(read().as_deref(), Some("original"));
+    let empty = DecisionRef {
+        submission: String::new(),
+        ..direct.clone()
+    };
+    fs::write(&path, plain.replace("in1", "")).unwrap();
+    assert!(recorded_project_reply(&stores, "original", &empty).is_none());
+    fs::write(&path, open.replace(&single, &format!("{single}\n{resume}"))).unwrap();
+    assert!(question().is_none());
+    let messages = user_line("later", "now");
+    for bad in [
+        plain.replace(&single, ""),
+        plain.replace(&single, &format!("{single}\n{resume}")),
+        plain.replace(final_line, &format!("{final_line}\n{final_line}")),
+        plain.replace(&single, &batch(json!(["in1", "other"]))),
+        plain.replace(&single, &format!("{single}\n{single}")),
+        plain.replace(&single, &format!("{single}\n{}", batch(json!(["other"])))),
+        plain.replace(&messages, &single),
+        plain.replace("original", "changed"),
+        plain.replace("completed", "failed"),
+        plain.replace("final_response", "commentary"),
+        plain.replace("input_terminal", "unconfirmed"),
+    ] {
+        fs::write(&path, &bad).unwrap();
+        assert!(result().is_none(), "{bad}");
+    }
     for bad in [
         history.replace("r0", "r1"),
         history.replace("other", "r0"),

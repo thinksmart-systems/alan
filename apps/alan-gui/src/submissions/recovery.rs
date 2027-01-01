@@ -58,6 +58,10 @@ fn edit(change: impl FnOnce(&mut Vec<Pin>)) -> Result<()> {
     let mut pins = load()?;
     let before = pins.clone();
     change(&mut pins);
+    ensure!(
+        pins.len() <= 8,
+        "Review saved project results before starting more work"
+    );
     if pins == before {
         return Ok(());
     }
@@ -96,7 +100,9 @@ pub(crate) async fn respond(
             "Project changed. Answer withheld."
         );
     }
-    let pin = prepare(session, agent, request, follow, false).await;
+    let pin = reference(session, agent, request, follow, false)
+        .await
+        .filter(|p| edit(|pins| p.record(pins)).is_ok());
     session.respond(agent, request, bytes).await?;
     Ok(match pin {
         Some(pin) => pin.confirm(),
@@ -104,7 +110,7 @@ pub(crate) async fn respond(
     })
 }
 
-async fn prepare(
+async fn reference(
     session: &Session,
     agent: &str,
     request: &str,
@@ -121,7 +127,7 @@ async fn prepare(
         return None;
     }
     let h = crate::session_snapshot::read_history_continuity(session, agent, false).await?;
-    let pin = Pin {
+    Some(Pin {
         key: (session.boot_id.clone(), agent.into(), submission.clone()),
         target: DecisionRef {
             project_key: project_key.clone(),
@@ -132,9 +138,32 @@ async fn prepare(
         },
         delivered: false,
         pending,
+    })
+}
+
+/// A confirmed launch has a submission but no decision. The Host will
+/// require the dispatch, final response and successful terminal event.
+pub(crate) async fn remember_dispatch(
+    session: &Session,
+    agent: &str,
+    start: &crate::client::ProjectStart,
+) -> bool {
+    let follow = Follow {
+        submission: start.submission_id.clone(),
+        project: Some(start.project_key.clone()),
+        origin: None,
     };
-    edit(|pins| pin.record(pins)).ok()?;
-    Some(pin)
+    let Some(mut pin) = reference(session, agent, "", Some(&follow), false).await else {
+        return false;
+    };
+    pin.delivered = true;
+    edit(|pins| {
+        if let Some((previous, _)) = &start.interrupted {
+            pins.retain(|p| &p.target != previous);
+        }
+        pin.record(pins);
+    })
+    .is_ok()
 }
 
 /// A reference only. Do not turn a late observation into a retry of an uncertain delivery.
@@ -150,17 +179,23 @@ pub(crate) async fn observe_question(
         project: Some(project.into()),
         origin: None,
     };
-    prepare(session, agent, request, Some(&f), true).await;
+    if let Some(p) = reference(session, agent, request, Some(&f), true).await {
+        let _ = edit(|pins| p.record(pins));
+    }
 }
 
 impl Pin {
     fn record(&self, pins: &mut Vec<Pin>) {
+        // A quick question may have been observed before the launch ACK.
+        // Never downgrade its stronger evidence to a plain dispatch.
+        if self.target.request.is_empty() && pins.iter().any(|p| p.key == self.key) {
+            return;
+        }
         if self.pending && pins.iter().any(|p| p.target == self.target) {
             return;
         }
         pins.retain(|p| p.key != self.key);
         pins.insert(0, self.clone());
-        pins.truncate(8);
     }
 
     // Same-boot requests must be answered through the live Process. A consumed
@@ -174,6 +209,10 @@ impl Pin {
             (false, true) => true,
             _ => false,
         }
+    }
+
+    fn waiting(&self, boot: &str, text: Option<&str>) -> bool {
+        text.is_none() && self.delivered && self.key.0 == boot
     }
 
     fn claim(&mut self, target: &DecisionRef) -> bool {
@@ -212,23 +251,32 @@ pub(crate) async fn restore(session: Session, tx: UnboundedSender<Update>) {
         });
         return;
     };
+    let mut waiting = tokio::task::JoinSet::new();
     let mut rows = Vec::new();
     for pin in pins {
-        let mut text = None;
-        if pin.readable(&session.boot_id) {
-            let req = serde_json::json!({"op":"read_project_reply","boot_id":session.boot_id,"decision":pin.target,"question":pin.pending});
-            if let Ok(response) = session.local_query::<Response>(&req).await
-                && response.boot_id == session.boot_id
-            {
-                text = if pin.pending {
-                    response.project_question
-                } else {
-                    response.project_reply
-                };
-            }
-        }
+        let text = read(&session, &pin).await;
         if pin.pending && text.is_none() {
             continue;
+        }
+        // Reopening during generation must not freeze the result as
+        // unverified forever. Events only wake us, the recording decides.
+        if pin.waiting(&session.boot_id, text.as_deref()) {
+            let host = session.clone();
+            let saved = pin.clone();
+            waiting.spawn(async move {
+                let (key, _) = host.confirmed_project(&saved.key.1, &saved.key.2).await?;
+                if key != saved.target.project_key {
+                    return None;
+                }
+                let tail = host
+                    .shell
+                    .tail_from(&format!("{}/machine/ui/events", saved.key.1), 0)
+                    .await
+                    .ok()?;
+                super::wait_for_input(tail, &saved.key.2).await?;
+                let text = read(&host, &saved).await?;
+                Some((saved, text))
+            });
         }
         rows.push(Recovered {
             boot: session.boot_id.clone(),
@@ -236,7 +284,43 @@ pub(crate) async fn restore(session: Session, tx: UnboundedSender<Update>) {
             text,
         });
     }
-    let _ = tx.send(Update::Recovered(rows));
+    let _ = tx.send(Update::Recovered(rows.clone()));
+    while let Some(result) = waiting.join_next().await {
+        let Ok(Some((saved, text))) = result else {
+            continue;
+        };
+        let Ok(current) = load() else { continue };
+        rows.retain(|row| current.contains(&row.pin));
+        if let Some(row) = rows.iter_mut().find(|r| r.pin == saved) {
+            row.text = Some(text);
+            let _ = tx.send(Update::Recovered(rows.clone()));
+        }
+    }
+}
+
+async fn read(session: &Session, pin: &Pin) -> Option<String> {
+    if !pin.readable(&session.boot_id) {
+        return None;
+    }
+    let req = serde_json::json!({"op":"read_project_reply","boot_id":session.boot_id,"decision":pin.target,"question":pin.pending});
+    let response = session.local_query::<Response>(&req).await.ok()?;
+    if response.boot_id != session.boot_id {
+        return None;
+    }
+    if pin.pending {
+        response.project_question
+    } else {
+        response.project_reply
+    }
+}
+
+/// Do not evict a result the user has not acknowledged.
+pub(crate) fn check_capacity() -> Result<()> {
+    ensure!(
+        load()?.len() < 8,
+        "Dismiss a saved result at Root before starting more work"
+    );
+    Ok(())
 }
 
 /// Consume before sending. A lost ACK must never enable a second continuation.
@@ -341,6 +425,7 @@ impl Store {
         if edit(|pins| pins.retain(|p| &p.key != key)).is_err() {
             self.toast
                 .set(Some(("Could not save dismissal".into(), false)));
+            return;
         }
         self.answered.update(|ids| ids.retain(|id| id != key));
         self.recovered
@@ -381,9 +466,16 @@ fn only_the_recorded_unanswered_question_can_be_consumed_once() {
     sending.pending = false;
     sending.record(&mut pins);
     assert_eq!(pins[0], sending);
+    assert!(!sending.waiting("boot", None));
     sending.delivered = true;
+    assert!(sending.waiting("boot", None));
+    assert!(!sending.waiting("other", None));
+    assert!(!sending.waiting("boot", Some("already received")));
     sending.record(&mut pins);
     other.record(&mut pins);
+    let mut late = sending.clone();
+    late.target.request.clear();
+    late.record(&mut pins);
     assert_eq!(pins[0], sending);
     assert!(pins[0].readable("new"));
     assert!(pins[0].readable("boot"));
@@ -470,6 +562,12 @@ fn interrupted_review_requires_the_exact_row_and_current_host() {
         assert_eq!(request.interrupted, Some((target, "Title?".into())));
         assert_eq!(request.boot_id, "now");
         assert!(request.goal.is_empty());
+        for saved in [false, true] {
+            store.project_started(fresh.clone(), "/agent/20".into(), saved);
+            let (notice, ok) = store.toast.get().unwrap();
+            assert_eq!(ok, saved);
+            assert_eq!(notice.contains("could not save"), !saved);
+        }
     });
 }
 
@@ -527,5 +625,25 @@ fn pending_claim_survives_a_lost_ack_and_desktop_restart() {
         assert!(!saved[0].delivered);
         assert!(claim(&target).is_err());
         assert!(claim(&beta).is_err());
+        // Saturation and a failed save must not silently evict a reference.
+        assert!(check_capacity().is_ok());
+        let add = |end| {
+            edit(|pins| {
+                for i in 1..=end {
+                    let mut p = saved[0].clone();
+                    p.key.2 = i.to_string();
+                    p.target.submission = p.key.2.clone();
+                    p.target.request.clear();
+                    p.delivered = true;
+                    p.record(pins);
+                }
+            })
+        };
+        add(7).unwrap();
+        assert!(check_capacity().is_err());
+        let full = load().unwrap();
+        assert_eq!(full.len(), 8);
+        assert!(add(8).is_err());
+        assert_eq!(load().unwrap(), full);
     }
 }

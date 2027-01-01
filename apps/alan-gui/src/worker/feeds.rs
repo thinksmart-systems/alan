@@ -28,7 +28,9 @@ pub(super) async fn start_project(
             // that arrived before the Host returned the launch receipt.
             let key = request.boot_id.clone();
             request.goal.clear();
-            let update = Update::ProjectStarted(request, target.clone());
+            let saved =
+                crate::submissions::recovery::remember_dispatch(session, &target, &request).await;
+            let update = Update::ProjectStarted(request, target.clone(), saved);
             if let Ok(tail) = session
                 .shell
                 .tail_from(&format!("{target}/machine/ui/events"), 0)
@@ -65,7 +67,7 @@ pub(super) fn watch_receipt(
         return;
     };
     let id = match update {
-        Update::ProjectStarted(r, target) if target == &agent => r.submission_id.clone(),
+        Update::ProjectStarted(r, target, _) if target == &agent => r.submission_id.clone(),
         Update::Answered {
             agent: target,
             submission,
@@ -294,6 +296,36 @@ async fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn project_start_watches_only_the_launched_process() {
+        let session = super::super::tests::fixture_session(true).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut observers = tokio::task::JoinSet::new();
+        let request = crate::client::ProjectStart {
+            boot_id: "b".into(),
+            project_key: "p".into(),
+            directory: "/project".into(),
+            device: 1,
+            inode: 2,
+            submission_id: "input".into(),
+            goal: String::new(),
+            interrupted: None,
+        };
+        let update = Update::ProjectStarted(Box::new(request), "/agent/7".into(), true);
+        for (agent, count) in [("/agent/8", 0), ("/agent/7", 1)] {
+            let tail = session.shell.tail("/agent/7/machine/tape").await.unwrap();
+            watch_receipt(
+                "b",
+                &update,
+                Some((agent.into(), tail, false)),
+                None,
+                &tx,
+                &mut observers,
+            );
+            assert_eq!(observers.len(), count);
+        }
+    }
 
     #[tokio::test]
     async fn rotating_focus_reuses_both_subscriptions_until_the_last_view_closes() {

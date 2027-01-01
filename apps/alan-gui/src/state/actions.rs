@@ -931,7 +931,9 @@ impl Store {
                     )));
                 }
             }
-            Update::ProjectStarted(request, agent) => self.project_started(*request, agent),
+            Update::ProjectStarted(request, agent, saved) => {
+                self.project_started(*request, agent, saved);
+            }
             Update::Answered {
                 saved,
                 key,

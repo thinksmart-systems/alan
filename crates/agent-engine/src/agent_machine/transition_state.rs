@@ -162,8 +162,13 @@ impl AgentMachine {
         );
     }
 
-    pub(crate) fn resumed_decision(&self) -> bool {
-        self.transition_state.resumed_decision && self.current_submission_id().is_some()
+    pub(crate) fn tracks_project_reply(&self, successful: bool) -> bool {
+        // Stopping a Host cancels its waiting Processes. That does not resolve
+        // an unanswered question. Preserve the existing resumed-decision audit.
+        self.current_submission_id().is_some()
+            && (self.transition_state.resumed_decision
+                || (successful
+                    && self.input_source() == Some(alan_agent_protocol::InputOrigin::Desktop)))
     }
 
     pub(crate) fn finish_submission(&mut self) {

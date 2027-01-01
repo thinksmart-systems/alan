@@ -44,3 +44,7 @@ See [P4–P7 delivery sequence](design.md#p4p7-delivery-sequence) for subsequent
 - [x] Verify current dispatch receipts and interrupted text questions against Host-owned records. Bind a reviewed continuation to the selected recording.
 - [x] Reconnect the native desktop and exercise both recovery paths through Root, including a changed binding and duplicate delivery.
 - [x] Offer `/delegate <goal>` through the native Root composer. Reuse the selected checkpoint or review a new independent project without switching tiles.
+
+## 12. Reliable results at Root
+- [x] Verify individual dispatch results and continued work against the current scope and original evidence.
+- [x] Exercise desktop and Host restarts, separate acknowledgement and no replay in the native product gate.

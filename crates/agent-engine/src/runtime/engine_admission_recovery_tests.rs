@@ -116,6 +116,11 @@ async fn admission_recovery_confirmed_none_rejects_input_and_turn_before_admissi
 
 #[tokio::test]
 async fn admission_recovery_live_compatible_steer_keeps_existing_late_boundary() {
+    check_live_steer(None).await;
+    check_live_steer(Some(alan_agent_protocol::InputOrigin::Desktop)).await;
+}
+
+async fn check_live_steer(source: Option<alan_agent_protocol::InputOrigin>) {
     let temp = TempDir::new().unwrap();
     let mock = MockLlmProvider::new();
     let started = Arc::new(tokio::sync::Notify::new());
@@ -166,10 +171,11 @@ async fn admission_recovery_live_compatible_steer_keeps_existing_late_boundary()
         .unwrap()
         .rollout_path
         .unwrap();
-    let active = Submission::new(Op::Input {
+    let mut active = Submission::new(Op::Input {
         parts: vec![ContentPart::text("active")],
         mode: InputMode::FollowUp,
     });
+    active.input_source = source;
     let steer = Submission::new(Op::Input {
         parts: vec![ContentPart::text("compatible steering")],
         mode: InputMode::Steer,
@@ -195,6 +201,34 @@ async fn admission_recovery_live_compatible_steer_keeps_existing_late_boundary()
         settlement(&shell, &steer.id).await
     }.await;
     release.notify_one();
+    // A desktop reconnect can race the notification. Do not rely on shutdown
+    // to flush evidence, or attribute the answer to the rejected steer.
+    assert_eq!(
+        settlement(&shell, &active.id).await.unwrap().0,
+        alan_agent_protocol::UiInputStatus::Completed
+    );
+    let records = crate::rollout::RolloutRecorder::load_history(&path)
+        .await
+        .unwrap();
+    let events: Vec<_> = records
+        .iter()
+        .filter_map(|item| match item {
+            crate::rollout::RolloutItem::Event(e)
+                if matches!(e.event_type.as_str(), "input_terminal" | "final_response") =>
+            {
+                Some(e)
+            }
+            _ => None,
+        })
+        .collect();
+    if active.input_source.is_some() {
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].payload["input"], active.id);
+        assert_eq!(events[1].payload["inputs"], serde_json::json!([active.id]));
+        assert_eq!(events[1].payload["status"], "completed");
+    } else {
+        assert!(events.is_empty(), "{events:?}");
+    }
     runtime.shutdown().await.unwrap();
     let outcome = result.unwrap();
     assert_eq!(outcome.0, alan_agent_protocol::UiInputStatus::Failed);
@@ -619,4 +653,25 @@ async fn admitted_followup_input_persists_submission_reasoning_effort_across_rec
         recovered_binding.request_controls.source,
         crate::RequestControlSource::TurnOverride
     );
+}
+
+#[test]
+fn project_reply_evidence_separates_an_interrupted_question_from_an_answer() {
+    use alan_agent_protocol::InputOrigin;
+    let mut machine = crate::agent_machine::AgentMachine::new();
+    let mut input = Submission::new(Op::Input {
+        parts: vec![ContentPart::text("check this")],
+        mode: InputMode::FollowUp,
+    });
+    input.input_source = Some(InputOrigin::Desktop);
+    machine.accept_input(&input);
+    assert!(machine.tracks_project_reply(true));
+    assert!(!machine.tracks_project_reply(false));
+    machine.record_decision_resume("question");
+    assert!(machine.tracks_project_reply(false));
+    machine.finish_submission();
+    assert!(!machine.tracks_project_reply(true));
+    input.input_source = Some(InputOrigin::ExternalAgent { input_client: None });
+    machine.accept_input(&input);
+    assert!(!machine.tracks_project_reply(true));
 }
