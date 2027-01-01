@@ -4,6 +4,12 @@ on:
   pull_request:
     branches: [main, master, 'stack/**']
     paths:
+      - .github/workflows/_guest-inputs.yml
+      - scripts/*guest-inputs.sh
+      - scripts/package-linux-guest-rust.sh
+      - rust-toolchain.toml
+      - crates/guest-mount/**
+      - crates/os-host/build.rs
       - deploy/alan-os/**
       - scripts/test_alan_os_deploy.mjs
       - .github/workflows/alan-os-image.yml
@@ -22,7 +28,13 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  guest-inputs:
+    uses: ./.github/workflows/_guest-inputs.yml
+    with:
+      target_sha: ${{ github.sha }}
+
   build-and-substrate:
+    needs: guest-inputs
     name: Dual-SKU fedora-bootc Build, Lint & Substrate Verification
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -46,6 +58,13 @@ jobs:
           command -v systemd-cryptenroll
           grep -qw landlock /sys/kernel/security/lsm
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-x86_64
+          path: ${{ runner.temp }}/guest
+      - name: Require the matching Guest boot inputs
+        run: |
+          scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" "x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
       - name: Build alan binary and stage for Containerfile
         run: |
           set -euo pipefail
