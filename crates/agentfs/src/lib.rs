@@ -180,7 +180,7 @@ struct AgentFid {
     /// Buffered document for a field write (committed on clunk).
     document: alan_ap::Document,
     /// One finite-file read, refreshed when the reader restarts at offset zero.
-    read_snapshot: Option<Vec<u8>>,
+    read_snapshot: Option<alan_ap::FidBuffer>,
 }
 
 impl State {
@@ -599,11 +599,8 @@ impl FileServer for AgentFs {
                 .is_some_and(|f| f.read_snapshot.is_none());
         if refresh {
             let bytes = state.computed_bytes(&node)?;
-            state
-                .fids
-                .get_mut(&fid)
-                .ok_or(ErrorCode::NotFound)?
-                .read_snapshot = Some(bytes);
+            let target = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+            alan_ap::FidBuffer::refresh(&mut target.read_snapshot, bytes)?;
         }
         let bytes = state
             .fids
@@ -612,7 +609,7 @@ impl FileServer for AgentFs {
             .read_snapshot
             .as_ref()
             .ok_or(ErrorCode::Io)?;
-        Ok(alan_ap::slice_bytes(bytes, offset, count))
+        Ok(bytes.read(offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {

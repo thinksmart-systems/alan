@@ -191,7 +191,13 @@ impl AgentFs {
         if std::mem::discriminant(&target.node) != std::mem::discriminant(node) {
             return Err(ErrorCode::NotFound);
         }
-        Ok(target.read_snapshot.get_or_insert(bytes).len() as u64)
+        // A concurrent stat may already have installed this fid's snapshot.
+        // Reuse it without charging for a second copy of the projection.
+        if let Some(snapshot) = &target.read_snapshot {
+            return Ok(snapshot.len() as u64);
+        }
+        let snapshot = target.read_snapshot.insert(alan_ap::FidBuffer::new(bytes)?);
+        Ok(snapshot.len() as u64)
     }
 
     async fn read_history(&self, catalog: bool) -> Result<Vec<u8>, ErrorCode> {
