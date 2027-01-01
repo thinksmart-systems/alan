@@ -501,7 +501,7 @@ where
 /// interleaving. Waiting on one response never holds the writer or blocks another
 /// call.
 pub struct ImportedFileServer<R, W> {
-    writer: Mutex<Option<W>>,
+    writer: Arc<Mutex<Option<W>>>,
     pending: PendingResponses,
     next_tag: AtomicU64,
     closed: Arc<AtomicBool>,
@@ -518,16 +518,31 @@ where
     pub fn new(reader: R, writer: W) -> Self {
         let pending = Arc::new(StdMutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let (closed_tx, _closed_rx) = watch::channel(false);
+        let (closed_tx, mut closed_rx) = watch::channel(false);
         let closed_tx = Arc::new(closed_tx);
-        let reader_task = tokio::spawn(route_imported_responses(
+        let writer = Arc::new(Mutex::new(Some(writer)));
+        let incoming = route_imported_responses(
             reader,
             Arc::clone(&pending),
             Arc::clone(&closed),
             Arc::clone(&closed_tx),
-        ));
+        );
+        // A cancelled partial write poisons the framing. Drop both halves
+        // even when a mount retains this import, so the exporter sees EOF
+        // and discards its uncommitted fids. A read error does the same.
+        let reader_task = tokio::spawn({
+            let writer = Arc::clone(&writer);
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = closed_rx.changed() => {}
+                    () = incoming => {}
+                }
+                writer.lock().await.take();
+            }
+        });
         Self {
-            writer: Mutex::new(Some(writer)),
+            writer,
             pending,
             next_tag: AtomicU64::new(1),
             closed,
@@ -566,7 +581,6 @@ where
     /// clones of this server or open fids.
     pub async fn close(&self) {
         close_imported_connection(&self.closed, &self.closed_tx, &self.pending);
-        self.reader_task.abort();
         let _ = self.writer.lock().await.take();
     }
 
