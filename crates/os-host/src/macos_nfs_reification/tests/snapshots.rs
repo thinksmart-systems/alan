@@ -16,9 +16,13 @@ async fn directory_metadata_does_not_open_and_dynamic_files_need_true_eof() {
             ..Default::default()
         },
     );
+    assert!(reader.walk_and_stat(&["not-found".into()]).await.is_err());
     assert_eq!(reader.walk_and_stat(&[]).await.unwrap().1, 0);
     assert_eq!(fs.dir_opens.load(Ordering::SeqCst), 0);
+    assert_eq!(fs.clunks.load(Ordering::SeqCst), 1);
+    assert_eq!(fs.discards.load(Ordering::SeqCst), 0);
     assert_eq!(reader.read_dir_names(&[]).await.unwrap_err(), NFS3ERR_FBIG);
+    assert_eq!(fs.discards.load(Ordering::SeqCst), 1);
     assert_eq!(
         reader.walk_and_stat(&["events".into()]).await.unwrap_err(),
         NFS3ERR_FBIG
@@ -74,6 +78,30 @@ async fn directory_metadata_does_not_open_and_dynamic_files_need_true_eof() {
     assert!(size > 8 && !eof);
     assert_eq!(data, b"hello al");
     assert_eq!(fs.fids.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_an_already_submitted_close_never_sends_a_second_release() {
+    let mut fs = DynamicTestFs::new().await;
+    fs.hold_clunk = Some(tokio::sync::Notify::new());
+    let fs = Arc::new(fs);
+    let reader = ApSnapshotReader::new(fs.clone(), Default::default());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let operation = tokio::spawn(async move { reader.walk_and_stat(&[]).await });
+        while fs.clunks.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        operation.abort();
+        assert!(operation.await.unwrap_err().is_cancelled());
+        fs.hold_clunk.as_ref().unwrap().notify_one();
+        while fs.fids.lock().await.len() > 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fs.clunks.load(Ordering::SeqCst), 1);
+        assert_eq!(fs.discards.load(Ordering::SeqCst), 0);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -150,6 +178,7 @@ async fn long_connection_keeps_fragmented_records_and_discards_even_at_shutdown(
             assert_eq!(fs.fids.lock().await.len(), 1);
         }
         assert_eq!(Arc::strong_count(&service), 2);
+        assert_eq!(fs.discards.load(Ordering::SeqCst), 0);
         for xid in 0..2 {
             let blocked = lookup_call(&service, "blocked", xid);
             write_rpc_record(&mut client, &blocked).await.unwrap();
@@ -163,6 +192,7 @@ async fn long_connection_keeps_fragmented_records_and_discards_even_at_shutdown(
             tokio::task::yield_now().await;
         }
         assert_eq!(Arc::strong_count(&service), 1);
+        assert_eq!(fs.discards.load(Ordering::SeqCst), 2);
         assert!(read_rpc_record(&mut client).await.unwrap().is_none());
     })
     .await
