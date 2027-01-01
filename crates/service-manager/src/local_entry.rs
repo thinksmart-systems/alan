@@ -704,12 +704,29 @@ mod tests {
             .trim(),
             service_pid.as_u64().to_string()
         );
-        let agent_pid = process_shell
-            .spawn_process("/bin/alan-agent", &[])
-            .await
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
+        // This fixture has no Agent Runtime. The command runner would
+        // correctly exit 127, racing the drain assertion. Allocate the
+        // long-lived child via the same /proc/clone helper as the service.
+        let agent_pid = spawn_process(
+            &procfs,
+            Some(shell_pid),
+            LiveNamespace::new(
+                procfs
+                    .live_namespace(shell_pid)
+                    .await
+                    .unwrap()
+                    .snapshot()
+                    .child(),
+            ),
+            Credentials::user("alan"),
+            "/bin/alan-agent",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            procfs.try_observe_process_lifecycle(agent_pid),
+            Some((Status::Running, None))
+        );
         assert_eq!(
             procfs.try_observe_process_lifecycle(shell_pid),
             Some((Status::Running, None))
@@ -739,7 +756,7 @@ mod tests {
             Some((Status::Exited, Some(0)))
         );
         assert_eq!(
-            procfs.try_observe_process_lifecycle(Pid::new(agent_pid)),
+            procfs.try_observe_process_lifecycle(agent_pid),
             Some((Status::Running, None))
         );
     }

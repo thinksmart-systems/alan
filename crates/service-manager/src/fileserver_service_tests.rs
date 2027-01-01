@@ -67,7 +67,8 @@ impl FileServer for MockTarget {
     }
 
     async fn discard(&self, _: Fid) -> Result<(), ErrorCode> {
-        Ok(())
+        // Deliberately model a peer that only recognizes Clunk.
+        Err(ErrorCode::Unsupported)
     }
 }
 
