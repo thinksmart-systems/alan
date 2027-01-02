@@ -294,18 +294,40 @@ in parallel and exclude these trials from formal intake.
 
 ### Decisions after the trial
 
-- **6.5 · Live programming.** [Trials and limits](../2027-01-02-edit-live-evaluations/results.md)
-  and [acceptance](../2027-01-02-edit-live-evaluations/tasks.md). From a completed checked
-  Action, open its entry function, compare TypeScript or typed Rust on
-  the original input, try it locally and undo. Save a named copy for
-  Quick Open and supply fresh input. Desktop bindings expose available
-  operations and disabled reasons. The isolated NSH experiment preserved
-  host selection and lost component-local state. Keep distributed Live
-  Apps paused. Native UI replacement inside Alan still needs separate
-  qualification.
-- **7 · Programmable Alan.** Reuse that command in a different surface
-  with its own input and grant. Prove that a new surface can participate
-  without bespoke explanation buttons or a new rule language.
+- **Verified on macOS · 6.5 · Live programming.** [Trials and limits](../2027-01-02-edit-live-evaluations/results.md)
+  and [acceptance](../2027-01-02-edit-live-evaluations/tasks.md). Checked `codemode`
+  (`keep_command`) and `check_command` Actions open for TS/Rust comparison on the
+  original input, dialog-local undo, and manual-JSON pinned Quick Open copies. Desktop
+  bindings unify hints and Agent discovery, and an isolated upstream `nsh-nshs` probe
+  replaced TSX and a handler while keeping host selection.
+  **Limits carried into Phase 7:** pointing still returns only geometry or text without
+  object identity or provenance; `"Use here"` is dialog-local and `"Save a copy"` pins
+  manual-JSON copies without `Follow`/`Fork` or live inputs; `check_command` hides
+  `inspect`/`evaluate`/`propose`, requires a project grant, and masks Rust compile errors
+  (requiring a `fn apply` rescue hint); `#1858` `alan.llm.decide` / `alan.mcp.callReadOnly`
+  runs lack frozen-vs-live separation; and native TSX replacement stays outside `Alan.app`.
+- **Active · 7 · Programmable Alan.** [Proposal](../../program-live-surfaces/proposal.md),
+  [design](../../program-live-surfaces/design.md), and [PR-sliced tasks](../../program-live-surfaces/tasks.md).
+  **Goal:** *Point at any meaningful result in active use -> Alan understands it, modifies
+  the producing program, and subsequent work naturally benefits from the change.*
+  - **P0.1 · Identity & provenance:** carry `(owner_scope, stable_item_key)` and
+    evaluation provenance through the shared rendering/pointing path (`surface.rs`,
+    `desktop/point/`, `nsh-ui-sdk`) with explicit `insufficient_evidence` / `ambiguous`
+    reporting and zero per-Tile buttons or domain branches.
+  - **P0.2 · Live adoption:** generalize `Follow`/`Pin`/`Fork`/`Undo` across `>=2` real
+    use sites with independent live inputs, `affected_sites()` impact previews, restart
+    persistence, pin/history integrity, cross-project grant re-enforcement, and
+    frozen-vs-live separation for `alan.llm.decide` / `alan.mcp.callReadOnly`.
+  - **P0.3 · Agent co-programmer:** expose sanitized path-free Rust diagnostics (`fn apply`
+    without rescue hints) and shared `inspect`/`evaluate`/`propose` + counterexamples in
+    `check_command`, surfacing diffs in-place under fail-closed human adoption authority.
+  - **P1 · Productized Native Live UI:** embed confined local-only TSX hot replacement
+    via verified post-`0.12.0` upstream NSH mainline (or the next release shipping
+    `nsh-nshs`) and `nshs`-compatible `nsh-ui-sdk` behaviors with latency budgets,
+    host-owned work state vs reset component-local state, handler isolation, crash/grant
+    recovery, and Agent-authored TSX views. Keep distributed Live Apps (`.nshpkg`) paused.
+  - **Acceptance:** pass the 8-dimension frozen-host blind eval including recursive
+    modification of the version-comparison tool itself with independent rollback intact.
 - **7.5 · Self-hosted development.** Move the remaining manual checkout,
   test, comparison and delivery steps into the everyday environment.
   Repeat on unrelated work with the verifier and rollback still independent.
@@ -323,6 +345,8 @@ and rollback across upstream compiler upgrades.
 | 5 · Self-host | “Fix this limitation in Alan itself.” | Complete the [five supervised changes](../../qualify-personal-daily-development/roadmap.md#supervised-self-development) including review corrections. Apply the [handover protocol](design.md#candidate-handover) twice. A produces and boots B, then B develops and boots C without outside rescue. Prove recovery offline. |
 | 5.5 · Native TypeScript | “Keep the calculation I just tried.” | Check and run TypeScript with the same upstream interpreter for inline code, pure files and reusable commands. Keep their different grants. |
 | 6 · Evolve | “Now improve the tool that helped make that fix.” | Target a development limitation in the second transition or a later one. Use the resulting tool on a fresh case, compare effort and correctness and retain earlier examples. Apply the [full claim criteria](specs/alan-interaction-model/spec.md). |
+| 6.5 · Live programming | “Edit this checked calculation beside the original.” | Verified on macOS with explicit limits ([results](../2027-01-02-edit-live-evaluations/results.md)). Action review, TS/Rust diff, pinned JSON copy and isolated TSX probe passed; real call-site adoption and embedded Live UI move to Phase 7. |
+| 7 · Programmable Alan | “Point at any result, change its program, and benefit next time.” | Deliver [P0.1–P0.3 -> P1](../../program-live-surfaces/tasks.md) and pass the 8-dimension blind eval, including frozen-host unseen domain/interaction, cross-project grant isolation, restart persistence and recursive comparison-tool modification. |
 
 ## How to decide what belongs next
 

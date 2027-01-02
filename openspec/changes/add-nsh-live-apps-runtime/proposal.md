@@ -2,7 +2,7 @@
 
 > **Paused.** Require an explicit decision after product readiness and daily-use qualification. Exercise the two real starter apps through direct scoped operations. Keep Fusion and guest verification separate. No generic handler registry is required. Phases 3–5 are deferred.
 
-[Phase 6.5](../archive/2027-01-02-edit-live-evaluations/design.md) tests upstream native TSX separately. It does not resume this change or authorize distributing guest code.
+[Phase 6.5](../archive/2027-01-02-edit-live-evaluations/design.md) tested upstream native TSX separately. [Phase 7 P1](../program-live-surfaces/design.md) productizes local-only, confined single-user TSX replacement inside `Alan.app` without resuming this change, enabling `.nshpkg` extension distribution, or authorizing Quartermaster `[views]` packages.
 
 ## Why
 

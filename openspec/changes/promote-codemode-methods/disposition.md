@@ -2,7 +2,7 @@
 
 **Unlocked for Phase 3 Slices 3A & 3B (Phase 2 prerequisite satisfied).**
 
-[Phase 6.5](../archive/2027-01-02-edit-live-evaluations/proposal.md) consumes already checked pure results. It does not depend on or authorize asynchronous replay or publication.
+[Phase 6.5](../archive/2027-01-02-edit-live-evaluations/proposal.md) consumed already checked pure results. [Phase 7](../program-live-surfaces/design.md) records `EffectClass` metadata to keep frozen observations separate from live `alan.llm.decide` and `alan.mcp.callReadOnly` calls; async replay and Quartermaster `q` publication remain owned by Slices 3A and 3B below.
 
 Phase 2 ([`add-codemode-proposals-and-intelligence`](../archive/2027-01-02-add-codemode-proposals-and-intelligence/verification.md))
 has been merged onto `origin/main` (`#1795` `9e66c18ad` Slice 2A
