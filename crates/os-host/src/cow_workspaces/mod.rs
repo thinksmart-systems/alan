@@ -373,7 +373,10 @@ impl CowWorkspaceManager {
         // A nested delivery includes its inherited edits against the original Host.
         let captured = if let Some(parent) = parent {
             excludes.clone_from(&parent.excludes);
-            fs::copy(&parent.base_blob_path, &base_blob_path)
+            // The captured pack is immutable and outside both writable trees.
+            // Each workspace owns a link so either can retire independently.
+            fs::hard_link(&parent.base_blob_path, &base_blob_path)
+                .or_else(|_| fs::copy(&parent.base_blob_path, &base_blob_path).map(|_| ()))
                 .map(|_| parent.base_manifest.clone())
                 .map_err(anyhow::Error::from)
         } else {

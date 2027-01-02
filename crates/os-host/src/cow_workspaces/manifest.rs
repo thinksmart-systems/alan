@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::hash::{Sha256, sha256_file, to_hex};
+use super::hash::{sha256_file, sha256_hex};
 use super::types::{DiffPathEntry, DiffSummary, FileChangeKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,7 +230,7 @@ fn scan_dir_recursive(
                 let bytes = fs::read(&path)
                     .with_context(|| format!("read file for base blob {}", path.display()))?;
                 let actual_len = bytes.len() as u64;
-                let digest = Sha256::digest_bytes(&bytes);
+                let digest = sha256_hex(&bytes);
                 let offset = *ctx.cursor;
                 ctx.writer.write_all(&bytes)?;
                 *ctx.cursor += actual_len;
@@ -251,7 +251,7 @@ fn scan_dir_recursive(
                 rel,
                 ManifestEntry::File {
                     size,
-                    sha256: to_hex(&digest),
+                    sha256: digest,
                     executable,
                     mode,
                     base_blob,
