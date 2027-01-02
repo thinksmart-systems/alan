@@ -802,7 +802,13 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
           "input":"record","output":"text","body":{"typescript":"(x,call) => call('flag',x) ? 'Check' : 'Clear'","imports":{"flag":"Running filter"}}
         }},"examples":[{"run":"Activity label","input":{"unknown":true},"want":"Check"}]});
         lib.bind(ACTIVITY,serde_json::from_value(label).unwrap(),false).unwrap();
-        assert!(personal::compare(store,base.clone(),lib.clone(),"",ACTIVITY).is_ok());
+        // The earlier UI and TypeScript checks can outlast the live evidence
+        // window. Take a new observation, just as the desktop heartbeat does.
+        store.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "verify", "unknown"),
+        ]);
+        personal::compare(store,base.clone(),lib.clone(),"",ACTIVITY).unwrap();
         let saved=base.methods(Some(lib)).unwrap();
         let reload=Book::open(Some(path.clone()));
         assert_eq!(saved,reload);
