@@ -31,6 +31,33 @@ async fn test_grep_tool() {
 }
 
 #[tokio::test]
+async fn native_grep_observes_invalid_utf8_without_returning_a_prefix() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().to_owned();
+    std::fs::write(root.join("broken.txt"), b"needle\n\xff").unwrap();
+    let ctx = tool_context_with_root(root.clone(), root.join("tmp"), Arc::new(Config::default()));
+    let grep = GrepTool::new();
+
+    for path in ["broken.txt", "."] {
+        let ctx = ctx.clone().with_observations(Default::default());
+        let result = grep
+            .execute(json!({"pattern": "needle", "path": path}), &ctx)
+            .await;
+        if path == "." {
+            assert_eq!(result.unwrap()["matches"], json!([]));
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(
+            ctx.observed_read_paths()
+                .iter()
+                .any(|p| p == "/mnt/source/broken.txt"),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_grep_tool_case_insensitive() {
     let temp = TempDir::new().unwrap();
     let mount_root = temp.path().to_path_buf();

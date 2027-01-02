@@ -21,7 +21,6 @@ const DEFAULT_GLOB_LIMIT: usize = 500;
 const MAX_GLOB_LIMIT: usize = 5000;
 
 struct GrepOptions {
-    case_sensitive: bool,
     glob_filter: Option<(Regex, bool)>,
     file_type: Option<String>,
     before_context: usize,
@@ -190,7 +189,6 @@ impl Tool for GrepTool {
                 None => None,
             };
             let opts = GrepOptions {
-                case_sensitive,
                 glob_filter,
                 file_type,
                 before_context,
@@ -199,7 +197,6 @@ impl Tool for GrepTool {
                 limit,
                 respect_gitignore,
             };
-            let _ = opts.case_sensitive;
 
             let mut matches = Vec::new();
             let mut truncated = false;
@@ -208,18 +205,19 @@ impl Tool for GrepTool {
                 Ok((sandbox, adapter, path)) => {
                     if path.is_file() {
                         if grep_filters_match(&path, &path, &opts) {
-                            let content = sandbox.read_string(&path).await?;
+                            let content = sandbox.read_buffered(&path).await?;
                             let visible = adapter.visible_path(&path);
                             let visible_str = visible.to_string_lossy();
                             ctx.record_observed_read_path(visible_str.as_ref());
                             search_file_content(
-                                &content,
+                                content,
                                 &visible_str,
                                 &regex,
                                 &opts,
                                 &mut matches,
                                 &mut truncated,
-                            );
+                            )
+                            .await?;
                         }
                     } else if path.is_dir() {
                         let ignore = GitignoreMatcher::new(&path, &sandbox, opts.respect_gitignore);
@@ -284,43 +282,8 @@ fn grep_filters_match(root: &Path, path: &Path, opts: &GrepOptions) -> bool {
     true
 }
 
-fn search_file_content(
-    content: &str,
-    visible_path: &str,
-    regex: &Regex,
-    opts: &GrepOptions,
-    matches: &mut Vec<Value>,
-    truncated: &mut bool,
-) {
-    let lines: Vec<&str> = content.lines().collect();
-    for (line_num, line) in lines.iter().enumerate() {
-        if !regex.is_match(line) {
-            continue;
-        }
-        if matches.len() >= opts.limit {
-            *truncated = true;
-            return;
-        }
-        if opts.files_only {
-            matches.push(Value::String(visible_path.to_string()));
-            return;
-        }
-        let mut entry = json!({
-            "path": visible_path,
-            "line": line_num + 1,
-            "content": line
-        });
-        if opts.before_context > 0 {
-            let start = line_num.saturating_sub(opts.before_context);
-            entry["before"] = json!(lines[start..line_num]);
-        }
-        if opts.after_context > 0 {
-            let end = (line_num + 1 + opts.after_context).min(lines.len());
-            entry["after"] = json!(lines[line_num + 1..end]);
-        }
-        matches.push(entry);
-    }
-}
+mod lines;
+use lines::search_file_content;
 
 #[allow(
     clippy::too_many_arguments,
@@ -343,9 +306,8 @@ async fn search_directory(
         return Ok(());
     }
     let ignore = parent_ignore.child_for_dir(dir, root, sandbox);
-    let mut entries = sandbox.list_dir(dir).await?;
+    let entries = sandbox.sorted_entries(dir).await?;
     ctx.record_observed_read_path(adapter.visible_path(dir).to_string_lossy().as_ref());
-    entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
         if matches.len() >= opts.limit {
@@ -376,11 +338,12 @@ async fn search_directory(
             if is_binary_file(&path) || !grep_filters_match(root, &path, opts) {
                 continue;
             }
-            if let Ok(content) = sandbox.read_string(&path).await {
+            if let Ok(content) = sandbox.read_buffered(&path).await {
                 let visible = adapter.visible_path(&path);
                 let visible_str = visible.to_string_lossy();
                 ctx.record_observed_read_path(visible_str.as_ref());
-                search_file_content(&content, &visible_str, regex, opts, matches, truncated);
+                let _ = search_file_content(content, &visible_str, regex, opts, matches, truncated)
+                    .await;
             }
         }
     }
@@ -399,17 +362,20 @@ struct GrepNamespaceVisitor<'a> {
 }
 
 impl NamespaceWalkVisitor for GrepNamespaceVisitor<'_> {
+    fn accepts(&self, path: &Path) -> bool {
+        // The first eligible file after the limit sets the truncation flag,
+        // even when its name would be filtered out.
+        self.limit_reached
+            || (!is_binary_file(path) && grep_filters_match(self.root_path, path, self.opts))
+    }
+
     fn visit<'a>(&'a mut self, entry: &'a mut NamespaceWalkEntry) -> WalkFuture<'a> {
         Box::pin(async move {
             if self.limit_reached {
                 *self.truncated = true;
                 return Ok(WalkControl::Stop);
             }
-            let file_path = Path::new(&entry.path);
-            if is_binary_file(file_path)
-                || entry.stat.length > MAX_NAMESPACE_GREP_FILE_BYTES as u64
-                || !grep_filters_match(self.root_path, file_path, self.opts)
-            {
+            if entry.stat.length > MAX_NAMESPACE_GREP_FILE_BYTES as u64 {
                 return Ok(WalkControl::Continue);
             }
             let Some(fid) = entry.take_fid() else {
@@ -425,16 +391,16 @@ impl NamespaceWalkVisitor for GrepNamespaceVisitor<'_> {
                 )
                 .await
                 && !bytes.contains(&0)
-                && let Ok(content) = String::from_utf8(bytes)
             {
-                search_file_content(
-                    &content,
+                let _ = search_file_content(
+                    bytes.as_slice(),
                     &entry.path,
                     self.regex,
                     self.opts,
                     self.matches,
                     self.truncated,
-                );
+                )
+                .await;
             }
             if self.matches.len() >= self.opts.limit {
                 if *self.truncated {
@@ -468,9 +434,9 @@ async fn grep_namespace(
                 let bytes = ns
                     .read_file_bytes(root, MAX_NAMESPACE_GREP_FILE_BYTES)
                     .await?;
-                let content = String::from_utf8(bytes)
+                search_file_content(bytes.as_slice(), root, regex, opts, matches, truncated)
+                    .await
                     .map_err(|_| anyhow!("File '{root}' is not valid UTF-8"))?;
-                search_file_content(&content, root, regex, opts, matches, truncated);
             }
         }
         FileKind::Dir => {
@@ -678,9 +644,8 @@ async fn collect_glob_matches(
     found: &mut Vec<(SystemTime, String)>,
 ) -> Result<()> {
     let ignore = parent_ignore.child_for_dir(dir, base_path, sandbox);
-    let mut entries = sandbox.list_dir(dir).await?;
+    let entries = sandbox.sorted_entries(dir).await?;
     ctx.record_observed_read_path(adapter.visible_path(dir).to_string_lossy().as_ref());
-    entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
         let path = entry.path();
@@ -744,27 +709,14 @@ async fn glob_namespace(
     let mut walk_truncated = false;
 
     if stat.qid.kind == FileKind::Dir {
+        let base = Path::new(base_path);
         let (files, truncated) = ns
-            .walk_files(
-                base_path,
-                include_hidden,
-                respect_gitignore,
-                &[],
-                MAX_NAMESPACE_WALK_DEPTH,
-                MAX_NAMESPACE_WALK_ENTRIES,
-            )
+            .walk_files(base_path, include_hidden, respect_gitignore, &[], &|path| {
+                glob_re.is_match(&normalize_slashes(path.strip_prefix(base).unwrap_or(path)))
+            })
             .await?;
         walk_truncated = truncated;
-        let base = Path::new(base_path);
-        for file in files {
-            let rel = Path::new(&file.path)
-                .strip_prefix(base)
-                .unwrap_or(Path::new(&file.path));
-            let rel_slash = normalize_slashes(rel);
-            if glob_re.is_match(&rel_slash) {
-                found.push(file.path);
-            }
-        }
+        found.extend(files.into_iter().map(|file| file.path));
     }
 
     // aP Stat carries no modification timestamp (Qid.version is an opaque change token),
