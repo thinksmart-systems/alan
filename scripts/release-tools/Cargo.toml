@@ -26,3 +26,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# Optimize compression and hashing dependencies in dev builds so `alan-release manifest --verify-archives`
+# runs in ~2s instead of ~45s on CI while keeping `alan-release` itself fast to recompile (~1.7s).
+[profile.dev.package."*"]
+opt-level = 2

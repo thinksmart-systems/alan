@@ -4,10 +4,74 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-      day: monday
-      time: "04:00"
+      day: wednesday
+      time: "06:00"
       timezone: "UTC"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
+    groups:
+      cargo-workspace:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+
+  - package-ecosystem: cargo
+    directory: "/apps/alan-gui"
+    schedule:
+      interval: weekly
+      day: wednesday
+      time: "06:05"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-alan-gui:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+
+  - package-ecosystem: cargo
+    directory: "/apps/alan-comp"
+    schedule:
+      interval: weekly
+      day: wednesday
+      time: "06:10"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-alan-comp:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+
+  - package-ecosystem: cargo
+    directory: "/apps/alan-ios"
+    schedule:
+      interval: weekly
+      day: wednesday
+      time: "06:15"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-alan-ios:
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+
+  - package-ecosystem: npm
+    directory: "/website"
+    schedule:
+      interval: weekly
+      day: wednesday
+      time: "06:20"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    groups:
+      website-npm:
+        patterns:
+          - "*"
     labels:
       - dependencies
 
@@ -15,10 +79,14 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-      day: monday
-      time: "04:30"
+      day: wednesday
+      time: "06:30"
       timezone: "UTC"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     labels:
       - dependencies
       - ci

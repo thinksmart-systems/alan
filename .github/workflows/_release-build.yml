@@ -34,61 +34,96 @@ on:
         type: boolean
         required: true
       run_product_gate:
-        description: "Run offline Desktop E2E product gate in parallel with builds and require it before publishing"
+        description: "Run offline Desktop E2E product gate (or reuse exact-SHA green ci.yml product gate) in parallel with builds and require it before publishing"
         type: boolean
         required: false
         default: false
 
 permissions:
   contents: write
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  product:
+  product-reuse:
+    name: Check Exact-SHA CI Product Gate
     if: ${{ inputs.run_product_gate }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reused: ${{ steps.check.outputs.reused }}
+      reason: ${{ steps.check.outputs.reason }}
+      ci_run_id: ${{ steps.check.outputs.ci_run_id }}
+      ci_job_id: ${{ steps.check.outputs.ci_job_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Reuse exact-SHA ci.yml product gate when green or in-progress on main
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          node scripts/check-ci-product-gate.mjs \
+            --repo "$GITHUB_REPOSITORY" \
+            --target-sha "$TARGET_SHA" \
+            --ref "$GITHUB_REF" \
+            --event "$EVENT_NAME" \
+            --github-output "$GITHUB_OUTPUT" \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+
+  product:
+    needs: [product-reuse]
+    if: ${{ inputs.run_product_gate && needs.product-reuse.outputs.reused != 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/_product-gate.yml
     with:
       target_sha: ${{ inputs.target_sha }}
 
-  build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    # Serialize release builds per channel and target without cancelling an
-    # already-running build or Apple notarization pass; publication serializes
-    # separately via `release-publish` with `cancel-in-progress: false` and `queue: max`.
+  build-macos-signed:
+    name: Build (aarch64-apple-darwin)
+    if: ${{ inputs.should_sign_macos }}
+    environment: release
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    # Serialize macOS release builds per channel without cancelling an already-running
+    # build or Apple notarization pass.
     concurrency:
-      group: release-build-${{ inputs.channel }}-${{ matrix.target }}
+      group: release-build-${{ inputs.channel }}-aarch64-apple-darwin
       cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            platform: macos
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            platform: linux
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            platform: linux
+    env:
+      RELEASE_TARGET: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.target_sha || github.sha }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Validate workflow inputs
+      - &validate-inputs
+        name: Validate workflow inputs
         env:
           RELEASE_CHANNEL: ${{ inputs.channel }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -106,7 +141,6 @@ jobs:
           test -n "$RELEASE_TAG"
 
       - name: Require Apple signing and notarization secrets
-        if: matrix.platform == 'macos' && inputs.should_sign_macos
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
@@ -131,48 +165,37 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin
 
-      - name: Configure beta fast release Cargo profile
+      - &beta-fast-profile
+        name: Configure beta fast release Cargo profile
         if: inputs.channel == 'beta'
         run: |
           # Cargo's default `[profile.release]` uses opt-level=3 + thin-local LTO + 16 CGUs
           # (note: `CARGO_PROFILE_RELEASE_LTO=thin` enables cross-crate ThinLTO and is slower).
-          # Beta builds use production -O2 with thin-local LTO disabled and 64 CGUs for faster
-          # workspace codegen; emergency Stable (`release.yml`) leaves release defaults untouched.
+          # Beta builds use production -O2 with thin-local LTO disabled, 64 CGUs, and debug=0
+          # for faster workspace and `apps/alan-gui` codegen; emergency Stable (`release.yml`)
+          # leaves release defaults untouched.
           # Must run before `Swatinem/rust-cache` so its default `CARGO` env prefix hashes the
           # active beta profile into the cache key.
           {
             echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=2"
             echo "CARGO_PROFILE_RELEASE_LTO=off"
             echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64"
+            echo "CARGO_PROFILE_RELEASE_DEBUG=0"
           } >> "$GITHUB_ENV"
 
       - name: Cache Cargo dependencies (macOS CLI + GUI)
-        if: matrix.target == 'aarch64-apple-darwin'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ inputs.channel }}-${{ matrix.target }}
+          shared-key: release-${{ inputs.channel }}-aarch64-apple-darwin
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             apps/alan-gui
 
-      - name: Cache Cargo dependencies (Linux CLI)
-        if: matrix.target != 'aarch64-apple-darwin'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release-${{ inputs.channel }}-${{ matrix.target }}
-          cache-bin: false
-
-      - name: Install Linux ARM64 cross-compiler
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-
       - name: Build, sign, notarize, and package (macOS)
-        if: matrix.platform == 'macos' && inputs.should_sign_macos
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
@@ -183,11 +206,10 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_CHANNEL: ${{ inputs.channel }}
           RELEASE_COMMIT: ${{ inputs.commit_sha }}
-          RELEASE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/alan-signing"
-          mkdir -p "$work"
+          mkdir -p "$work/cli" "$work/host"
           keychain="$work/signing.keychain-db"
           p12="$work/cert.p12"
           p8="$work/AuthKey.p8"
@@ -253,6 +275,7 @@ jobs:
 
           BASE_VERSION="${RELEASE_VERSION%%+*}"
           BASE_VERSION="${BASE_VERSION%%-*}"
+          BUNDLE_VERSION="${GITHUB_RUN_NUMBER:-$BASE_VERSION}"
           export ALAN_TARGET="$RELEASE_TARGET"
           export ALAN_RELEASE_VERSION="$RELEASE_VERSION"
           export ALAN_RELEASE_CHANNEL="$RELEASE_CHANNEL"
@@ -262,79 +285,52 @@ jobs:
           export ALAN_RELEASE_OUT_DIR="$PWD/dist"
           export ALAN_SIGN_IDENTITY="$identity"
           export ALAN_SIGN_KEYCHAIN="$keychain"
-          export ALAN_NOTARY_KEY="$p8"
-          export ALAN_NOTARY_KEY_ID="$ASC_API_KEY_ID"
-          export ALAN_NOTARY_ISSUER="$ASC_API_ISSUER_ID"
-          export ALAN_SIGN_PROOF_OUT="$PWD/dist/signing-proof-${RELEASE_TARGET}.txt"
-          export ALAN_NOTARY_JSON_OUT="$PWD/dist/notary-${RELEASE_TARGET}.json"
-          export ALAN_REQUIRE_NOTARIZE=1
-          ./scripts/assemble-cli-release.sh
 
-          ALAN_SIGN_PROOF_OUT="$PWD/dist/signing-proof-host-${RELEASE_TARGET}.txt" \
-          ALAN_NOTARY_JSON_OUT="$PWD/dist/notary-host-${RELEASE_TARGET}.json" \
-            ./scripts/assemble-cli-release.sh --variant host
+          # 1. Build and Developer-ID sign all three macOS artifacts (CLI, Host, Alan.app)
+          #    without serializing on Apple notarization between builds.
+          ./scripts/assemble-cli-release.sh --skip-notarize
+          ./scripts/assemble-cli-release.sh --variant host --skip-notarize
 
-          if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
-            tar -xzf "dist/alan-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" -C "$work" ./alan
-            mv "$work/alan" "$work/alan-cli"
-            chmod 755 "$work/alan-cli"
-            ALAN_TARGET="$RELEASE_TARGET" \
-            ALAN_APP_VERSION="$BASE_VERSION" \
-            ALAN_APP_BUNDLE_VERSION="${GITHUB_RUN_NUMBER:-$BASE_VERSION}" \
-            ALAN_SKIP_CLI_BUILD=1 \
-            ALAN_CLI_BIN="$work/alan-cli" \
-            ALAN_OUT_DIR="$work/app-out" \
-            ALAN_CODESIGN_IDENTITY="$identity" \
-            ALAN_SIGN_KEYCHAIN="$keychain" \
-            ALAN_NOTARY_KEY="$p8" \
-            ALAN_NOTARY_KEY_ID="$ASC_API_KEY_ID" \
-            ALAN_NOTARY_ISSUER="$ASC_API_ISSUER_ID" \
-            ALAN_APP_NOTARY_JSON_OUT="$PWD/dist/notary-app-${RELEASE_TARGET}.json" \
-            ALAN_APP_SIGN_PROOF_OUT="$PWD/dist/signing-proof-app-${RELEASE_TARGET}.txt" \
-            ALAN_REQUIRE_NOTARIZE=1 \
-            ALAN_PACKAGE_ZIP_OUT="$PWD/dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip" \
-              ./scripts/assemble-macos-app.sh
-          fi
+          tar -xzf "dist/alan-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" -C "$work/cli" ./alan
+          chmod 755 "$work/cli/alan"
+          tar -xzf "dist/alan-host-${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" -C "$work/host" ./alan
+          chmod 755 "$work/host/alan"
 
-      - name: Build and package (unsigned / Linux)
-        if: matrix.platform != 'macos' || !inputs.should_sign_macos
-        env:
-          ALAN_TARGET: ${{ matrix.target }}
-          ALAN_RELEASE_VERSION: ${{ inputs.version }}
-          ALAN_RELEASE_CHANNEL: ${{ inputs.channel }}
-          ALAN_BUILD_COMMIT: ${{ inputs.commit_sha }}
-          ALAN_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: |
-          set -euo pipefail
-          BASE_VERSION="${ALAN_RELEASE_VERSION%%+*}"
-          BASE_VERSION="${BASE_VERSION%%-*}"
-          export ALAN_BUILD_VERSION="$BASE_VERSION"
-          export ALAN_BUILD_CHANNEL="stable"
-          ./scripts/assemble-cli-release.sh
-          ./scripts/assemble-cli-release.sh --variant host
-          if [ "${ALAN_TARGET}" = "aarch64-apple-darwin" ]; then
-            app_tmp="$(mktemp -d)"
-            tar -xzf "dist/alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.tar.gz" -C "$app_tmp" ./alan
-            mv "$app_tmp/alan" "$app_tmp/alan-cli"
-            chmod 755 "$app_tmp/alan-cli"
-            ALAN_APP_VERSION="$BASE_VERSION" \
-            ALAN_APP_BUNDLE_VERSION="${GITHUB_RUN_NUMBER:-$BASE_VERSION}" \
-            ALAN_SKIP_CLI_BUILD=1 \
-            ALAN_CLI_BIN="$app_tmp/alan-cli" \
-            ALAN_OUT_DIR="$app_tmp/app-out" \
-            ALAN_PACKAGE_ZIP_OUT="$PWD/dist/Alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.zip" \
-              ./scripts/assemble-macos-app.sh
-            rm -rf "$app_tmp"
-          fi
+          ALAN_TARGET="$RELEASE_TARGET" \
+          ALAN_APP_VERSION="$BASE_VERSION" \
+          ALAN_APP_BUNDLE_VERSION="$BUNDLE_VERSION" \
+          ALAN_SKIP_CLI_BUILD=1 \
+          ALAN_CLI_BIN="$work/cli/alan" \
+          ALAN_OUT_DIR="$work/app-out" \
+          ALAN_CODESIGN_IDENTITY="$identity" \
+          ALAN_SIGN_KEYCHAIN="$keychain" \
+          ALAN_SKIP_NOTARIZE=1 \
+            ./scripts/assemble-macos-app.sh
+
+          # 2. Submit all three signed artifacts to Apple notarytool in parallel,
+          #    wait concurrently on all three submission IDs, staple Alan.app with
+          #    exponential backoff, verify, write proofs/receipts, and package Alan.app zip.
+          ./scripts/notarize-macos-batch.sh \
+            --cli-binary "$work/cli/alan" \
+            --cli-proof-out "$PWD/dist/signing-proof-${RELEASE_TARGET}.txt" \
+            --cli-notary-json-out "$PWD/dist/notary-${RELEASE_TARGET}.json" \
+            --host-binary "$work/host/alan" \
+            --host-proof-out "$PWD/dist/signing-proof-host-${RELEASE_TARGET}.txt" \
+            --host-notary-json-out "$PWD/dist/notary-host-${RELEASE_TARGET}.json" \
+            --app-bundle "$work/app-out/Alan.app" \
+            --app-version "$BASE_VERSION" \
+            --app-bundle-version "$BUNDLE_VERSION" \
+            --app-target "$RELEASE_TARGET" \
+            --app-proof-out "$PWD/dist/signing-proof-app-${RELEASE_TARGET}.txt" \
+            --app-notary-json-out "$PWD/dist/notary-app-${RELEASE_TARGET}.json" \
+            --app-zip-out "$PWD/dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip" \
+            --identity "$identity" \
+            --notary-key "$p8" \
+            --notary-key-id "$ASC_API_KEY_ID" \
+            --notary-issuer "$ASC_API_ISSUER_ID"
 
       - name: Verify notarization acceptance (macOS)
-        if: matrix.platform == 'macos' && inputs.should_sign_macos
         env:
-          RELEASE_TARGET: ${{ matrix.target }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
@@ -352,31 +348,29 @@ jobs:
           grep -F -q "signed=true" "$host_proof"
           grep -F -q "notarized=true" "$host_proof"
           jq -Rse 'sub("^[^{]*"; "") | fromjson | select(.status == "Accepted") | {id, status}' "$host_notary"
-          if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
-            app_notary="dist/notary-app-${RELEASE_TARGET}.json"
-            app_proof="dist/signing-proof-app-${RELEASE_TARGET}.txt"
-            app_zip="dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
-            test -f "$app_notary"
-            test -f "$app_proof"
-            test -f "$app_zip"
-            grep -F -q "signed=true" "$app_proof"
-            grep -F -q "notarized=true" "$app_proof"
-            grep -F -q "source=Notarized Developer ID" "$app_proof"
-            jq -Rse 'sub("^[^{]*"; "") | fromjson | select(.status == "Accepted") | {id, status}' "$app_notary"
-            verify_app_dir="$(mktemp -d)"
-            trap 'rm -rf "$verify_app_dir"' EXIT
-            ditto -xk "$app_zip" "$verify_app_dir"
-            codesign --verify --deep --strict --verbose=2 "$verify_app_dir/Alan.app"
-            xcrun stapler validate "$verify_app_dir/Alan.app"
-            spctl --assess --type execute --verbose=4 "$verify_app_dir/Alan.app"
-          fi
+          app_notary="dist/notary-app-${RELEASE_TARGET}.json"
+          app_proof="dist/signing-proof-app-${RELEASE_TARGET}.txt"
+          app_zip="dist/Alan-${RELEASE_VERSION}-${RELEASE_TARGET}.zip"
+          test -f "$app_notary"
+          test -f "$app_proof"
+          test -f "$app_zip"
+          grep -F -q "signed=true" "$app_proof"
+          grep -F -q "notarized=true" "$app_proof"
+          grep -F -q "source=Notarized Developer ID" "$app_proof"
+          jq -Rse 'sub("^[^{]*"; "") | fromjson | select(.status == "Accepted") | {id, status}' "$app_notary"
+          verify_app_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_app_dir"' EXIT
+          ditto -xk "$app_zip" "$verify_app_dir"
+          codesign --verify --deep --strict --verbose=2 "$verify_app_dir/Alan.app"
+          xcrun stapler validate "$verify_app_dir/Alan.app"
+          spctl --assess --type execute --verbose=4 "$verify_app_dir/Alan.app"
 
-      - name: Verify packaged archive and checksum
+      - &verify-packaged-archives
+        name: Verify packaged archive and checksum
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_CHANNEL: ${{ inputs.channel }}
           RELEASE_COMMIT: ${{ inputs.commit_sha }}
-          RELEASE_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           BASE_VERSION="${RELEASE_VERSION%%+*}"
@@ -435,31 +429,199 @@ jobs:
 
       - name: Upload target release artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-aarch64-apple-darwin
+          path: dist/
+          if-no-files-found: warn
+
+  build-macos-unsigned:
+    name: Build Unsigned (aarch64-apple-darwin)
+    if: ${{ !inputs.should_sign_macos }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    concurrency:
+      group: release-build-${{ inputs.channel }}-aarch64-apple-darwin
+      cancel-in-progress: false
+    env:
+      RELEASE_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - *validate-inputs
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
+        with:
+          targets: aarch64-apple-darwin
+
+      - *beta-fast-profile
+
+      - name: Cache Cargo dependencies (macOS CLI + GUI, read-only dry-run)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-${{ inputs.channel }}-aarch64-apple-darwin
+          cache-bin: false
+          save-if: false
+          workspaces: |
+            .
+            apps/alan-gui
+
+      - name: Build and package (unsigned macOS dry-run)
+        env:
+          ALAN_TARGET: aarch64-apple-darwin
+          ALAN_RELEASE_VERSION: ${{ inputs.version }}
+          ALAN_RELEASE_CHANNEL: ${{ inputs.channel }}
+          ALAN_BUILD_COMMIT: ${{ inputs.commit_sha }}
+          ALAN_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
+        run: |
+          set -euo pipefail
+          BASE_VERSION="${ALAN_RELEASE_VERSION%%+*}"
+          BASE_VERSION="${BASE_VERSION%%-*}"
+          export ALAN_BUILD_VERSION="$BASE_VERSION"
+          export ALAN_BUILD_CHANNEL="stable"
+          ./scripts/assemble-cli-release.sh
+          ./scripts/assemble-cli-release.sh --variant host
+          app_tmp="$(mktemp -d)"
+          trap 'rm -rf "$app_tmp"' EXIT
+          tar -xzf "dist/alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.tar.gz" -C "$app_tmp" ./alan
+          mv "$app_tmp/alan" "$app_tmp/alan-cli"
+          chmod 755 "$app_tmp/alan-cli"
+          ALAN_APP_VERSION="$BASE_VERSION" \
+          ALAN_APP_BUNDLE_VERSION="${GITHUB_RUN_NUMBER:-$BASE_VERSION}" \
+          ALAN_SKIP_CLI_BUILD=1 \
+          ALAN_CLI_BIN="$app_tmp/alan-cli" \
+          ALAN_OUT_DIR="$app_tmp/app-out" \
+          ALAN_PACKAGE_ZIP_OUT="$PWD/dist/Alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.zip" \
+            ./scripts/assemble-macos-app.sh
+
+      - *verify-packaged-archives
+
+      - name: Upload target release artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-aarch64-apple-darwin
+          path: dist/
+          if-no-files-found: warn
+
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    # Serialize Linux release builds per channel and target without cancelling an
+    # already-running pass.
+    concurrency:
+      group: release-build-${{ inputs.channel }}-${{ matrix.target }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - *validate-inputs
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install fast linker (mold) for Linux x86_64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: mold
+
+      - name: Configure fast linker for Linux x86_64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          # Must run before `Swatinem/rust-cache` so RUSTFLAGS hashes cleanly into the x86_64 cache key.
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+      - *beta-fast-profile
+
+      - name: Cache Cargo dependencies (Linux CLI)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ inputs.channel }}-${{ matrix.target }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Build and package (Linux)
+        env:
+          ALAN_TARGET: ${{ matrix.target }}
+          ALAN_RELEASE_VERSION: ${{ inputs.version }}
+          ALAN_RELEASE_CHANNEL: ${{ inputs.channel }}
+          ALAN_BUILD_COMMIT: ${{ inputs.commit_sha }}
+          ALAN_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          set -euo pipefail
+          BASE_VERSION="${ALAN_RELEASE_VERSION%%+*}"
+          BASE_VERSION="${BASE_VERSION%%-*}"
+          export ALAN_BUILD_VERSION="$BASE_VERSION"
+          export ALAN_BUILD_CHANNEL="stable"
+          ./scripts/assemble-cli-release.sh
+          ./scripts/assemble-cli-release.sh --variant host
+
+      - *verify-packaged-archives
+
+      - name: Upload target release artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
           path: dist/
           if-no-files-found: warn
 
   release:
-    name: Manifest & Publish Release
-    needs: [build, product]
-    if: ${{ always() && !cancelled() && needs.build.result == 'success' && (inputs.run_product_gate && needs.product.result == 'success' || !inputs.run_product_gate && needs.product.result == 'skipped') }}
+    name: Manifest & Verify Release
+    needs: [build, build-macos-signed, build-macos-unsigned, product-reuse, product]
+    if: ${{ always() && !cancelled() && needs.build.result == 'success' && ((inputs.should_sign_macos && needs.build-macos-signed.result == 'success' && needs.build-macos-unsigned.result == 'skipped') || (!inputs.should_sign_macos && needs.build-macos-unsigned.result == 'success' && needs.build-macos-signed.result == 'skipped')) && ((!inputs.run_product_gate && needs.product-reuse.result == 'skipped' && needs.product.result == 'skipped') || (inputs.run_product_gate && needs.product-reuse.result == 'success' && ((needs.product-reuse.outputs.reused == 'true' && needs.product.result == 'skipped') || (needs.product-reuse.outputs.reused == 'false' && needs.product.result == 'success')))) }}
     runs-on: ubuntu-latest
-    # Serialize release asset publication with promote-stable.yml so a rolling
-    # beta --clobber upload cannot race with a stable promotion's digest snapshot,
-    # and keep `queue: max` so pending stable releases or promotions are never dropped.
-    concurrency:
-      group: release-publish
-      cancel-in-progress: false
-      queue: max
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Download built target artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: release-assets
@@ -470,6 +632,7 @@ jobs:
         with:
           shared-key: release-tools
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: scripts/release-tools
 
       - name: Generate latest.json and checksums.txt
@@ -509,24 +672,61 @@ jobs:
           cat release-assets/checksums.txt
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: alan-${{ inputs.channel }}-${{ inputs.version }}-release-bundle
           path: release-assets/
           if-no-files-found: error
+
+      - name: Upload prebuilt alan-release tool for publish job
+        if: inputs.should_publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: alan-release-bin-${{ inputs.channel }}-${{ inputs.version }}
+          path: scripts/release-tools/target/debug/alan-release
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [release]
+    if: ${{ inputs.should_publish }}
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # Serialize release asset publication with promote-stable.yml so a rolling
+    # beta --clobber upload cannot race with a stable promotion's digest snapshot,
+    # and keep `queue: max` so pending stable releases or promotions are never dropped.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alan-${{ inputs.channel }}-${{ inputs.version }}-release-bundle
+          path: release-assets
+
+      - name: Download prebuilt alan-release binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alan-release-bin-${{ inputs.channel }}-${{ inputs.version }}
+          path: ${{ runner.temp }}/release-tools-bin
 
       - name: Mint GitHub App release publish token
         id: release_app_token
         if: inputs.should_publish && inputs.channel == 'beta' && vars.MERGE_QUEUE_APP_ID != ''
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
           private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-workflows: write
 
       - name: Publish GitHub Release
-        if: inputs.should_publish
         env:
           # Keep default `github.token` for release API calls (so emergency
           # `workflow_dispatch` tag creation does not re-trigger `release.yml`).
@@ -537,6 +737,7 @@ jobs:
           # installation token (`MERGE_QUEUE_APP_ID`) or optional `RELEASE_PUBLISH_TOKEN`
           # (`Contents: write` + `Workflows: write`) only on `workflows`-permission rejection.
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_PUBLISH_TOKEN: ${{ steps.release_app_token.outputs.token || secrets.RELEASE_PUBLISH_TOKEN }}
           TAG: ${{ inputs.tag }}
           VERSION: ${{ inputs.version }}
@@ -546,6 +747,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          ALAN_RELEASE_BIN="$RUNNER_TEMP/release-tools-bin/alan-release"
+          chmod 755 "$ALAN_RELEASE_BIN"
+
           payload_assets=(
             release-assets/alan-"${VERSION}"-*.tar.gz
             release-assets/alan-"${VERSION}"-*.tar.gz.sha256
@@ -603,7 +807,7 @@ jobs:
 
           verify_payload() {
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" |
-              scripts/release-tools/target/debug/alan-release verify-payload "${payload_assets[@]}"
+              "$ALAN_RELEASE_BIN" verify-payload "${payload_assets[@]}"
           }
 
           update_beta_tag() {
@@ -688,11 +892,10 @@ jobs:
 
             old_assets="$readback_dir/old-beta-assets"
             gh release view beta --json assets |
-              scripts/release-tools/target/debug/alan-release old-beta-assets "$VERSION" > "$old_assets"
-            while IFS= read -r name; do
-              echo "Pruning old beta asset: $name"
-              gh release delete-asset beta "$name" --yes
-            done < "$old_assets"
+              "$ALAN_RELEASE_BIN" old-beta-assets "$VERSION" > "$old_assets"
+            if [ -s "$old_assets" ]; then
+              xargs -r -d '\n' -P 4 -I {} sh -c 'echo "Pruning old beta asset: $1"; gh release delete-asset beta "$1" --yes' _ {} < "$old_assets"
+            fi
           else
             prerelease_flags=()
             edit_prerelease_flags=(--prerelease=false)

@@ -27,6 +27,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 # Serialize emergency full-rebuild Stable Releases without being cancelled by
 # or blocked behind rolling Beta builds, retaining `queue: max` so queued tags
@@ -36,10 +37,15 @@ concurrency:
   cancel-in-progress: false
   queue: max
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   prepare:
     name: Validate Version & Tag
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_build: ${{ steps.promotion_guard.outputs.should_build }}
       version: ${{ steps.meta.outputs.version }}
@@ -49,7 +55,7 @@ jobs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
       should_sign_macos: ${{ steps.meta.outputs.should_sign_macos }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Skip emergency rebuild for promoted Stable tags
         id: promotion_guard
@@ -93,6 +99,15 @@ jobs:
           fi
 
           echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cache release-tools Cargo dependencies
+        if: steps.promotion_guard.outputs.should_build == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-tools
+          cache-bin: false
+          save-if: false
+          workspaces: scripts/release-tools
 
       - name: Resolve and validate release metadata
         id: meta

@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 # Never cancel an in-flight Release Beta build or Apple notarization run.
 # Serialize beta runs under one non-cancelling workflow group so the active run
@@ -35,10 +36,15 @@ concurrency:
   group: release-beta
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   prepare:
     name: Compute Beta Version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_build: ${{ steps.debounce.outputs.should_build }}
       skip_reason: ${{ steps.debounce.outputs.reason }}
@@ -49,12 +55,12 @@ jobs:
       should_publish: ${{ steps.debounce.outputs.should_build == 'true' && steps.meta.outputs.should_publish || 'false' }}
       should_sign_macos: ${{ steps.debounce.outputs.should_build == 'true' && steps.meta.outputs.should_sign_macos || 'false' }}
     steps:
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -113,6 +119,7 @@ jobs:
         with:
           shared-key: release-tools
           cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: scripts/release-tools
 
       - name: Resolve beta version and build metadata
@@ -134,8 +141,9 @@ jobs:
     # Inherits Apple signing/notarization secrets plus optional `RELEASE_PUBLISH_TOKEN`
     # (`Contents: write` + `Workflows: write`) for advancing rolling tag `beta` across
     # `.github/workflows/*` changes (falls back to `github.token` when unset).
-    # `run_product_gate: true` runs `_product-gate.yml` in parallel with all target builds
-    # while gating final `Manifest & Publish Release` fail-closed on both `build` and `product`.
+    # `run_product_gate: true` reuses an exact-SHA green `ci.yml` product gate when available
+    # (or falls back to `_product-gate.yml`) in parallel with target builds while gating final
+    # `Manifest & Verify Release` / `Publish GitHub Release` fail-closed.
     secrets: inherit
     with:
       version: ${{ needs.prepare.outputs.version }}

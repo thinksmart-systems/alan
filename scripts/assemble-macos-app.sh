@@ -16,6 +16,7 @@ ALAN_SKIP_CLI_BUILD="${ALAN_SKIP_CLI_BUILD:-0}"
 ALAN_SKIP_GUI_BUILD="${ALAN_SKIP_GUI_BUILD:-0}"
 ALAN_OUT_DIR="${ALAN_OUT_DIR:-$GUI_DIR/dist}"
 ALAN_REQUIRE_NOTARIZE="${ALAN_REQUIRE_NOTARIZE:-0}"
+ALAN_SKIP_NOTARIZE="${ALAN_SKIP_NOTARIZE:-0}"
 ALAN_APP_SIGN_PROOF_OUT="${ALAN_APP_SIGN_PROOF_OUT:-}"
 ALAN_BUILD_COMMIT="${ALAN_BUILD_COMMIT:-}"
 if [ -n "$ALAN_BUILD_COMMIT" ] && [[ ! "$ALAN_BUILD_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
@@ -152,21 +153,72 @@ details_out=""
 stapler_out=""
 spctl_out=""
 
+codesign_with_retry() {
+  local target="$1"
+  shift
+  local attempt=1
+  while true; do
+    local err_file
+    err_file="$(mktemp)"
+    if codesign "$@" "$target" 2>"$err_file"; then
+      rm -f "$err_file"
+      return 0
+    fi
+    if [ "$attempt" -ge 3 ] || ! grep -qi "timestamp" "$err_file"; then
+      cat "$err_file" >&2
+      rm -f "$err_file"
+      return 1
+    fi
+    echo "warning: codesign timestamp failed for $target, retry $attempt..." >&2
+    rm -f "$err_file"
+    attempt=$((attempt + 1))
+    sleep $((attempt * 2))
+  done
+}
+
+staple_with_retry() {
+  local target="$1"
+  local max_attempts="${ALAN_STAPLER_MAX_ATTEMPTS:-5}"
+  local delay="${ALAN_STAPLER_RETRY_DELAY:-5}"
+  local attempt=1
+  while true; do
+    local rc=0
+    xcrun stapler staple "$target" && return 0 || rc=$?
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      echo "error: xcrun stapler staple failed after ${attempt} attempts (last exit=${rc})" >&2
+      return "$rc"
+    fi
+    # Apple CloudKit ticket propagation frequently returns transient exit code 65
+    # immediately after notarytool reports Accepted; retry with exponential backoff.
+    echo "warning: xcrun stapler staple exited ${rc} on attempt ${attempt}/${max_attempts}; retrying in ${delay}s..." >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+    delay=$((delay * 2))
+  done
+}
+
+if [ "$ALAN_SKIP_NOTARIZE" = "1" ] && [ "$ALAN_REQUIRE_NOTARIZE" = "1" ]; then
+  echo "error: ALAN_SKIP_NOTARIZE=1 cannot be combined with ALAN_REQUIRE_NOTARIZE=1" >&2
+  exit 1
+fi
+
 if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
   echo "Signing Alan.app with identity: $SIGN_IDENTITY"
   keychain_args=()
   if [ -n "$SIGN_KEYCHAIN" ]; then
     keychain_args=(--keychain "$SIGN_KEYCHAIN")
   fi
-  codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Resources/bin/alan"
-  codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/MacOS/Alan"
-  codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+  codesign_with_retry "$APP_BUNDLE/Contents/Resources/bin/alan" --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY"
+  codesign_with_retry "$APP_BUNDLE/Contents/MacOS/Alan" --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY"
+  codesign_with_retry "$APP_BUNDLE" --force --options runtime --timestamp "${keychain_args[@]}" --sign "$SIGN_IDENTITY"
   verify_out="$(codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE" 2>&1)"
   printf '%s\n' "$verify_out"
   details_out="$(codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1)"
   is_signed=true
 
-  if [ -n "${ALAN_NOTARY_KEY:-}" ] && [ -n "${ALAN_NOTARY_KEY_ID:-}" ] && [ -n "${ALAN_NOTARY_ISSUER:-}" ]; then
+  if [ "$ALAN_SKIP_NOTARIZE" = "1" ]; then
+    echo "Skipping Alan.app notarization (ALAN_SKIP_NOTARIZE=1)."
+  elif [ -n "${ALAN_NOTARY_KEY:-}" ] && [ -n "${ALAN_NOTARY_KEY_ID:-}" ] && [ -n "${ALAN_NOTARY_ISSUER:-}" ]; then
     notary_tmp="$(mktemp -d)"
     notary_zip="$notary_tmp/Alan-notarize.zip"
     notary_json="${ALAN_APP_NOTARY_JSON_OUT:-$notary_tmp/notary-app.json}"
@@ -184,7 +236,7 @@ if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
     notary_id="$(printf '%s\n' "$parsed_notary" | sed -n '1p')"
     notary_status="$(printf '%s\n' "$parsed_notary" | sed -n '2p')"
     printf 'app notary id=%s status=%s\n' "$notary_id" "$notary_status"
-    xcrun stapler staple "$APP_BUNDLE"
+    staple_with_retry "$APP_BUNDLE"
     stapler_out="$(xcrun stapler validate "$APP_BUNDLE" 2>&1)"
     printf '%s\n' "$stapler_out"
     spctl_out="$(spctl --assess --type execute --verbose=4 "$APP_BUNDLE" 2>&1)"
