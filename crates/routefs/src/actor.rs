@@ -98,8 +98,7 @@ struct RuleEntry {
 struct RouteFid {
     node: Node,
     mode: Option<OpenMode>,
-    write_buf: Vec<u8>,
-    wrote: bool,
+    document: alan_ap::Document,
     pending_rule_create: bool,
     observed_rule_version: Option<u32>,
 }
@@ -110,8 +109,7 @@ impl RouteFid {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            wrote: false,
+            document: Default::default(),
             pending_rule_create: false,
             observed_rule_version,
         }
@@ -121,8 +119,7 @@ impl RouteFid {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            wrote: false,
+            document: Default::default(),
             pending_rule_create: true,
             observed_rule_version: None,
         }
@@ -439,21 +436,13 @@ impl FileServerActor for RouteFsActor {
         if !matches!(node, Node::Send | Node::Rule(_)) {
             return Err(ErrorCode::Unsupported);
         }
-        if let Node::Rule(name) = &node {
-            self.ensure_current_rule_fid(f, name)?;
-        }
-        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-        if end > MAX_DOC_BYTES {
-            return Err(ErrorCode::BadRequest);
-        }
+        let valid = match &node {
+            Node::Rule(name) => self.ensure_current_rule_fid(f, name),
+            _ => Ok(()),
+        };
         let f = self.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-        if f.write_buf.len() < end {
-            f.write_buf.resize(end, 0);
-        }
-        f.write_buf[start..end].copy_from_slice(data);
-        f.wrote = true;
-        Ok(data.len() as u32)
+        valid.inspect_err(|_| f.document.fail())?;
+        f.document.write(offset, data, MAX_DOC_BYTES)
     }
 
     fn stat(&mut self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -524,26 +513,26 @@ impl FileServerActor for RouteFsActor {
             return Ok(());
         }
         let f = self.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
-        match f.node {
-            Node::Send if f.wrote => self.route_message(&f.write_buf),
-            Node::Rule(name) if f.wrote && f.pending_rule_create => {
-                let spec: RuleSpec = match serde_json::from_slice(&f.write_buf) {
+        match (&f.node, f.document.written()) {
+            (Node::Send, Some(bytes)) => self.route_message(bytes),
+            (Node::Rule(name), Some(bytes)) if f.pending_rule_create => {
+                let spec: RuleSpec = match serde_json::from_slice(bytes) {
                     Ok(spec) => spec,
                     Err(_) => {
-                        self.abandon_pending_rule(&name);
+                        self.abandon_pending_rule(name);
                         return Err(ErrorCode::BadRequest);
                     }
                 };
-                self.commit_pending_rule(name, spec)
+                self.commit_pending_rule(name.clone(), spec)
             }
-            Node::Rule(ref name) if f.wrote => {
+            (Node::Rule(name), Some(bytes)) => {
                 self.ensure_current_rule_fid(&f, name)?;
                 let spec: RuleSpec =
-                    serde_json::from_slice(&f.write_buf).map_err(|_| ErrorCode::BadRequest)?;
+                    serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
                 self.install_rule(name.clone(), spec)
             }
-            Node::Rule(name) if f.pending_rule_create => {
-                self.abandon_pending_rule(&name);
+            (Node::Rule(name), None) if f.pending_rule_create => {
+                self.abandon_pending_rule(name);
                 Ok(())
             }
             _ => Ok(()),

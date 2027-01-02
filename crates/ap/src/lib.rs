@@ -14,6 +14,7 @@
 #![deny(unsafe_code, clippy::print_stdout, clippy::print_stderr)]
 
 mod actor;
+mod document;
 pub mod reference;
 mod server;
 mod stream;
@@ -26,11 +27,12 @@ pub use actor::{
     spawn_file_actor,
 };
 
+pub use document::Document;
 pub use server::{
     FileServer, ImportedFileServer, InProcessTransport, ProcessEvent, ProcessEventSink,
     ProcessEventSource, ProcessInputEventSink, ProcessInputEventSource, ProcessIoEventKind,
     ProcessIoEventSink, ProcessIoEventSource, ProcessOutputEventSink, ProcessOutputEventSource,
-    WireTransportClient, export_file_server,
+    WireTransportClient, export_file_server, write_chunks,
 };
 pub use stream::Stream;
 pub use types::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
