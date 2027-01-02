@@ -25,6 +25,7 @@ pub mod discovery;
 #[cfg(test)]
 mod dst_tests;
 mod frame_telemetry;
+pub mod greeter;
 pub mod host_runner;
 mod inspector;
 mod integrations;
