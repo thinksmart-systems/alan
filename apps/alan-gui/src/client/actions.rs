@@ -577,9 +577,11 @@ impl Session {
                     )
                     .await
             {
-                receipt.evaluation = receipt
-                    .checked_output(&result, &bytes)
-                    .map(|e| e.in_scope(agent));
+                if let Some(e) = receipt.checked_output(&result, &bytes) {
+                    receipt.evaluation = Some(e.in_scope(agent));
+                } else if let Some(e) = receipt.observed_output(&result, &bytes) {
+                    receipt.observed_evaluation = Some(e.in_scope(agent));
+                }
             }
             // A dispatch title only contains role, PID and state. Read the
             // answer after final publication, never the initial launch note.
@@ -754,15 +756,15 @@ mod tests {
         assert_eq!(checked.action, "a1");
         assert_eq!(checked.submission, "sent");
         assert_eq!(checked.source, serde_json::to_string(&p).unwrap());
-        assert!(checked.effect_class.allows_pure_replay());
-        assert_eq!(rows[0].provenance().status_code(), "resolved");
+        assert!(checked.effect_class.allows_pure_replay() && rows[0].observed_evaluation.is_none());
+        assert!(rows[0].provenance().resolved().is_some());
     }
 
     #[tokio::test]
     async fn actions_project_observed_codemode_and_reject_prose_or_truncated_output() {
         let s = fixture().await;
         let meta = r#"{"exit_code":0,"call_id":"c","submission_id":"s","preview_truncated":true,"result_preview":"prose","taint_provenance":{"kind":"third_party_mcp","source":"mcp_docs_search"}}"#;
-        let obs = r#"{"success":true,"truncated":false,"value":1,"proposals":[{"kind":"edit_file"}],"dispatched":false,"stats":{"ap_calls":2,"bytes_read":256,"decisions_used":1},"decisions":[{"model":"s1","provider":"mock"}],"mcp_calls":[{"server":"docs","tool":"search"}]}"#;
+        let obs = r#"{"success":true,"truncated":false,"value":1,"proposals":[{"kind":"edit_file"}],"dispatched":false,"stats":{"elapsed_ms":4,"ap_calls":2,"bytes_read":256,"decisions_used":1}}"#;
         for (f, v) in [
             ("name", "codemode"),
             ("status", "completed"),
@@ -774,26 +776,23 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let rec = s.actions("/agent", &mut Vec::new(), &mut []).await.0[0]
-            .provenance()
-            .resolved()
-            .unwrap()
-            .clone();
-        assert!(
-            !rec.effect_class.allows_pure_replay() && rec.effect_class.has_third_party_mcp_taint()
-        );
-        for bad in [
+        let row = &s.actions("/agent", &mut Vec::new(), &mut []).await.0[0];
+        let prov = row.provenance();
+        let fx = &prov.resolved().unwrap().effect_class;
+        assert!(row.evaluation.is_none() && row.observed_evaluation.is_some());
+        assert!(!fx.allows_pure_replay() && fx.has_third_party_mcp_taint());
+        let bads = [
             "Done: 2 hits.",
             r#"{"success":true,"truncated":true,"value":1,"stats":{"ap_calls":1}}"#,
-        ] {
+        ];
+        for bad in bads {
             s.shell
                 .write("/agent/actions/a1/output", bad.as_bytes())
                 .await
                 .unwrap();
             let r = &s.actions("/agent", &mut Vec::new(), &mut []).await.0[0];
-            assert!(
-                r.evaluation.is_none() && r.provenance().status_code() == "insufficient_evidence"
-            );
+            assert!(r.evaluation.is_none() && r.observed_evaluation.is_none());
+            assert!(r.provenance().resolved().is_none());
         }
     }
 
