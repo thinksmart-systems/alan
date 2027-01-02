@@ -14,14 +14,14 @@ higher-leverage workflows remain:
    in-memory JS call stack cannot serialize across a Host restart or cleanly
    reconcile half-applied loop iterations.
 2. **Composable deterministic code + bounded System 1 / read-only MCP queries**:
-   Per [ADR-0055](../../../docs/adr/0055-agent-machine-composes-typed-capabilities.md)
-   and [ADR-0065](../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md),
+   Per [ADR-0055](../../../../docs/adr/0055-agent-machine-composes-typed-capabilities.md)
+   and [ADR-0065](../../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md),
    combining deterministic filtering with bounded finite-choice decisions
    (`/mnt/llm/system1`) and read-only `mcp2fs` queries (`ToolCapability::Read`)
    inside a single `codemode` script avoids full System 2 turns for repetitive
    triage and pagination while keeping all mutating effects outside the VM.
 
-Phase 2 follows [ADR-0077](../../../docs/adr/0077-self-hosting-personal-computing.md)'s
+Phase 2 follows [ADR-0077](../../../../docs/adr/0077-self-hosting-personal-computing.md)'s
 explicit rule (*"Run pure comparisons on captured data. Preview effects as
 proposals. The original owner checks current authority and exact inputs at
 execution."*): scripts stay strictly non-mutating inside the worker and emit
