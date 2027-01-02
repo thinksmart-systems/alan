@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use alan_agent_engine::{list_existing_memory_domains, resolve_domain_store_dir};
+use alan_agent_engine::{MemoryDomain, list_existing_memory_domains, resolve_domain_store_dir};
 use alan_ap::{
     ErrorCode, Fid, FileKind, FileServer, InProcessTransport, Offset, OpenMode, Qid, Stat,
 };
@@ -19,11 +19,54 @@ use alan_kernel::{Access, LiveNamespace, MountFs, Namespace};
 use anyhow::Result;
 use async_trait::async_trait;
 
+#[path = "local_memory/recall.rs"]
+mod recall;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MountedDomain {
+    domain: MemoryDomain,
     dir: PathBuf,
     dev: u64,
     ino: u64,
+}
+
+impl MountedDomain {
+    fn resolve(stores_root: &Path, domain: MemoryDomain) -> Result<Self> {
+        let dir = resolve_domain_store_dir(stores_root, &domain)?;
+        let meta = std::fs::symlink_metadata(&dir)?;
+        anyhow::ensure!(meta.is_dir(), "expected a Memory Store directory");
+        let (dev, ino) = dir_identity(&meta);
+        Ok(Self {
+            domain,
+            dir,
+            dev,
+            ino,
+        })
+    }
+
+    fn transport(&self, stores_root: &Path, access: Access) -> Result<InProcessTransport> {
+        let backing = HostDirFs::new(
+            &self.dir,
+            match access {
+                Access::ReadOnly => HostDirAccess::ReadOnly,
+                Access::ReadWrite => HostDirAccess::ReadWrite,
+            },
+        )?;
+        let mut ns = Namespace::new();
+        ns.mount("/", InProcessTransport::new(Arc::new(backing)), access);
+        ns.mount(
+            "/recall",
+            self.clone().recall_transport(stores_root),
+            Access::ReadOnly,
+        );
+        // Also prevent create("recall") on the writable document root.
+        let fs = MountFs::new(ns).with_read_only_prefixes(["/recall"]);
+        Ok(InProcessTransport::new(Arc::new(fs)))
+    }
+}
+
+pub(super) fn open_store(stores_root: &Path, domain: &MemoryDomain) -> Result<InProcessTransport> {
+    MountedDomain::resolve(stores_root, domain.clone())?.transport(stores_root, Access::ReadWrite)
 }
 
 struct ReconcileState {
@@ -53,25 +96,16 @@ impl ReconcileState {
         let mut desired = BTreeMap::new();
         for domain in domains {
             let label = domain.label();
-            let dir = match resolve_domain_store_dir(&self.stores_root, &domain) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    tracing::warn!(
-                        domain = %label,
-                        error = %err,
-                        "skipping invalid memory domain in local /mnt/mem projection"
-                    );
-                    continue;
+            match MountedDomain::resolve(&self.stores_root, domain) {
+                Ok(target) => {
+                    desired.insert(label, target);
                 }
-            };
-            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                continue;
+                Err(err) => tracing::warn!(
+                    domain = %label,
+                    error = %err,
+                    "skipping invalid memory domain in local /mnt/mem projection"
+                ),
             }
-            let (dev, ino) = dir_identity(&meta);
-            desired.insert(label, MountedDomain { dir, dev, ino });
         }
 
         let stale: Vec<String> = mounted
@@ -329,3 +363,7 @@ mod tests {
         assert_eq!(shell.ls("/").await.unwrap_err(), ErrorCode::Io);
     }
 }
+
+#[cfg(test)]
+#[path = "local_memory/recall_tests.rs"]
+mod recall_tests;

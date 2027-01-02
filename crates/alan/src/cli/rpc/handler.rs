@@ -4,7 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use alan_agent_engine::TrustPosture;
 use alan_agent_protocol::{
-    ContentPart, InputIntent, InputMode, UiActivitySnapshot, UiActivityState, UiQueueSnapshot,
+    ContentPart, InputIntent, InputMode, MemorySearchHit, UiActivitySnapshot, UiActivityState,
+    UiQueueSnapshot, memory_recall_query,
 };
 use alan_ap::FileKind;
 use alan_os_host::{RootAgentClient, SavedProjectGrantRecord, SavedProjectGrantStore};
@@ -633,16 +634,29 @@ async fn handle_list_processes(ctx: &RpcContext) -> Result<Value> {
 
 async fn handle_memory_recall(ctx: &RpcContext, payload: Value) -> Result<Value> {
     let params: MemoryRecallParams = serde_json::from_value(payload)?;
-    let query =
-        alan_agent_protocol::memory_recall_query(&params.query).map_err(anyhow::Error::msg)?;
-    let path = format!("/mnt/mem/recall/{query}");
+    let query = memory_recall_query(&params.query).map_err(anyhow::Error::msg)?;
+    let path = format!("/memory/recall/{query}");
     let bytes = ctx
         .shell
-        .cat(&path)
+        .read_range_bounded(
+            &path,
+            0,
+            None,
+            MemorySearchHit::MAX_BYTES,
+            std::time::Duration::from_secs(2),
+        )
         .await
-        .map_err(|c| anyhow::anyhow!("read `{path}` failed: {c:?}"))?;
-    let result = serde_json::from_slice::<Value>(&bytes)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        .map_err(|code| anyhow::anyhow!("Memory Store recall unavailable: {code}"))?;
+    let result = MemorySearchHit::decode(&bytes).map_err(anyhow::Error::msg)?;
+    if let Some(first) = result.first() {
+        let domain = alan_agent_engine::MemoryDomain::parse(&first.domain)
+            .map_err(|_| anyhow::anyhow!("invalid Memory Store domain"))?
+            .label();
+        ensure!(
+            result.iter().all(|hit| hit.domain == domain),
+            "expected one mounted Memory Store domain"
+        );
+    }
     Ok(json!({ "query": query, "path": path, "result": result }))
 }
 

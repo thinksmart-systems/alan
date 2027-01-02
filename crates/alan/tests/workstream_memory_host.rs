@@ -16,6 +16,8 @@ use tokio::process::Command;
 
 #[path = "workstream_memory_host/coordination.rs"]
 mod coordination;
+#[path = "workstream_memory_host/recall.rs"]
+mod recall;
 
 const DECISION: &str = "Publish sapphire releases on Monday";
 const READ_PATH: &str = "/memory/project-memory.md";
@@ -102,6 +104,13 @@ fn respond(request: &Value, name: &str, allowed: bool) -> Result<Value> {
         received(request, &child_task(name)),
         "unexpected reader task"
     );
+    if done("inspect") && name != "attached" && !done("recall") {
+        return Ok(tool(
+            "recall",
+            "read_file",
+            json!({"path": "/memory/recall/sapphire"}),
+        ));
+    }
     if done("inspect") {
         return Ok(json!({"content": "reader finished"}));
     }
@@ -303,6 +312,22 @@ async fn only_authorized_workstreams_retain_project_memory_across_restarts() -> 
         );
         let result = result_for(&requests, "inspect")?;
         let expected = allowed && dir == &project;
+        let recall = result_for(&requests, "recall")?;
+        assert_eq!(recall["success"], allowed, "{name}: {recall}");
+        if allowed {
+            // read_file numbers text lines, and the query file is one compact JSON array.
+            let line = recall["content"].as_str().context("missing recall")?;
+            let hits: Vec<Value> = serde_json::from_str(
+                line.strip_prefix("1| ")
+                    .context("missing read_file line number")?,
+            )?;
+            assert_eq!(
+                hits.iter()
+                    .any(|h| h["relative_path"] == "project-memory.md"),
+                expected,
+                "{name}: {hits:?}"
+            );
+        }
         assert_eq!(result["success"], expected, "{name}: {result}");
         if expected {
             assert_eq!(result["path"], READ_PATH);
