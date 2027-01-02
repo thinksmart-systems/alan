@@ -40,7 +40,10 @@ pub use host_auth::{
     AuthErrorCode, AuthErrorResponse, AuthEvent, AuthEventEnvelope, AuthLoginMethod,
     AuthPendingLoginSummary, AuthProviderId, AuthStatusKind, AuthStatusSnapshot,
 };
-pub use memory::{MemoryFlushAttemptSnapshot, MemoryFlushResult, MemoryFlushSkipReason};
+pub use memory::{
+    MemoryFlushAttemptSnapshot, MemoryFlushResult, MemoryFlushSkipReason, MemorySearchHit,
+    memory_recall_query,
+};
 pub use op::{
     ConfinedTrustPosture, GovernanceConfig, GovernanceProfile, InputMode, Op, PlanItem,
     PlanItemStatus, Submission, ToolCapability, TurnContext,

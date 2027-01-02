@@ -185,3 +185,27 @@ fn memory_cli_end_to_end_round_trip_bm25_cjk_scrubbing_and_domain_isolation() {
     let proj_json = String::from_utf8_lossy(&list_proj.stdout);
     assert!(proj_json.contains("cargo.md"), "{proj_json}");
 }
+
+#[test]
+fn memory_cli_rejects_invalid_queries_instead_of_listing_every_document() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let empty = run_alan(
+        tmp.path(),
+        tmp.path(),
+        tmp.path(),
+        &["memory", "list", "--query", "missing", "--json"],
+    );
+    assert!(empty.status.success(), "{empty:?}");
+    let report: serde_json::Value = serde_json::from_slice(&empty.stdout).expect("empty report");
+    assert_eq!(report["hits"], serde_json::json!([]));
+    for query in [" ", "..", "x/y", "x\n", &"x".repeat(1025)] {
+        let output = run_alan(
+            tmp.path(),
+            tmp.path(),
+            tmp.path(),
+            &["memory", "list", "--query", query, "--json"],
+        );
+        assert!(!output.status.success(), "{query:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("memory query"));
+    }
+}
