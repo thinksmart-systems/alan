@@ -5,9 +5,9 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
-    branches: [main, master, 'stack/**']
+    branches: [main, 'stack/**']
 
 permissions:
   contents: read
@@ -25,6 +25,7 @@ jobs:
   changes:
     name: Detect Changed Paths
     runs-on: ubuntu-slim
+    timeout-minutes: 10
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       gui: ${{ steps.filter.outputs.gui }}
@@ -34,12 +35,12 @@ jobs:
       formal: ${{ steps.filter.outputs.formal }}
       openspec: ${{ steps.filter.outputs.openspec }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - &node24
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
@@ -116,21 +117,24 @@ jobs:
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true' || needs.changes.outputs.comp == 'true' || needs.changes.outputs.ios == 'true' || needs.changes.outputs.apns == 'true'
     needs: [changes]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - if: needs.changes.outputs.rust == 'true'
         name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy, rustfmt
 
       - name: Install repository quality tools
+        env:
+          CHANGED_RUST: ${{ needs.changes.outputs.rust }}
         run: |
-          if [[ "${{ needs.changes.outputs.rust }}" == "true" ]]; then
+          if [[ "$CHANGED_RUST" == "true" ]]; then
             if ! command -v rg >/dev/null 2>&1; then
               sudo apt-get update
               sudo apt-get install --yes ripgrep
@@ -141,7 +145,7 @@ jobs:
           fi
 
       - name: Install fast static quality binaries
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: ${{ needs.changes.outputs.rust == 'true' && 'just, cargo-machete' || 'just' }}
 
@@ -150,7 +154,7 @@ jobs:
 
       - if: needs.changes.outputs.rust == 'true'
         name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -190,6 +194,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true' || needs.changes.outputs.ios == 'true'
     runs-on: macos-latest
+    timeout-minutes: 60
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -197,20 +202,20 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy, rustfmt
 
       - name: Install cargo-nextest and cargo-machete
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: nextest, cargo-machete
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           env-vars: MACOSX_DEPLOYMENT_TARGET
           cache-bin: false
@@ -290,13 +295,14 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.gui == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Linux GTK4 and Wayland development libraries
         run: |
@@ -310,7 +316,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Install cargo-machete
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: cargo-machete
 
@@ -338,13 +344,14 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.comp == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Linux Smithay and Wayland development libraries
         run: |
@@ -368,7 +375,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Install cargo-machete and cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: cargo-machete, cargo-deny
 
@@ -398,16 +405,18 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.apns == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: services/apns-wake-bridge
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          package-manager-cache: false
 
       - name: Verify TypeScript module syntax and strict types
         run: |
@@ -427,12 +436,15 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.formal == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install just
-        uses: taiki-e/install-action@just
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: just
 
       - name: Install Quint
         run: npm install --global @informalsystems/quint@0.35.0
@@ -441,7 +453,7 @@ jobs:
         run: just formal-check
 
       - name: Set up Java for Apalache
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
@@ -455,9 +467,10 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.openspec == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install pinned OpenSpec CLI
         run: npm install --global @fission-ai/openspec@2.2.0
@@ -474,32 +487,33 @@ jobs:
     name: Test Suite
     needs: [changes]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
     steps:
       - if: needs.changes.outputs.rust == 'true'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
       - if: needs.changes.outputs.rust == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - if: needs.changes.outputs.rust == 'true'
         name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
 
       - if: needs.changes.outputs.rust == 'true'
         name: Install cargo-nextest and fast linker
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: nextest, mold
 
       - if: needs.changes.outputs.rust == 'true'
         name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -542,9 +556,11 @@ jobs:
 
       - if: needs.changes.outputs.rust != 'true'
         name: Skip test suite on non-Rust change
+        env:
+          CHANGED_RUST: ${{ needs.changes.outputs.rust }}
         run: |
-          if [[ "${{ needs.changes.outputs.rust }}" != "false" ]]; then
-            echo "error: zero-work guard failed: unexpected changes.outputs.rust='${{ needs.changes.outputs.rust }}'" >&2
+          if [[ "$CHANGED_RUST" != "false" ]]; then
+            echo "error: zero-work guard failed: unexpected changes.outputs.rust='$CHANGED_RUST'" >&2
             exit 1
           fi
           echo "No Rust/script changes; skipping Test Suite."
@@ -555,20 +571,21 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
 
       - name: Install cargo-nextest and fast linker
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: cargo-nextest,mold
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -586,18 +603,21 @@ jobs:
     needs: [changes]
     if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: cargo-llvm-cov
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -615,53 +635,62 @@ jobs:
           fi
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: lcov.info
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
 
   build:
+    # Build and verify the Linux x86_64 release CLI here; macOS release builds
+    # (CLI + Host + Alan.app, signed, notarized, and smoke-tested) are owned by
+    # `release-beta.yml` on `push: main` so CI does not consume a redundant
+    # macOS runner slot or duplicate the macOS release cache.
     name: Build Release
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},{"os":"macos-latest","target":"aarch64-apple-darwin"}]' || '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"}]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RELEASE_TARGET: x86_64-unknown-linux-gnu
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - *node24
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install fast linker (mold)
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: mold
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
-        run: cargo build --locked --release -p alan --bin alan --target ${{ matrix.target }}
+        run: cargo build --locked --release -p alan --bin alan --target "$RELEASE_TARGET"
 
       - name: Check release CLI distribution
-        if: github.event_name == 'push' && runner.os == 'Linux'
+        if: github.event_name == 'push'
         env:
           ALAN_SKIP_BUILD: "1"
-          ALAN_CLI_SOURCE: ${{ github.workspace }}/target/${{ matrix.target }}/release/alan
+          ALAN_CLI_SOURCE: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/alan
           ALAN_STANDALONE_TARGET_DIR: ${{ github.workspace }}/target/distribution-check
         run: ./scripts/test-standalone-cli-distribution.sh
 
       - name: Upload artifacts
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: alan-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/alan
+          name: alan-x86_64-unknown-linux-gnu
+          path: target/x86_64-unknown-linux-gnu/release/alan
           if-no-files-found: error
 
   required-quality:
@@ -669,6 +698,7 @@ jobs:
     if: always()
     needs: [changes, quality, rust-quality-macos, test, golden-e2e, product, alan-gui-linux, alan-comp-linux, apns-wake-bridge, formal-check, openspec, build]
     runs-on: ubuntu-slim
+    timeout-minutes: 5
     steps:
       - name: Require verification and the applicable release builds
         env:

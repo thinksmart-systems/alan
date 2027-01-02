@@ -89,11 +89,22 @@ permissions:
   contents: write
   actions: read
 
+concurrency:
+  group: promote-stable-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
   promote:
     name: Promote Beta to Stable (ubuntu-latest, zero rebuild)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     # Serialize promotion with _release-build.yml's publication job so rolling beta
     # --clobber uploads cannot race with this workflow's digest snapshot/download,
     # and retain `queue: max` so pending promotions are never discarded.
@@ -101,16 +112,30 @@ jobs:
       group: release-publish
       cancel-in-progress: false
       queue: max
+    outputs:
+      version: ${{ steps.promote.outputs.version }}
+      tag: ${{ steps.promote.outputs.tag }}
+      target_sha: ${{ steps.promote.outputs.target_sha }}
+      commit: ${{ steps.promote.outputs.commit }}
+      promoted_from: ${{ steps.promote.outputs.promoted_from }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - if: ${{ inputs.require_eval_receipt || inputs.eval_receipt_artifact != '' || inputs.eval_receipt_release_asset != '' || inputs.eval_receipt_sha256 != '' }}
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           package-manager-cache: false
+
+      - name: Cache release-tools Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-tools
+          cache-bin: false
+          save-if: false
+          workspaces: scripts/release-tools
 
       - name: Refresh main branch and tags
         run: git fetch --tags --force origin main
@@ -163,14 +188,14 @@ jobs:
 
       - name: Download Eval Receipt artifact (current run)
         if: ${{ inputs.eval_receipt_artifact != '' && inputs.eval_receipt_run_id == '' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.eval_receipt_artifact }}
           path: ${{ runner.temp }}/alan-promote/eval-receipt
 
       - name: Download Eval Receipt artifact (external run)
         if: ${{ inputs.eval_receipt_artifact != '' && inputs.eval_receipt_run_id != '' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.eval_receipt_artifact }}
           run-id: ${{ inputs.eval_receipt_run_id }}
@@ -303,8 +328,8 @@ jobs:
             extra_args+=(--source-beta-version "$INPUT_SOURCE_BETA_VERSION")
           fi
 
-          cargo build --locked --manifest-path scripts/release-tools/Cargo.toml --target-dir "$RUNNER_TEMP/alan-release-tools"
-          "$RUNNER_TEMP/alan-release-tools/debug/alan-release" promote \
+          cargo build --locked --manifest-path scripts/release-tools/Cargo.toml --target-dir scripts/release-tools/target
+          scripts/release-tools/target/debug/alan-release promote \
             --beta-dir "$work/beta-assets" \
             --beta-release-json "$work/beta-release.json" \
             --require-release-digest \
@@ -341,24 +366,71 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload promoted Stable bundle artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: alan-stable-${{ steps.promote.outputs.version }}-promoted-bundle
           path: release-assets/
           if-no-files-found: error
+
+      - name: Upload promotion tool and summary for publish job
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: alan-promote-meta-${{ steps.promote.outputs.version }}
+          path: |
+            scripts/release-tools/target/debug/alan-release
+            ${{ runner.temp }}/alan-promote/promotion-summary.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Write dry-run job summary
+        if: ${{ inputs.dry_run }}
+        env:
+          DRY_RUN: "true"
+          SUMMARY_JSON: ${{ runner.temp }}/alan-promote/promotion-summary.json
+        run: |
+          scripts/release-tools/target/debug/alan-release summary "$SUMMARY_JSON" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Tag & Publish Stable Release
+    needs: [promote]
+    if: ${{ !inputs.dry_run }}
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download promoted Stable bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alan-stable-${{ needs.promote.outputs.version }}-promoted-bundle
+          path: release-assets
+
+      - name: Download promotion tool and summary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alan-promote-meta-${{ needs.promote.outputs.version }}
+          path: ${{ runner.temp }}/alan-promote-meta
 
       - name: Mint GitHub App release publish token
         id: release_app_token
         if: ${{ !inputs.dry_run && vars.MERGE_QUEUE_APP_ID != '' }}
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
           private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-workflows: write
 
       - name: Tag and publish Stable GitHub Release
-        if: ${{ !inputs.dry_run }}
         env:
           # Creating tags on commits that modified `.github/workflows/*` may require
           # `workflows: write`, which GitHub forbids on default `GITHUB_TOKEN`.
@@ -370,13 +442,16 @@ jobs:
           # `workflows` permission error (and `release.yml` also skips promoted tags).
           GH_TOKEN: ${{ github.token }}
           RELEASE_PUBLISH_TOKEN: ${{ steps.release_app_token.outputs.token || secrets.RELEASE_PUBLISH_TOKEN }}
-          VERSION: ${{ steps.promote.outputs.version }}
-          TAG: ${{ steps.promote.outputs.tag }}
-          TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
-          PROMOTED_FROM: ${{ steps.promote.outputs.promoted_from }}
+          VERSION: ${{ needs.promote.outputs.version }}
+          TAG: ${{ needs.promote.outputs.tag }}
+          TARGET_SHA: ${{ needs.promote.outputs.target_sha }}
+          PROMOTED_FROM: ${{ needs.promote.outputs.promoted_from }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          ALAN_RELEASE_BIN="$(find "$RUNNER_TEMP/alan-promote-meta" -type f -name alan-release | head -n 1)"
+          test -n "$ALAN_RELEASE_BIN"
+          chmod 755 "$ALAN_RELEASE_BIN"
 
           if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
             echo "error: remote tag '${TAG}' already exists; refusing to overwrite" >&2
@@ -436,7 +511,7 @@ jobs:
             local flags=(--promotion)
             if [ "$1" = "true" ]; then flags+=(--published-tag "$TAG"); fi
             gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" |
-              "$RUNNER_TEMP/alan-release-tools/debug/alan-release" verify-payload "${flags[@]}" "${payload_assets[@]}"
+              "$ALAN_RELEASE_BIN" verify-payload "${flags[@]}" "${payload_assets[@]}"
           }
 
           verify_remote_digests false
@@ -510,11 +585,10 @@ jobs:
 
       - name: Write job summary
         env:
-          DRY_RUN: ${{ inputs.dry_run }}
-          VERSION: ${{ steps.promote.outputs.version }}
-          TAG: ${{ steps.promote.outputs.tag }}
-          PROMOTED_FROM: ${{ steps.promote.outputs.promoted_from }}
-          TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
-          SUMMARY_JSON: ${{ runner.temp }}/alan-promote/promotion-summary.json
+          DRY_RUN: "false"
         run: |
-          "$RUNNER_TEMP/alan-release-tools/debug/alan-release" summary "$SUMMARY_JSON" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          ALAN_RELEASE_BIN="$(find "$RUNNER_TEMP/alan-promote-meta" -type f -name alan-release | head -n 1)"
+          SUMMARY_JSON="$(find "$RUNNER_TEMP/alan-promote-meta" -type f -name promotion-summary.json | head -n 1)"
+          chmod 755 "$ALAN_RELEASE_BIN"
+          "$ALAN_RELEASE_BIN" summary "$SUMMARY_JSON" >> "$GITHUB_STEP_SUMMARY"

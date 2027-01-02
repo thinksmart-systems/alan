@@ -293,10 +293,25 @@ test('ci.yml enforces zero-work guards on every Rust test execution path', () =>
   const skipStep = testSteps.find((s) => s.ifExpr?.includes("needs.changes.outputs.rust != 'true'"));
   assert.ok(skipStep && skipStep.run, 'missing non-Rust skip step in test job');
   assert.match(
+    skipStep.raw,
+    /CHANGED_RUST:\s*\$\{\{\s*needs\.changes\.outputs\.rust\s*\}\}/,
+    'test skip step must bind needs.changes.outputs.rust through env',
+  );
+  assert.match(
     skipStep.run,
-    /needs\.changes\.outputs\.rust.*!=\s*"false"/,
+    /\$CHANGED_RUST"\s*!=\s*"false"/,
     'test skip step must fail closed if changes.outputs.rust is neither true nor false',
   );
+
+  const buildJob = jobs.get('build');
+  assert.ok(buildJob, 'missing build job');
+  assert.match(buildJob, /^    runs-on:\s*ubuntu-latest\s*$/m, 'ci.yml build job must stay on ubuntu-latest (macOS release builds live in release-beta.yml)');
+  assert.doesNotMatch(buildJob, /macos-latest/, 'ci.yml build job must not consume a redundant macos-latest runner slot');
+
+  for (const [jobId, body] of jobs.entries()) {
+    if (/^    uses:\s*\S+/m.test(body)) continue;
+    assert.match(body, /^    timeout-minutes:\s*\d+\s*$/m, `${jobId} job must declare timeout-minutes`);
+  }
 
   const coverageSteps = extractSteps(jobs.get('coverage'));
   const covStep = coverageSteps.find((s) => s.name === 'Generate coverage report');

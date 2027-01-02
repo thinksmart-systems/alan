@@ -12,6 +12,11 @@ import {
   evaluateBetaDebounce,
   inspectRepoBetaDebounce,
 } from './check-beta-debounce.mjs';
+import {
+  PRODUCT_JOB_NAME,
+  evaluateCiProductGate,
+  pollCiProductGate,
+} from './check-ci-product-gate.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEBOUNCE_CLI = path.join(REPO_ROOT, 'scripts', 'check-beta-debounce.mjs');
@@ -86,7 +91,9 @@ test('Beta and Stable publish the same three CLI and Host targets and one Apple 
   const build = assertValidWorkflowYaml(WORKFLOW_RELEASE_BUILD);
   const promote = assertValidWorkflowYaml(WORKFLOW_PROMOTE);
   const targets = ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'];
-  assert.deepEqual([...build.matchAll(/^\s+- target: (\S+)$/gm)].map(m => m[1]), targets);
+  assert.match(build, /^  build-macos-signed:\n[\s\S]*?RELEASE_TARGET:\s*aarch64-apple-darwin/m);
+  assert.match(build, /^  build-macos-unsigned:\n[\s\S]*?RELEASE_TARGET:\s*aarch64-apple-darwin/m);
+  assert.deepEqual([...build.matchAll(/^\s+- target: (\S+)$/gm)].map(m => m[1]), targets.slice(1));
   assert.equal(build.match(/--require-host-targets (\S+)/)?.[1], targets.join(','));
   assert.equal(build.match(/--require-app-targets (\S+)/)?.[1], targets[0]);
   assert.deepEqual(promote.match(/for target in (.+); do/)?.[1].split(' '), targets);
@@ -163,94 +170,143 @@ test('release-beta.yml uses non-cancelling push: main + workflow_dispatch with e
   );
 });
 
-test('release-beta runs product E2E in parallel with builds while gating publish fail-closed and preserving Stable release.yml', () => {
+test('release-beta runs product E2E (or exact-SHA reuse) in parallel with builds while gating publish fail-closed and enforcing environment: release', () => {
   const beta = assertValidWorkflowYaml(WORKFLOW_BETA);
   const release = assertValidWorkflowYaml(WORKFLOW_RELEASE);
   const build = assertValidWorkflowYaml(WORKFLOW_RELEASE_BUILD);
   const productGate = assertValidWorkflowYaml(WORKFLOW_PRODUCT_GATE);
+  const promote = assertValidWorkflowYaml(WORKFLOW_PROMOTE);
 
-  // _release-build.yml accepts optional run_product_gate (default false) and runs product in parallel with build.
+  // _release-build.yml accepts optional run_product_gate (default false), checks exact-SHA ci.yml reuse
+  // in parallel with builds, and falls back to _product-gate.yml when ci.yml did not already cover target_sha.
   assert.match(
     build,
     /run_product_gate:\n\s+description:[^\n]+\n\s+type:\s*boolean\n\s+required:\s*false\n\s+default:\s*false/,
   );
-  const productJobBlock = build.match(/^  product:\n([\s\S]*?)\n  build:/m)?.[1];
-  assert.ok(productJobBlock, 'expected parallel product job before build job in _release-build.yml');
-  assert.match(productJobBlock, /if:\s*\$\{\{\s*inputs\.run_product_gate\s*\}\}/);
+  const productReuseBlock = build.match(/^  product-reuse:\n([\s\S]*?)\n  product:/m)?.[1];
+  assert.ok(productReuseBlock, 'expected parallel product-reuse job before product job in _release-build.yml');
+  assert.match(productReuseBlock, /if:\s*\$\{\{\s*inputs\.run_product_gate\s*\}\}/);
+  assert.match(productReuseBlock, /node scripts\/check-ci-product-gate\.mjs/);
+  assert.doesNotMatch(productReuseBlock, /^\s+needs:/m, 'product-reuse job must not wait on build');
+
+  const productJobBlock = build.match(/^  product:\n([\s\S]*?)\n  build-macos-signed:/m)?.[1];
+  assert.ok(productJobBlock, 'expected fallback product job before build-macos-signed in _release-build.yml');
+  assert.match(productJobBlock, /needs:\s*\[product-reuse\]/);
+  assert.match(productJobBlock, /if:\s*\$\{\{\s*inputs\.run_product_gate && needs\.product-reuse\.outputs\.reused != 'true'\s*\}\}/);
   assert.match(productJobBlock, /uses:\s*\.\/\.github\/workflows\/_product-gate\.yml/);
   assert.match(productJobBlock, /target_sha:\s*\$\{\{\s*inputs\.target_sha\s*\}\}/);
-  assert.doesNotMatch(productJobBlock, /^\s+needs:/m, 'product job must not wait on build');
 
-  // Final Manifest & Publish Release strictly depends on BOTH build and product and evaluates fail-closed.
-  const publishIfMatch = build.match(
-    /^  release:\n\s+name:\s*Manifest & Publish Release\n\s+needs:\s*\[build, product\]\n\s+if:\s*\$\{\{\s*([^\n]+?)\s*\}\}/m,
+  // Signed macOS build and live Publish jobs are strictly isolated behind static `environment: release`,
+  // while unsigned dry-run and manifest verification jobs stay outside `environment: release` for branch dry-runs.
+  const signedMacBlock = build.match(/^  build-macos-signed:\n([\s\S]*?)\n  build-macos-unsigned:/m)?.[1];
+  assert.ok(signedMacBlock, 'expected build-macos-signed job in _release-build.yml');
+  assert.match(signedMacBlock, /if:\s*\$\{\{\s*inputs\.should_sign_macos\s*\}\}/);
+  assert.match(signedMacBlock, /^    environment:\s*release\s*$/m);
+  assert.match(signedMacBlock, /\.\/scripts\/notarize-macos-batch\.sh/);
+
+  const unsignedMacBlock = build.match(/^  build-macos-unsigned:\n([\s\S]*?)\n  build:/m)?.[1];
+  assert.ok(unsignedMacBlock, 'expected build-macos-unsigned job in _release-build.yml');
+  assert.match(unsignedMacBlock, /if:\s*\$\{\{\s*!inputs\.should_sign_macos\s*\}\}/);
+  assert.doesNotMatch(unsignedMacBlock, /^    environment:/m);
+  assert.match(unsignedMacBlock, /save-if:\s*false/);
+
+  const linuxBuildBlock = build.match(/^  build:\n([\s\S]*?)\n  release:/m)?.[1];
+  assert.ok(linuxBuildBlock, 'expected Linux build job in _release-build.yml');
+  assert.doesNotMatch(linuxBuildBlock, /^    environment:/m);
+  assert.match(linuxBuildBlock, /tool:\s*mold/);
+  assert.match(linuxBuildBlock, /RUSTFLAGS=-C link-arg=-fuse-ld=mold/);
+
+  const releaseBlock = build.match(/^  release:\n([\s\S]*?)\n  publish:/m)?.[1];
+  assert.ok(releaseBlock, 'expected release job before publish job in _release-build.yml');
+  assert.doesNotMatch(releaseBlock, /^    environment:/m);
+
+  const publishBlock = build.match(/^  publish:\n([\s\S]*)$/m)?.[1];
+  assert.ok(publishBlock, 'expected publish job in _release-build.yml');
+  assert.match(publishBlock, /needs:\s*\[release\]/);
+  assert.match(publishBlock, /if:\s*\$\{\{\s*inputs\.should_publish\s*\}\}/);
+  assert.match(publishBlock, /^    environment:\s*release\s*$/m);
+
+  // promote-stable.yml keeps read-only dry-run promote outside `environment: release` and guards live publish.
+  const promoteJobBlock = promote.match(/^  promote:\n([\s\S]*?)\n  publish:/m)?.[1];
+  const promotePublishBlock = promote.match(/^  publish:\n([\s\S]*)$/m)?.[1];
+  assert.ok(promoteJobBlock && promotePublishBlock, 'promote-stable.yml must separate promote and publish jobs');
+  assert.doesNotMatch(promoteJobBlock, /^    environment:/m);
+  assert.match(promotePublishBlock, /if:\s*\$\{\{\s*!inputs\.dry_run\s*\}\}/);
+  assert.match(promotePublishBlock, /^    environment:\s*release\s*$/m);
+
+  // Final Manifest & Verify Release strictly depends on all build & product-gate jobs and evaluates fail-closed.
+  const manifestIfMatch = build.match(
+    /^  release:\n\s+name:\s*Manifest & Verify Release\n\s+needs:\s*\[build, build-macos-signed, build-macos-unsigned, product-reuse, product\]\n\s+if:\s*\$\{\{\s*([^\n]+?)\s*\}\}/m,
   );
-  assert.ok(publishIfMatch, 'expected fail-closed needs: [build, product] and if: on Manifest & Publish Release');
-  const publishExpr = publishIfMatch[1];
-  assert.match(publishExpr, /\balways\(\)/, 'if: must include always() so Stable (product skipped) can publish');
-  assert.match(publishExpr, /!cancelled\(\)/, 'if: must fail closed on cancelled runs');
+  assert.ok(manifestIfMatch, 'expected fail-closed needs and if: on Manifest & Verify Release');
+  const manifestExpr = manifestIfMatch[1];
+  assert.match(manifestExpr, /\balways\(\)/, 'if: must include always() so skipped conditional branches can pass');
+  assert.match(manifestExpr, /!cancelled\(\)/, 'if: must fail closed on cancelled runs');
 
   // Evaluate the exact workflow expression across all truth-table outcomes.
-  const evalPublishGate = ({ runProductGate, buildResult, productResult, cancelled = false }) => {
-    const jsExpr = publishExpr
+  const evalGate = ({
+    runProductGate = true,
+    shouldSignMacos = true,
+    buildResult = 'success',
+    signedMacResult = shouldSignMacos ? 'success' : 'skipped',
+    unsignedMacResult = shouldSignMacos ? 'skipped' : 'success',
+    productReuseResult = runProductGate ? 'success' : 'skipped',
+    reusedOutput = 'true',
+    productResult = runProductGate ? (reusedOutput === 'true' ? 'skipped' : 'success') : 'skipped',
+    cancelled = false,
+  }) => {
+    const jsExpr = manifestExpr
       .replace(/\balways\(\)/g, 'true')
       .replace(/\bcancelled\(\)/g, String(cancelled))
       .replace(/\binputs\.run_product_gate\b/g, String(runProductGate))
+      .replace(/\binputs\.should_sign_macos\b/g, String(shouldSignMacos))
       .replace(/\bneeds\.build\.result\b/g, JSON.stringify(buildResult))
+      .replace(/\bneeds\.build-macos-signed\.result\b/g, JSON.stringify(signedMacResult))
+      .replace(/\bneeds\.build-macos-unsigned\.result\b/g, JSON.stringify(unsignedMacResult))
+      .replace(/\bneeds\.product-reuse\.result\b/g, JSON.stringify(productReuseResult))
+      .replace(/\bneeds\.product-reuse\.outputs\.reused\b/g, JSON.stringify(reusedOutput))
       .replace(/\bneeds\.product\.result\b/g, JSON.stringify(productResult));
     assert.match(
       jsExpr,
       /^[!&|() '"a-zA-Z=]+$/,
-      `unexpected tokens in translated publish gate expression: ${jsExpr}`,
+      `unexpected tokens in translated gate expression: ${jsExpr}`,
     );
     return Boolean(new Function(`return (${jsExpr});`)());
   };
 
-  // Beta (run_product_gate = true): ONLY succeeds when BOTH build and product succeed and run is not cancelled.
-  assert.equal(evalPublishGate({ runProductGate: true, buildResult: 'success', productResult: 'success' }), true);
-  for (const badProduct of ['failure', 'cancelled', 'skipped']) {
-    assert.equal(
-      evalPublishGate({ runProductGate: true, buildResult: 'success', productResult: badProduct }),
-      false,
-      `beta publish must fail closed when product=${badProduct}`,
-    );
-  }
-  for (const badBuild of ['failure', 'cancelled', 'skipped']) {
-    assert.equal(
-      evalPublishGate({ runProductGate: true, buildResult: badBuild, productResult: 'success' }),
-      false,
-      `beta publish must fail closed when build=${badBuild}`,
-    );
-  }
-  assert.equal(
-    evalPublishGate({ runProductGate: true, buildResult: 'success', productResult: 'success', cancelled: true }),
-    false,
-    'beta publish must fail closed when cancelled',
-  );
+  // Valid Beta paths: signed or unsigned macOS, with either reused CI product gate or direct fallback product gate.
+  assert.equal(evalGate({ runProductGate: true, shouldSignMacos: true, reusedOutput: 'true', productResult: 'skipped' }), true);
+  assert.equal(evalGate({ runProductGate: true, shouldSignMacos: true, reusedOutput: 'false', productResult: 'success' }), true);
+  assert.equal(evalGate({ runProductGate: true, shouldSignMacos: false, reusedOutput: 'false', productResult: 'success' }), true);
 
-  // Stable (run_product_gate = false): publishes when build succeeds and product is skipped; fails closed otherwise.
-  assert.equal(evalPublishGate({ runProductGate: false, buildResult: 'success', productResult: 'skipped' }), true);
-  for (const badBuild of ['failure', 'cancelled', 'skipped']) {
-    assert.equal(
-      evalPublishGate({ runProductGate: false, buildResult: badBuild, productResult: 'skipped' }),
-      false,
-      `stable publish must fail closed when build=${badBuild}`,
-    );
+  // Valid Stable paths (run_product_gate = false): both product-reuse and product skipped.
+  assert.equal(evalGate({ runProductGate: false, shouldSignMacos: true }), true);
+  assert.equal(evalGate({ runProductGate: false, shouldSignMacos: false }), true);
+
+  // Fail-closed checks: failed/cancelled/skipped product-reuse, spoofed reused output, skipped fallback product,
+  // failed macOS/Linux builds, cancelled run, or unexpected product execution on Stable.
+  assert.equal(evalGate({ runProductGate: true, productReuseResult: 'failure', reusedOutput: 'false', productResult: 'skipped' }), false);
+  assert.equal(evalGate({ runProductGate: true, productReuseResult: 'skipped', reusedOutput: 'true', productResult: 'skipped' }), false);
+  assert.equal(evalGate({ runProductGate: true, productReuseResult: 'success', reusedOutput: '', productResult: 'skipped' }), false);
+  assert.equal(evalGate({ runProductGate: true, productReuseResult: 'success', reusedOutput: 'false', productResult: 'skipped' }), false);
+  assert.equal(evalGate({ runProductGate: true, productReuseResult: 'success', reusedOutput: 'false', productResult: 'failure' }), false);
+  assert.equal(evalGate({ runProductGate: true, productReuseResult: 'success', reusedOutput: 'true', productResult: 'failure' }), false);
+  for (const bad of ['failure', 'cancelled', 'skipped']) {
+    assert.equal(evalGate({ buildResult: bad }), false, `must fail closed when build=${bad}`);
+    assert.equal(evalGate({ shouldSignMacos: true, signedMacResult: bad }), false, `must fail closed when signed macOS=${bad}`);
+    assert.equal(evalGate({ shouldSignMacos: false, unsignedMacResult: bad }), false, `must fail closed when unsigned macOS=${bad}`);
   }
-  assert.equal(
-    evalPublishGate({ runProductGate: false, buildResult: 'success', productResult: 'failure' }),
-    false,
-    'stable publish must fail closed if product unexpectedly failed',
-  );
+  assert.equal(evalGate({ cancelled: true }), false, 'must fail closed when cancelled');
+  assert.equal(evalGate({ runProductGate: false, productResult: 'failure' }), false, 'stable must fail closed if product unexpectedly failed');
 
   // Beta-only fast release Cargo profile must run strictly on channel == 'beta' BEFORE Swatinem/rust-cache,
-  // must NOT enable cross-crate `lto=thin` (which is slower than default thin-local LTO), and must not affect release.yml Stable.
+  // must NOT enable cross-crate `lto=thin`, must set DEBUG=0, and must not affect release.yml Stable.
   const betaProfileIdx = build.indexOf('name: Configure beta fast release Cargo profile');
   const macCacheIdx = build.indexOf('name: Cache Cargo dependencies (macOS CLI + GUI)');
   assert.ok(betaProfileIdx > 0 && macCacheIdx > betaProfileIdx, 'beta Cargo profile step must precede rust-cache');
   assert.match(
     build,
-    /name:\s*Configure beta fast release Cargo profile\n\s+if:\s*inputs\.channel == 'beta'[\s\S]*?CARGO_PROFILE_RELEASE_OPT_LEVEL=2[\s\S]*?CARGO_PROFILE_RELEASE_LTO=off[\s\S]*?CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64/,
+    /name:\s*Configure beta fast release Cargo profile\n\s+if:\s*inputs\.channel == 'beta'[\s\S]*?CARGO_PROFILE_RELEASE_OPT_LEVEL=2[\s\S]*?CARGO_PROFILE_RELEASE_LTO=off[\s\S]*?CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64[\s\S]*?CARGO_PROFILE_RELEASE_DEBUG=0/,
   );
   const buildNonComment = build
     .split('\n')
@@ -261,19 +317,19 @@ test('release-beta runs product E2E in parallel with builds while gating publish
   assert.doesNotMatch(release, /CARGO_PROFILE_RELEASE_/);
   assert.match(beta, /channel:\s*beta/);
 
-  // SHA-pinned Rust toolchain + rust-cache covering BOTH `.` and `apps/alan-gui` on macOS, plus release-tools cache.
+  // SHA-pinned Rust toolchain + rust-cache covering BOTH `.` and `apps/alan-gui` on macOS with main-only save-if, plus release-tools cache.
   assert.match(build, /uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}/);
   assert.match(
     build,
-    /name:\s*Cache Cargo dependencies \(macOS CLI \+ GUI\)\n\s+if:\s*matrix\.target == 'aarch64-apple-darwin'\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?key:\s*release-\$\{\{\s*inputs\.channel\s*\}\}-\$\{\{\s*matrix\.target\s*\}\}[\s\S]*?workspaces:\s*\|\n\s+\.\n\s+apps\/alan-gui/,
+    /name:\s*Cache Cargo dependencies \(macOS CLI \+ GUI\)\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?shared-key:\s*release-\$\{\{\s*inputs\.channel\s*\}\}-aarch64-apple-darwin[\s\S]*?save-if:\s*\$\{\{\s*github\.ref == 'refs\/heads\/main'\s*\}\}[\s\S]*?workspaces:\s*\|\n\s+\.\n\s+apps\/alan-gui/,
   );
   assert.match(
     build,
-    /name:\s*Cache release-tools Cargo dependencies\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?shared-key:\s*release-tools[\s\S]*?workspaces:\s*scripts\/release-tools/,
+    /name:\s*Cache release-tools Cargo dependencies\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?shared-key:\s*release-tools[\s\S]*?save-if:\s*\$\{\{\s*github\.ref == 'refs\/heads\/main'\s*\}\}[\s\S]*?workspaces:\s*scripts\/release-tools/,
   );
   assert.match(
     beta,
-    /name:\s*Cache release-tools Cargo dependencies\n\s+if:\s*\$\{\{\s*steps\.debounce\.outputs\.should_build == 'true'\s*\}\}\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?shared-key:\s*release-tools[\s\S]*?workspaces:\s*scripts\/release-tools/,
+    /name:\s*Cache release-tools Cargo dependencies\n\s+if:\s*\$\{\{\s*steps\.debounce\.outputs\.should_build == 'true'\s*\}\}\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?shared-key:\s*release-tools[\s\S]*?save-if:\s*\$\{\{\s*github\.ref == 'refs\/heads\/main'\s*\}\}[\s\S]*?workspaces:\s*scripts\/release-tools/,
   );
 
   // _product-gate.yml reuses its cached `.` and `apps/alan-gui` targets via prebuilt binary flags.
@@ -818,7 +874,8 @@ test('rolling beta and stable tag updates fall back to optional RELEASE_PUBLISH_
     build,
     /id:\s*release_app_token\n\s+if:\s*inputs\.should_publish && inputs\.channel == 'beta' && vars\.MERGE_QUEUE_APP_ID != ''\n\s+uses:\s*actions\/create-github-app-token@[0-9a-f]{40}/,
   );
-  assert.match(build, /app-id:\s*\$\{\{\s*vars\.MERGE_QUEUE_APP_ID\s*\}\}/);
+  assert.match(build, /client-id:\s*\$\{\{\s*vars\.MERGE_QUEUE_APP_ID\s*\}\}/);
+  assert.doesNotMatch(build, /^\s+app-id:/m, '_release-build.yml must not use deprecated app-id input');
   assert.match(build, /private-key:\s*\$\{\{\s*secrets\.MERGE_QUEUE_APP_PRIVATE_KEY\s*\}\}/);
   assert.match(build, /permission-contents:\s*write/);
   assert.match(build, /permission-workflows:\s*write/);
@@ -832,7 +889,8 @@ test('rolling beta and stable tag updates fall back to optional RELEASE_PUBLISH_
     promote,
     /id:\s*release_app_token\n\s+if:\s*\$\{\{\s*!inputs\.dry_run && vars\.MERGE_QUEUE_APP_ID != ''\s*\}\}\n\s+uses:\s*actions\/create-github-app-token@[0-9a-f]{40}/,
   );
-  assert.match(promote, /app-id:\s*\$\{\{\s*vars\.MERGE_QUEUE_APP_ID\s*\}\}/);
+  assert.match(promote, /client-id:\s*\$\{\{\s*vars\.MERGE_QUEUE_APP_ID\s*\}\}/);
+  assert.doesNotMatch(promote, /^\s+app-id:/m, 'promote-stable.yml must not use deprecated app-id input');
   assert.match(promote, /private-key:\s*\$\{\{\s*secrets\.MERGE_QUEUE_APP_PRIVATE_KEY\s*\}\}/);
   assert.match(promote, /permission-contents:\s*write/);
   assert.match(promote, /permission-workflows:\s*write/);
@@ -1141,4 +1199,304 @@ test('rolling beta and stable tag updates fall back to optional RELEASE_PUBLISH_
   // Missing ref with no origin remote must fail closed (non-zero) instead of silently rebuilding.
   const missingTag = runInspect('v0.1.99');
   assert.notEqual(missingTag.status, 0);
+});
+
+test('check-ci-product-gate.mjs reuses exact-SHA main push ci.yml passes, fails closed on CI failure, and falls back safely', async () => {
+  const sha = 'a'.repeat(40);
+  const otherSha = 'b'.repeat(40);
+
+  // 1. Completed passing product gate on exact SHA + main + push -> reused
+  assert.deepEqual(
+    evaluateCiProductGate({
+      targetSha: sha,
+      gitRef: 'refs/heads/main',
+      runs: [{ id: 101, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed', created_at: '2027-01-02T10:00:00Z' }],
+      getJobs: () => [{ id: 201, name: PRODUCT_JOB_NAME, status: 'completed', conclusion: 'success' }],
+    }),
+    { state: 'reused', reason: 'ci_product_gate_passed', ci_run_id: '101', ci_job_id: '201' },
+  );
+
+  // 2. Failed or cancelled product gate -> fail closed (never fall back silently to mask failure)
+  for (const conclusion of ['failure', 'cancelled', 'timed_out']) {
+    const res = evaluateCiProductGate({
+      targetSha: sha,
+      gitRef: 'refs/heads/main',
+      runs: [{ id: 102, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed', created_at: '2027-01-02T10:00:00Z' }],
+      getJobs: () => [{ id: 202, name: PRODUCT_JOB_NAME, status: 'completed', conclusion }],
+    });
+    assert.equal(res.state, 'failed', `expected fail-closed for conclusion=${conclusion}`);
+  }
+
+  // 3. Skipped product job (e.g. docs/coalesced commit) -> fallback to direct _product-gate.yml
+  assert.deepEqual(
+    evaluateCiProductGate({
+      targetSha: sha,
+      gitRef: 'refs/heads/main',
+      runs: [{ id: 103, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed', created_at: '2027-01-02T10:00:00Z' }],
+      getJobs: () => [{ id: 203, name: 'product', status: 'completed', conclusion: 'skipped' }],
+    }),
+    { state: 'fallback', reason: 'ci_product_skipped', ci_run_id: '103', ci_job_id: '203' },
+  );
+
+  // 4. Non-main ref -> immediate fallback without trusting PR/branch runs
+  assert.equal(
+    evaluateCiProductGate({
+      targetSha: sha,
+      gitRef: 'refs/heads/feat/dry-run',
+      runs: [{ id: 104, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed' }],
+      getJobs: () => [{ id: 204, name: PRODUCT_JOB_NAME, status: 'completed', conclusion: 'success' }],
+    }).state,
+    'fallback',
+  );
+
+  // 5. Wrong event (pull_request), wrong branch, or wrong SHA are never trusted
+  assert.equal(
+    evaluateCiProductGate({
+      targetSha: sha,
+      gitRef: 'refs/heads/main',
+      runs: [
+        { id: 105, head_sha: sha, head_branch: 'main', event: 'pull_request', status: 'completed' },
+        { id: 106, head_sha: sha, head_branch: 'feat/other', event: 'push', status: 'completed' },
+        { id: 107, head_sha: otherSha, head_branch: 'main', event: 'push', status: 'completed' },
+      ],
+      getJobs: () => [{ id: 205, name: PRODUCT_JOB_NAME, status: 'completed', conclusion: 'success' }],
+    }).state,
+    'wait',
+  );
+
+  // 6. Polling transitions from in_progress -> success cleanly
+  let ticks = 0;
+  let clock = 0;
+  const polledPass = await pollCiProductGate({
+    repo: 'thinksmart-systems/alan',
+    targetSha: sha,
+    gitRef: 'refs/heads/main',
+    eventName: 'push',
+    pollIntervalSeconds: 1,
+    noRunGraceSeconds: 5,
+    maxWaitSeconds: 60,
+    fetchRuns: async () => [{ id: 301, head_sha: sha, head_branch: 'main', event: 'push', status: ticks >= 2 ? 'completed' : 'in_progress' }],
+    fetchJobs: async () => {
+      ticks += 1;
+      return [{ id: 401, name: PRODUCT_JOB_NAME, status: ticks >= 2 ? 'completed' : 'in_progress', conclusion: ticks >= 2 ? 'success' : null }];
+    },
+    sleep: async (ms) => { clock += ms; },
+    now: () => clock,
+  });
+  assert.equal(polledPass.reused, true);
+  assert.equal(polledPass.failed, false);
+  assert.equal(polledPass.ci_run_id, '301');
+
+  // 7. Missing ci.yml run past grace window falls back to direct _product-gate.yml
+  let graceClock = 0;
+  const polledNoRun = await pollCiProductGate({
+    repo: 'thinksmart-systems/alan',
+    targetSha: sha,
+    gitRef: 'refs/heads/main',
+    eventName: 'push',
+    pollIntervalSeconds: 10,
+    noRunGraceSeconds: 20,
+    maxWaitSeconds: 60,
+    fetchRuns: async () => [],
+    fetchJobs: async () => [],
+    sleep: async (ms) => { graceClock += ms; },
+    now: () => graceClock,
+  });
+  assert.equal(polledNoRun.reused, false);
+  assert.equal(polledNoRun.failed, false);
+  assert.equal(polledNoRun.reason, 'no_ci_run_fallback');
+
+  // 8. Repeated GitHub API errors fall back instead of skipping the product gate
+  const polledApiErr = await pollCiProductGate({
+    repo: 'thinksmart-systems/alan',
+    targetSha: sha,
+    gitRef: 'refs/heads/main',
+    eventName: 'push',
+    pollIntervalSeconds: 1,
+    fetchRuns: async () => { throw new Error('HTTP 503'); },
+    fetchJobs: async () => [],
+    sleep: async () => {},
+  });
+  assert.equal(polledApiErr.reused, false);
+  assert.equal(polledApiErr.failed, false);
+  assert.equal(polledApiErr.reason, 'api_unavailable_fallback');
+});
+
+test('notarize-macos-batch.sh submits and waits all 3 artifacts in parallel, retries transient stapler exit 65, and produces valid proofs', (t) => {
+  const dir = makeTempDir(t, 'alan-notary-batch-');
+  const binDir = path.join(dir, 'bin');
+  const outDir = path.join(dir, 'dist');
+  const appBundle = path.join(dir, 'Alan.app');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(path.join(appBundle, 'Contents', 'MacOS'), { recursive: true });
+  fs.mkdirSync(path.join(appBundle, 'Contents', 'Resources', 'bin'), { recursive: true });
+
+  const cliBin = path.join(dir, 'cli-alan');
+  const hostBin = path.join(dir, 'host-alan');
+  const keyFile = path.join(dir, 'AuthKey.p8');
+  fs.writeFileSync(cliBin, '#!/bin/sh\necho cli\n', { mode: 0o755 });
+  fs.writeFileSync(hostBin, '#!/bin/sh\necho host\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(appBundle, 'Contents', 'MacOS', 'Alan'), '#!/bin/sh\necho gui\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(appBundle, 'Contents', 'Resources', 'bin', 'alan'), '#!/bin/sh\necho cli\n', { mode: 0o755 });
+  fs.writeFileSync(keyFile, '-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n', { mode: 0o600 });
+
+  const callLog = path.join(dir, 'calls.log');
+  const stapleCountFile = path.join(dir, 'staple-count');
+  fs.writeFileSync(stapleCountFile, '0');
+
+  fs.writeFileSync(
+    path.join(binDir, 'codesign'),
+    `#!/usr/bin/env bash
+if [[ "$1" == "--verify" ]]; then
+  echo "$*: valid on disk"
+  echo "$*: satisfies its Designated Requirement"
+else
+  echo "Authority=Developer ID Application: Test Team (TEAM123456)"
+fi
+`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    path.join(binDir, 'ditto'),
+    `#!/usr/bin/env bash
+out="\${@: -1}"
+mkdir -p "$(dirname "$out")"
+printf 'mock-zip:%s\\n' "$*" > "$out"
+`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    path.join(binDir, 'spctl'),
+    `#!/usr/bin/env bash
+echo "source=Notarized Developer ID"
+`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(
+    path.join(binDir, 'xcrun'),
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf 'xcrun %s\\n' "$*" >> "$MOCK_CALL_LOG"
+if [[ "$1" == "notarytool" && "$2" == "submit" ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == "--wait" ]]; then
+      echo "error: batch script must not pass --wait to submit" >&2
+      exit 99
+    fi
+  done
+  case "$3" in
+    *cli.zip)  printf '{"id":"sub-cli-111","message":"Successfully uploaded file."}\\n' ;;
+    *host.zip) printf '{"id":"sub-host-222","message":"Successfully uploaded file."}\\n' ;;
+    *app.zip)  printf '{"id":"sub-app-333","message":"Successfully uploaded file."}\\n' ;;
+    *) exit 98 ;;
+  esac
+  exit 0
+fi
+if [[ "$1" == "notarytool" && "$2" == "wait" ]]; then
+  id="$3"
+  status="Accepted"
+  if [[ "$id" == "\${MOCK_REJECT_ID:-}" ]]; then status="Invalid"; fi
+  printf '{"id":"%s","message":"Processing complete","status":"%s"}\\n' "$id" "$status"
+  exit 0
+fi
+if [[ "$1" == "stapler" && "$2" == "staple" ]]; then
+  n="$(cat "$MOCK_STAPLE_COUNT")"
+  n=$((n + 1))
+  printf '%s' "$n" > "$MOCK_STAPLE_COUNT"
+  if [[ "$n" -le 2 ]]; then
+    echo "CloudKit query failed transiently" >&2
+    exit 65
+  fi
+  echo "The staple and validate action worked!"
+  exit 0
+fi
+if [[ "$1" == "stapler" && "$2" == "validate" ]]; then
+  echo "The validate action worked!"
+  exit 0
+fi
+exit 97
+`,
+    { mode: 0o755 },
+  );
+
+  const runBatch = (extraEnv = {}) =>
+    spawnSync(
+      'bash',
+      [
+        path.join(REPO_ROOT, 'scripts', 'notarize-macos-batch.sh'),
+        '--cli-binary', cliBin,
+        '--cli-proof-out', path.join(outDir, 'signing-proof-aarch64-apple-darwin.txt'),
+        '--cli-notary-json-out', path.join(outDir, 'notary-aarch64-apple-darwin.json'),
+        '--host-binary', hostBin,
+        '--host-proof-out', path.join(outDir, 'signing-proof-host-aarch64-apple-darwin.txt'),
+        '--host-notary-json-out', path.join(outDir, 'notary-host-aarch64-apple-darwin.json'),
+        '--app-bundle', appBundle,
+        '--app-version', '0.1.16',
+        '--app-bundle-version', '556',
+        '--app-target', 'aarch64-apple-darwin',
+        '--app-proof-out', path.join(outDir, 'signing-proof-app-aarch64-apple-darwin.txt'),
+        '--app-notary-json-out', path.join(outDir, 'notary-app-aarch64-apple-darwin.json'),
+        '--app-zip-out', path.join(outDir, 'Alan-0.1.16-beta.1-aarch64-apple-darwin.zip'),
+        '--identity', 'Developer ID Application: Test Team (TEAM123456)',
+        '--notary-key', keyFile,
+        '--notary-key-id', 'KEYID123',
+        '--notary-issuer', '00000000-0000-0000-0000-000000000000',
+      ],
+      {
+        cwd: REPO_ROOT,
+        env: {
+          ...CLEAN_ENV,
+          PATH: `${binDir}:${CLEAN_ENV.PATH}`,
+          MOCK_CALL_LOG: callLog,
+          MOCK_STAPLE_COUNT: stapleCountFile,
+          ALAN_STAPLER_MAX_ATTEMPTS: '4',
+          ALAN_STAPLER_RETRY_DELAY: '0',
+          ...extraEnv,
+        },
+        encoding: 'utf8',
+      },
+    );
+
+  // 1. Happy path with 2 transient exit-65 stapler retries before succeeding on attempt 3
+  const ok = runBatch();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(fs.readFileSync(stapleCountFile, 'utf8').trim(), '3', 'stapler must retry transient exit 65 until success');
+
+  const log = fs.readFileSync(callLog, 'utf8');
+  assert.equal((log.match(/xcrun notarytool submit .* --no-wait/g) ?? []).length, 3, 'all 3 artifacts must submit with --no-wait');
+  for (const id of ['sub-cli-111', 'sub-host-222', 'sub-app-333']) {
+    assert.match(log, new RegExp(`xcrun notarytool wait ${id} `), `expected notarytool wait for ${id}`);
+  }
+
+  const cliSha = createHash('sha256').update(fs.readFileSync(cliBin)).digest('hex');
+  const hostSha = createHash('sha256').update(fs.readFileSync(hostBin)).digest('hex');
+  const cliProof = fs.readFileSync(path.join(outDir, 'signing-proof-aarch64-apple-darwin.txt'), 'utf8');
+  const hostProof = fs.readFileSync(path.join(outDir, 'signing-proof-host-aarch64-apple-darwin.txt'), 'utf8');
+  const appProof = fs.readFileSync(path.join(outDir, 'signing-proof-app-aarch64-apple-darwin.txt'), 'utf8');
+
+  assert.match(cliProof, new RegExp(`^sha256=${cliSha}$`, 'm'));
+  assert.match(cliProof, /^signed=true$/m);
+  assert.match(cliProof, /^notarized=true$/m);
+  assert.match(cliProof, /^notary_id=sub-cli-111$/m);
+  assert.match(cliProof, /^notary_status=Accepted$/m);
+  assert.match(hostProof, new RegExp(`^sha256=${hostSha}$`, 'm'));
+  assert.match(hostProof, /^notary_id=sub-host-222$/m);
+  assert.match(appProof, /^app=Alan\.app$/m);
+  assert.match(appProof, /^bundle_id=systems\.thinksmart\.alan$/m);
+  assert.match(appProof, /^version=0\.1\.16$/m);
+  assert.match(appProof, /^notary_id=sub-app-333$/m);
+  assert.match(appProof, /source=Notarized Developer ID/);
+  assert.match(appProof, /The validate action worked!/);
+
+  assert.equal(JSON.parse(fs.readFileSync(path.join(outDir, 'notary-aarch64-apple-darwin.json'), 'utf8')).status, 'Accepted');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(outDir, 'notary-host-aarch64-apple-darwin.json'), 'utf8')).status, 'Accepted');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(outDir, 'notary-app-aarch64-apple-darwin.json'), 'utf8')).status, 'Accepted');
+  assert.ok(fs.existsSync(path.join(outDir, 'Alan-0.1.16-beta.1-aarch64-apple-darwin.zip.sha256')));
+
+  // 2. Fail closed if ANY artifact notarization returns status != Accepted
+  fs.writeFileSync(stapleCountFile, '0');
+  const rejected = runBatch({ MOCK_REJECT_ID: 'sub-host-222' });
+  assert.notEqual(rejected.status, 0, 'rejected host notarization must fail closed');
+  assert.match(rejected.stderr, /host notarization failed.*status=Invalid/);
 });
