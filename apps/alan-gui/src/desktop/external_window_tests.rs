@@ -156,6 +156,12 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
                     offset: 0,
                     size: 16,
                 },
+                content_rect: Some(WindowRect {
+                    x: 1,
+                    y: 0,
+                    width: 1,
+                    height: 2,
+                }),
                 privacy_redacted: false,
             }),
             &[backing.as_fd()],
@@ -173,6 +179,12 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
         let _ = tokio::time::timeout(Duration::from_millis(100), sync_rx.changed()).await;
     }
     assert!(hub.is_connected());
+    let entry = hub.window_entry("w-1").expect("w-1 entry");
+    assert_eq!(
+        (entry.width, entry.height),
+        (1, 2),
+        "ExternalWindowEntry dimensions should track content_rect when provided"
+    );
 
     // Consume pending frame and verify exact pixel bytes transferred across SCM_RIGHTS.
     let frame = hub
@@ -250,6 +262,7 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
                     offset: 0,
                     size: 16,
                 },
+                content_rect: None,
                 privacy_redacted: true,
             }),
             &[],
@@ -355,6 +368,12 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
                     offset: 0,
                     size: 16,
                 },
+                content_rect: Some(WindowRect {
+                    x: 1,
+                    y: 0,
+                    width: 1,
+                    height: 2,
+                }),
                 privacy_redacted: false,
             }),
             &[backing.as_fd()],

@@ -501,6 +501,7 @@ pub(crate) fn build_redacted_descriptor(
             offset: 0,
             size,
         },
+        content_rect: None,
         privacy_redacted: true,
     })
 }
@@ -560,6 +561,7 @@ pub(crate) fn extract_surface_frame_for_export(
                 modifier: u64::from(fmt.modifier),
                 planes,
             },
+            content_rect: None,
             privacy_redacted: false,
         };
         desc.validate().ok()?;
@@ -585,6 +587,7 @@ pub(crate) fn extract_surface_frame_for_export(
         scale,
         format: pixel_format,
         buffer: buffer_kind,
+        content_rect: None,
         privacy_redacted: false,
     };
     desc.validate().ok()?;

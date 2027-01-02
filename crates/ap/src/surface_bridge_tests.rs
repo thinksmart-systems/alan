@@ -108,6 +108,7 @@ async fn shm_frame_round_trip_transfers_real_fd_with_cloexec_and_pixel_bytes() {
             offset: 0,
             size: 16,
         },
+        content_rect: None,
         privacy_redacted: false,
     });
     server
@@ -240,6 +241,7 @@ async fn shm_frame_round_trip_transfers_real_fd_with_cloexec_and_pixel_bytes() {
                 },
             ],
         },
+        content_rect: None,
         privacy_redacted: false,
     });
     server
@@ -285,6 +287,7 @@ async fn privacy_redacted_frame_forbids_attached_fds_on_send_and_recv() {
                 stride: 400,
             }],
         },
+        content_rect: None,
         privacy_redacted: true,
     });
 
@@ -381,6 +384,7 @@ async fn validation_bounds_and_fail_closed_guards_reject_malformed_inputs() {
                 MAX_SURFACE_BRIDGE_FDS + 1
             ],
         },
+        content_rect: None,
         privacy_redacted: false,
     });
     assert!(matches!(
@@ -444,6 +448,7 @@ async fn validation_bounds_and_fail_closed_guards_reject_malformed_inputs() {
                 },
             ],
         },
+        content_rect: None,
         privacy_redacted: false,
     });
     assert!(matches!(
@@ -574,4 +579,92 @@ async fn cancelled_mid_frame_recv_poisons_stream_fail_closed_while_idle_cancel_s
         matches!(&poisoned_err, SurfaceBridgeError::Io(io_err) if io_err.kind() == std::io::ErrorKind::BrokenPipe),
         "expected BrokenPipe on poisoned stream, got {poisoned_err:?}"
     );
+}
+
+#[test]
+fn content_rect_validation_enforces_non_negative_non_empty_in_bounds_crop() {
+    let make_desc = |content_rect: Option<WindowRect>| SurfaceFrameDescriptor {
+        window_id: "w-1".to_string(),
+        seq: 1,
+        width: 100,
+        height: 80,
+        scale: 1.0,
+        format: SurfacePixelFormat::Argb8888,
+        buffer: SurfaceBufferKind::DmaBuf {
+            fourcc: 0x3432_5241,
+            modifier: 0,
+            planes: vec![DmaBufPlane {
+                offset: 0,
+                stride: 400,
+            }],
+        },
+        content_rect,
+        privacy_redacted: false,
+    };
+
+    assert!(make_desc(None).validate().is_ok());
+    assert!(
+        make_desc(Some(WindowRect {
+            x: 10,
+            y: 8,
+            width: 90,
+            height: 72,
+        }))
+        .validate()
+        .is_ok()
+    );
+
+    // Negative x/y, zero width/height, or overflowing x+width / y+height must fail closed.
+    for invalid in [
+        WindowRect {
+            x: -1,
+            y: 0,
+            width: 50,
+            height: 50,
+        },
+        WindowRect {
+            x: 0,
+            y: -2,
+            width: 50,
+            height: 50,
+        },
+        WindowRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 50,
+        },
+        WindowRect {
+            x: 0,
+            y: 0,
+            width: 50,
+            height: 0,
+        },
+        WindowRect {
+            x: 20,
+            y: 0,
+            width: 81,
+            height: 50,
+        },
+        WindowRect {
+            x: 0,
+            y: 10,
+            width: 50,
+            height: 71,
+        },
+    ] {
+        assert!(
+            matches!(
+                make_desc(Some(invalid)).validate(),
+                Err(SurfaceBridgeError::InvalidMessage(_))
+            ),
+            "expected invalid content_rect {invalid:?} to be rejected"
+        );
+    }
+
+    // Wire JSON backward compatibility: missing content_rect deserializes as None and skips null.
+    let no_crop_json = serde_json::to_string(&make_desc(None)).expect("serialize None");
+    assert!(!no_crop_json.contains("content_rect"));
+    let parsed: SurfaceFrameDescriptor = serde_json::from_str(&no_crop_json).expect("deserialize");
+    assert_eq!(parsed.content_rect, None);
 }

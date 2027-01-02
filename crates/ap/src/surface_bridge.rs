@@ -160,6 +160,11 @@ pub struct SurfaceFrameDescriptor {
     pub scale: f32,
     pub format: SurfacePixelFormat,
     pub buffer: SurfaceBufferKind,
+    /// Optional sub-rectangle within the exported buffer (in buffer pixels) matching the
+    /// client's `xdg_surface` window geometry (e.g. excluding CSD drop-shadow margins on
+    /// zero-copy `DMA-BUF` frames). When `None`, the full `width x height` buffer is presented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_rect: Option<WindowRect>,
     /// When `true`, Privacy Shield redacted this frame and **zero** fds may be attached.
     pub privacy_redacted: bool,
 }
@@ -186,6 +191,21 @@ impl SurfaceFrameDescriptor {
                 "scale must be finite in (0, 16], got {}",
                 self.scale
             )));
+        }
+        if let Some(rect) = self.content_rect {
+            if rect.x < 0 || rect.y < 0 || rect.width == 0 || rect.height == 0 {
+                return Err(SurfaceBridgeError::InvalidMessage(format!(
+                    "content_rect must have x>=0, y>=0, width>0, height>0, got {rect:?}"
+                )));
+            }
+            let x_end = u64::from(rect.x as u32).saturating_add(u64::from(rect.width));
+            let y_end = u64::from(rect.y as u32).saturating_add(u64::from(rect.height));
+            if x_end > u64::from(self.width) || y_end > u64::from(self.height) {
+                return Err(SurfaceBridgeError::InvalidMessage(format!(
+                    "content_rect {rect:?} exceeds frame bounds {}x{}",
+                    self.width, self.height
+                )));
+            }
         }
         match &self.buffer {
             SurfaceBufferKind::DmaBuf { planes, .. } => {

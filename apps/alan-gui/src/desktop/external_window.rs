@@ -339,6 +339,9 @@ impl ExternalWindowHub {
             CompositorToShellMessage::FrameReady(desc) => {
                 let window_id = desc.window_id.clone();
                 let seq = desc.seq;
+                let (logical_w, logical_h) = desc
+                    .content_rect
+                    .map_or((desc.width, desc.height), |rect| (rect.width, rect.height));
                 let superseded_seq: Option<u64>;
                 let is_new_window: bool;
                 {
@@ -349,15 +352,15 @@ impl ExternalWindowHub {
                             window_id: window_id.clone(),
                             app_id: String::new(),
                             title: String::new(),
-                            width: desc.width,
-                            height: desc.height,
+                            width: logical_w,
+                            height: logical_h,
                             focused: false,
                             privacy_redacted: desc.privacy_redacted,
                             last_seq: Some(seq),
                         }
                     });
-                    entry.width = desc.width;
-                    entry.height = desc.height;
+                    entry.width = logical_w;
+                    entry.height = logical_h;
                     entry.privacy_redacted = desc.privacy_redacted;
                     entry.last_seq = Some(seq);
 

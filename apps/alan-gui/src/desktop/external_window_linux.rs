@@ -17,9 +17,9 @@ use std::time::Instant;
 
 use alan_ap::surface_bridge::{
     DmaBufPlane, MAX_ROUTED_TEXT_BYTES, RoutedInputEvent, SurfaceBufferKind,
-    SurfaceFrameDescriptor, SurfacePixelFormat,
+    SurfaceFrameDescriptor, SurfacePixelFormat, WindowRect,
 };
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, glib, graphene, prelude::*};
 use nsh_platform_linux::{Components, FocusDirection, NativeComponent, gtk4 as gtk};
 
 use super::external_window::{IncomingSurfaceFrame, NATIVE_COMPONENT_NAME, hub};
@@ -345,7 +345,8 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
             ) {
                 Ok(texture) => {
                     privacy_banner.set_visible(false);
-                    picture.set_paintable(Some(&texture));
+                    let paintable = paintable_for_texture(texture, desc.content_rect);
+                    picture.set_paintable(Some(&paintable));
                     // `ReleaseFrame` is intentionally deferred to `build_with_release_func` so
                     // `alan-comp` holds the compositor's client buffer reference alive until GTK
                     // finishes sampling the imported DMA-BUF texture.
@@ -369,7 +370,9 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
             match build_shm_texture(&desc, *stride, *offset, *size, frame.fds) {
                 Ok(texture) => {
                     privacy_banner.set_visible(false);
-                    picture.set_paintable(Some(&texture));
+                    let paintable =
+                        paintable_for_texture(texture.upcast::<gdk::Texture>(), desc.content_rect);
+                    picture.set_paintable(Some(&paintable));
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -382,6 +385,113 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
             }
             let _ = hub().send_release_frame(window_id, seq);
         }
+    }
+}
+
+fn paintable_for_texture(
+    texture: gdk::Texture,
+    content_rect: Option<WindowRect>,
+) -> gdk::Paintable {
+    match content_rect {
+        Some(crop) => CroppedTexturePaintable::new(texture, crop).upcast(),
+        None => texture.upcast(),
+    }
+}
+
+mod cropped_paintable {
+    use std::cell::OnceCell;
+
+    use alan_ap::surface_bridge::WindowRect;
+    use nsh_platform_linux::gtk4 as gtk;
+
+    use gtk::gdk::subclass::prelude::*;
+    use gtk::{gdk, glib, graphene, prelude::*};
+
+    #[derive(Default)]
+    pub(super) struct CroppedTexturePaintableImp {
+        pub(super) texture: OnceCell<gdk::Texture>,
+        pub(super) crop: OnceCell<WindowRect>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for CroppedTexturePaintableImp {
+        const NAME: &'static str = "AlanCroppedTexturePaintable";
+        type Type = super::CroppedTexturePaintable;
+        type ParentType = glib::Object;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for CroppedTexturePaintableImp {}
+
+    impl PaintableImpl for CroppedTexturePaintableImp {
+        fn current_image(&self) -> gdk::Paintable {
+            self.obj().clone().upcast()
+        }
+
+        fn flags(&self) -> gdk::PaintableFlags {
+            gdk::PaintableFlags::STATIC_CONTENTS | gdk::PaintableFlags::STATIC_SIZE
+        }
+
+        fn intrinsic_width(&self) -> i32 {
+            self.crop
+                .get()
+                .and_then(|r| i32::try_from(r.width).ok())
+                .unwrap_or(0)
+        }
+
+        fn intrinsic_height(&self) -> i32 {
+            self.crop
+                .get()
+                .and_then(|r| i32::try_from(r.height).ok())
+                .unwrap_or(0)
+        }
+
+        fn intrinsic_aspect_ratio(&self) -> f64 {
+            match self.crop.get() {
+                Some(r) if r.height > 0 => f64::from(r.width) / f64::from(r.height),
+                _ => 0.0,
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            let (Some(texture), Some(crop)) = (self.texture.get(), self.crop.get()) else {
+                return;
+            };
+            let Some(gtk_snapshot) = snapshot.downcast_ref::<gtk::Snapshot>() else {
+                return;
+            };
+            if crop.width == 0 || crop.height == 0 || width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let scale_x = width / f64::from(crop.width);
+            let scale_y = height / f64::from(crop.height);
+            let tex_w = f64::from(texture.width()) * scale_x;
+            let tex_h = f64::from(texture.height()) * scale_y;
+            let offset_x = -(f64::from(crop.x) * scale_x) as f32;
+            let offset_y = -(f64::from(crop.y) * scale_y) as f32;
+
+            gtk_snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
+            gtk_snapshot.save();
+            gtk_snapshot.translate(&graphene::Point::new(offset_x, offset_y));
+            texture.snapshot(snapshot, tex_w, tex_h);
+            gtk_snapshot.restore();
+            gtk_snapshot.pop();
+        }
+    }
+}
+
+glib::wrapper! {
+    struct CroppedTexturePaintable(ObjectSubclass<cropped_paintable::CroppedTexturePaintableImp>)
+        @implements gdk::Paintable;
+}
+
+impl CroppedTexturePaintable {
+    fn new(texture: gdk::Texture, crop: WindowRect) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = glib::subclass::types::ObjectSubclassIsExt::imp(&obj);
+        let _ = imp.texture.set(texture);
+        let _ = imp.crop.set(crop);
+        obj
     }
 }
 
