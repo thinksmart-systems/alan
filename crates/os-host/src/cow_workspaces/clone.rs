@@ -465,6 +465,7 @@ fn clone_git_metadata(source: &Path, destination: &Path) -> Result<()> {
             "--no-hardlinks",
             "--no-checkout",
             "--template=",
+            "--origin=origin",
         ])
         .arg(source)
         .arg(destination)
