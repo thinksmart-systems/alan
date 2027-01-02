@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
 use alan_llm::MockLlmProvider;
-use alan_service_manager::RemoteAccessService;
+use alan_service_manager::{RemoteAccessService, RemoteLeaseStatus, RevocationReport};
 use tokio::sync::Semaphore;
 
 use crate::{AlanOsHost, HostBootConfig, HostEndpointPaths};
@@ -384,5 +384,171 @@ async fn wake_register_on_existing_quic_connection_rechecks_owner_and_keeps_ap_o
     attached.disconnect().await;
     stop.cancel();
     server.await??;
+    Ok(())
+}
+
+async fn paired_lease() -> anyhow::Result<(
+    tempfile::TempDir,
+    AlanOsHost,
+    IrohRemoteServer,
+    super::RemoteAttachedNamespace,
+    String,
+)> {
+    use super::IrohRemoteClient;
+
+    let (dir, host, service) = dummy_service().await;
+    let store = RemoteHostStore::from_root(dir.path().join("host"))?;
+    let client = RemoteHostStore::from_root(dir.path().join("client"))?;
+    let server = IrohRemoteServer::start(
+        store,
+        service,
+        IrohTransportConfig {
+            relay: IrohRelayConfig::Disabled,
+            host_label: "workstation".into(),
+            prevent_idle_sleep_on_ac: false,
+        },
+    )
+    .await?;
+    let timeout = Duration::from_secs(5);
+    let paired = IrohRemoteClient::pair_with_token(
+        &client,
+        &server.issue_pairing_token(Duration::from_secs(60), None),
+        "companion",
+        IrohRelayConfig::Disabled,
+        timeout,
+    )
+    .await?;
+    let attached = IrohRemoteClient::connect_peer(
+        &client,
+        &paired.peer_id,
+        IrohRelayConfig::Disabled,
+        None,
+        timeout,
+    )
+    .await?;
+    let id = client.node_id()?.to_string();
+
+    assert!(server.connected_peer_ids().contains(&id));
+    assert_eq!(server.active_lease_count().await, 1);
+    Ok((dir, host, server, attached, id))
+}
+
+fn assert_revoked(report: RevocationReport, attached: &super::RemoteAttachedNamespace, id: &str) {
+    assert_eq!(report.peer_id, id);
+    assert_eq!(report.revoked_leases, [attached.lease_id.as_str()]);
+    assert!(
+        report
+            .terminated_pids
+            .iter()
+            .any(|p| p.as_u64() == attached.entry_pid)
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_cannot_consume_the_explicit_revocation_report() -> anyhow::Result<()> {
+    let (_dir, _host, server, attached, id) = paired_lease().await?;
+    let store = &server.store;
+    // Force a tick between the worker's durable removal and service call.
+    let removal = store
+        .remove_peer_async("COMPANION".into())
+        .await?
+        .expect("known peer");
+    assert_eq!(removal.peer_id, id);
+    assert!(!store.is_allowed(&id)?);
+    let other = iroh::SecretKey::generate().public().to_string();
+    assert!(store.removal_pending(&id));
+    assert!(!store.removal_pending(&other));
+    assert_eq!(
+        store
+            .filter_disallowed_async(vec![id.clone(), other.clone()])
+            .await?,
+        [id.clone(), other]
+    );
+    super::reconcile_revoked_peers(store, &server.service, &server.active).await;
+    assert!(!server.connected_peer_ids().contains(&id));
+    assert!(
+        server
+            .service
+            .list_leases()
+            .await
+            .iter()
+            .any(|lease| lease.lease_id == attached.lease_id
+                && matches!(
+                    lease.status,
+                    RemoteLeaseStatus::Active | RemoteLeaseStatus::Detached
+                ))
+    );
+    assert_revoked(server.service.revoke_peer(&id).await, &attached, &id);
+    drop(removal);
+    assert!(!store.removal_pending(&id));
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_completes_before_the_waiter_is_polled_again() -> anyhow::Result<()> {
+    let (_dir, _host, server, attached, id) = paired_lease().await?;
+
+    // A store error must leave the active lease and authorization intact.
+    let lock = server.store.root().join("peers.lock");
+    std::fs::remove_file(&lock)?;
+    std::fs::create_dir(&lock)?;
+    assert!(server.revoke_peer("COMPANION").await.is_err());
+    std::fs::remove_dir(&lock)?;
+    assert!(server.store.is_allowed(&id)?);
+    assert!(!server.store.removal_pending(&id));
+    assert!(server.connected_peer_ids().contains(&id));
+    assert_eq!(server.active_lease_count().await, 1);
+
+    let mut revoke = Box::pin(server.revoke_peer("COMPANION"));
+    tokio::select! {
+        biased;
+        result = &mut revoke => panic!("unexpected synchronous completion: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    wait_for_revocation(&server, &attached, &id).await?;
+    assert_revoked(revoke.await?.expect("known peer"), &attached, &id);
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_the_waiter_does_not_cancel_revocation() -> anyhow::Result<()> {
+    let (_dir, _host, server, attached, id) = paired_lease().await?;
+    let mut revoke = Box::pin(server.revoke_peer("COMPANION"));
+    tokio::select! {
+        biased;
+        result = &mut revoke => panic!("unexpected synchronous completion: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    drop(revoke);
+    wait_for_revocation(&server, &attached, &id).await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+async fn wait_for_revocation(
+    server: &IrohRemoteServer,
+    attached: &super::RemoteAttachedNamespace,
+    id: &str,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        attached.closed().await;
+        while server.store.removal_pending(id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(!server.store.is_allowed(id)?);
+    assert!(server.connected_peer_ids().is_empty());
+    assert!(
+        server
+            .service
+            .list_leases()
+            .await
+            .iter()
+            .any(|lease| lease.lease_id == attached.lease_id
+                && lease.status == RemoteLeaseStatus::Revoked)
+    );
     Ok(())
 }
