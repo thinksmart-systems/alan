@@ -33,6 +33,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 type UnixApClient = ImportedFileServer<BufReader<OwnedReadHalf>, OwnedWriteHalf>;
 
 const ENV_GREETER_REPORT: &str = "ALAN_E2E_GREETER_REPORT_FILE";
+const ENV_DESKTOP_READY: &str = "ALAN_E2E_LOCK_DESKTOP_READY_FILE";
+const ENV_DESKTOP_STOP: &str = "ALAN_E2E_LOCK_DESKTOP_STOP_FILE";
 const TEST_GREETD_SOCK: &str = "/run/alan-e2e-greetd.sock";
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -399,52 +401,29 @@ async fn session_lock_e2e_redacts_bridge_rejects_concurrent_survives_crash_and_u
     wait_for_socket(&sec_sock, Duration::from_secs(5)).await;
     wait_for_socket(&bridge_sock, Duration::from_secs(5)).await;
 
-    // 1. Connect a live desktop client (`org.alan.foot`).
-    let stop_desktop = Arc::new(AtomicBool::new(false));
-    let stop_desktop_cl = Arc::clone(&stop_desktop);
-    let wl_desktop_path = wayland_path.clone();
-    let desktop_thread = std::thread::spawn(move || {
-        let conn = connect_wayland_path(&wl_desktop_path);
-        let mut queue = conn.new_event_queue();
-        let qh = queue.handle();
-        let mut app = E2eDesktopClient::default();
-        let _reg = conn.display().get_registry(&qh, ());
-        must(queue.roundtrip(&mut app), "desktop registry");
-
-        let comp = app
-            .compositor
-            .clone()
-            .unwrap_or_else(|| panic!("missing wl_compositor"));
-        let shm = app.shm.clone().unwrap_or_else(|| panic!("missing wl_shm"));
-        let wm = app
-            .wm_base
-            .clone()
-            .unwrap_or_else(|| panic!("missing xdg_wm_base"));
-        let surf = comp.create_surface(&qh, ());
-        let xdg = wm.get_xdg_surface(&surf, &qh, ());
-        let tl = xdg.get_toplevel(&qh, ());
-        tl.set_app_id("org.alan.foot".to_string());
-        surf.commit();
-        let cfg_deadline = Instant::now() + Duration::from_secs(5);
-        while !app.configured && Instant::now() < cfg_deadline {
-            let _ = queue.roundtrip(&mut app);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let (_file, pool, buf) = create_shm_buffer(&shm, &qh, 64, 64);
-        surf.attach(Some(&buf), 0, 0);
-        surf.commit();
-        let _ = queue.roundtrip(&mut app);
-        let life_deadline = Instant::now() + Duration::from_secs(20);
-        while !stop_desktop_cl.load(Ordering::Acquire) && Instant::now() < life_deadline {
-            let _ = queue.roundtrip(&mut app);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        tl.destroy();
-        xdg.destroy();
-        surf.destroy();
-        buf.destroy();
-        pool.destroy();
-    });
+    // 1. Spawn a separate-PID desktop client (`org.alan.foot`) so its `SO_PEERCRED` PID differs
+    //    from the Shell bridge client (preserving `is_shell_window` self-mirror exclusion).
+    let desktop_ready = dir.path().join("desktop-ready.flag");
+    let desktop_stop = dir.path().join("desktop-stop.flag");
+    let test_exe: PathBuf = must(std::env::current_exe(), "current_exe");
+    let desktop_child = ChildGuard(must(
+        Command::new(&test_exe)
+            .args([
+                "--exact",
+                "session_lock_desktop_client_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("WAYLAND_DISPLAY", wayland_name)
+            .env(ENV_DESKTOP_READY, &desktop_ready)
+            .env(ENV_DESKTOP_STOP, &desktop_stop)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn(),
+        "spawn separate-PID desktop Wayland client",
+    ));
+    wait_for_socket(&desktop_ready, Duration::from_secs(5)).await;
 
     // 2. Connect Shell on sys-surface-bridge.sock -> receive initial live unredacted frame.
     let shell = handshake_shell(&bridge_sock, "alan-gui-lock-e2e").await;
@@ -677,9 +656,68 @@ async fn session_lock_e2e_redacts_bridge_rejects_concurrent_survives_crash_and_u
         "expected unredacted FrameReady with 1 fd after unlock"
     );
 
-    stop_desktop.store(true, Ordering::Release);
-    let _ = desktop_thread.join();
+    let _ = std::fs::write(&desktop_stop, b"stop\n");
+    drop(desktop_child);
     drop(comp);
+}
+
+#[test]
+#[ignore = "invoked as separate-PID desktop client by session_lock_e2e_redacts_bridge_rejects_concurrent_survives_crash_and_unlocks"]
+fn session_lock_desktop_client_helper() {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    let ready_path = PathBuf::from(
+        std::env::var(ENV_DESKTOP_READY)
+            .unwrap_or_else(|e| panic!("missing {ENV_DESKTOP_READY}: {e}")),
+    );
+    let stop_path = PathBuf::from(
+        std::env::var(ENV_DESKTOP_STOP)
+            .unwrap_or_else(|e| panic!("missing {ENV_DESKTOP_STOP}: {e}")),
+    );
+
+    let sock_path = PathBuf::from(&runtime_dir).join(&wayland_display);
+    let conn = connect_wayland_path(&sock_path);
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut app = E2eDesktopClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    must(queue.roundtrip(&mut app), "desktop helper registry");
+
+    let comp = app
+        .compositor
+        .clone()
+        .unwrap_or_else(|| panic!("missing wl_compositor"));
+    let shm = app.shm.clone().unwrap_or_else(|| panic!("missing wl_shm"));
+    let wm = app
+        .wm_base
+        .clone()
+        .unwrap_or_else(|| panic!("missing xdg_wm_base"));
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    tl.set_app_id("org.alan.foot".to_string());
+    surf.commit();
+    let cfg_deadline = Instant::now() + Duration::from_secs(5);
+    while !app.configured && Instant::now() < cfg_deadline {
+        let _ = queue.roundtrip(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (_file, pool, buf) = create_shm_buffer(&shm, &qh, 64, 64);
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    must(queue.roundtrip(&mut app), "desktop helper commit");
+    must(std::fs::write(&ready_path, b"ready\n"), "write ready flag");
+
+    let life_deadline = Instant::now() + Duration::from_secs(20);
+    while !stop_path.exists() && Instant::now() < life_deadline {
+        let _ = queue.roundtrip(&mut app);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tl.destroy();
+    xdg.destroy();
+    surf.destroy();
+    buf.destroy();
+    pool.destroy();
 }
 
 #[test]
