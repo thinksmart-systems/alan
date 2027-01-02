@@ -11,6 +11,7 @@ pub(crate) struct Evaluation {
     pub submission: String,
     call: String,
     pub source: String,
+    pub observation: Option<(Value, Value)>,
 }
 
 impl ActionReceipt {
@@ -58,6 +59,15 @@ impl ActionReceipt {
             action: self.id.clone(),
             submission: receipt["submission_id"].as_str()?.to_owned(),
             call: receipt["call_id"].as_str()?.to_owned(),
+            observation: if self.name == "codemode" {
+                Some((
+                    body["command"]["example"].get("input")?.clone(),
+                    body["value"].clone(),
+                ))
+            } else {
+                body.get("input")
+                    .map(|input| (input.clone(), body["result"].clone()))
+            },
             source: serde_json::to_string(&program).ok()?,
         }))
         .filter(|item| !item.submission.is_empty() && !item.call.is_empty())

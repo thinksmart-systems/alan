@@ -6,7 +6,8 @@ fn result(action: &str, sid: &str) -> ActionReceipt {
         "run":"size","definitions":{"size":{"input":"list","output":"int","body":{"typescript":"(xs: number[]) => xs.length"}}},
         "examples":[{"run":"size","input":[1,2],"want":2}]
     })).unwrap();
-    let output = json!({"proposal":program,"revision":program.revision().unwrap(),"result":2});
+    let output =
+        json!({"proposal":program,"revision":program.revision().unwrap(),"result":2,"input":[1,2]});
     let meta =
         json!({"submission_id":sid,"call_id":format!("call-{action}"),"exit_code":0}).to_string();
     let mut a = ActionReceipt::from_files(action, "check_command", "completed", &meta);

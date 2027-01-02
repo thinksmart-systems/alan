@@ -18,7 +18,7 @@ impl Tool for CheckCommand {
         "check_command"
     }
     fn description(&self) -> &str {
-        "Create or change a reusable Alan command. Start with op discover. Follow example_request for op build. Test one input and include a different example for the entry. Preserve each helper and its own examples. Build checks every example, compiles typed Rust if needed, then calls the entry with input. A body may reuse a project file from Code Mode via {file:'name.ts'} or {file:'name.rs'}. Nothing is installed. Summarize the result for review. Return JSON only if explicitly requested."
+        "Create or change a reusable Alan command. Start with op discover. Follow example_request for op build. Test one input and include a different example for the entry. Preserve each helper and its own examples. Build checks every example, compiles typed Rust if needed, then calls the entry with input. A body may reuse a project file from Code Mode via {file:'name.ts'} or {file:'name.rs'}. Every typed Rust file defines fn apply, independent of the entry name. Nothing is installed. Summarize the result for review. Return JSON only if explicitly requested."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["op"],"additionalProperties":false,"properties":{
@@ -100,6 +100,8 @@ impl Tool for CheckCommand {
                 bail!("{reply}");
             }
             let mut reply = reply;
+            // A checked input may differ from every example in the proposal.
+            reply["input"] = args["input"].take();
             reply["review"] = json!(
                 "The examples and input passed. If a different input is still needed, test it using this same program. Summarize the result. The desktop can review the proposal from this Action."
             );

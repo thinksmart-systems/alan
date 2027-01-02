@@ -56,7 +56,7 @@ impl Request {
                 .is_none_or(|v| self.origin.rows(store).as_ref() == Some(v))
     }
 
-    fn observed(&self, store: Store, result: &Evaluation) -> bool {
+    pub(super) fn observed(&self, store: Store, result: &Evaluation) -> bool {
         self.current(store)
             && store.with_focused(|i| {
                 i.snap

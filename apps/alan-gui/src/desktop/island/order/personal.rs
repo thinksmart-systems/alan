@@ -9,6 +9,7 @@ use serde_json::json;
 pub(crate) mod builtins;
 pub(crate) mod commands;
 mod compile;
+mod live;
 mod request;
 pub(crate) use request::{Request, review_action, review_evaluation};
 pub(super) const MONITOR: &str = "Monitor";
@@ -381,6 +382,12 @@ pub(crate) fn editor(store: Store) -> View {
         && commands::scope(old, &from.site).is_some()
     {
         return commands::result(store, from.clone(), base);
+    }
+    if origin.is_none()
+        && let Some(req) = store.desktop.method_request.get_untracked()
+        && let Some(panel) = live::from_action(store, req)
+    {
+        return panel;
     }
     edit(store, base, origin)
 }
