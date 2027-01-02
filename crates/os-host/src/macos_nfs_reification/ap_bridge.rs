@@ -54,7 +54,7 @@ pub const ACCESS3_EXTEND: u32 = 0x0008;
 pub const ACCESS3_DELETE: u32 = 0x0010;
 pub const ACCESS3_EXECUTE: u32 = 0x0020;
 
-/// Configuration for [`super::nfs_server::NfsLoopbackServer`] and [`super::nfs_server::NfsService`].
+/// Configuration for [`super::nfs_server::NfsService`].
 #[derive(Debug, Clone)]
 pub struct NfsServerConfig {
     /// Maximum wait for a dynamic `read` chunk before returning a bounded snapshot.
@@ -69,7 +69,7 @@ pub struct NfsServerConfig {
     pub max_dir_listing_bytes: usize,
     /// Maximum path-to-inode entries retained in the inode table.
     pub max_inodes: usize,
-    /// Maximum concurrent in-flight RPC calls per TCP connection.
+    /// Maximum concurrent in-flight RPC calls per connection.
     pub max_concurrent_rpcs_per_conn: usize,
 }
 

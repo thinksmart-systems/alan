@@ -231,13 +231,23 @@ fn skip_post_op_attr(r: &mut XdrReader<'_>) -> Option<(u32, u32, u64, u64)> {
     }
 }
 
+fn owner_auth() -> RpcAuth {
+    RpcAuth::Unix(AuthUnix {
+        stamp: 0,
+        machine_name: "local".into(),
+        uid: crate::local::endpoint::current_uid(),
+        gid: 0,
+        aux_gids: vec![],
+    })
+}
+
 async fn call_nfs(service: &NfsService, xid: u32, proc_id: NfsProc, args: &[u8]) -> Vec<u8> {
     let req = encode_rpc_call(
         xid,
         NFS_PROGRAM,
         NFS_VERSION,
         proc_id as u32,
-        &RpcAuth::None,
+        &owner_auth(),
         args,
     )
     .unwrap();
@@ -250,7 +260,7 @@ async fn call_mount(service: &NfsService, xid: u32, proc_id: MountProc, args: &[
         MOUNT_PROGRAM,
         MOUNT_VERSION,
         proc_id as u32,
-        &RpcAuth::None,
+        &owner_auth(),
         args,
     )
     .unwrap();
@@ -451,9 +461,8 @@ async fn mount_and_nfs_readonly_procedures_and_dotdot_traversal() {
     assert_eq!(r.read_u32().unwrap(), MNT3_OK);
     let root_fh = r.read_opaque().unwrap().to_vec();
     let n_flavors = r.read_u32().unwrap();
-    assert_eq!(n_flavors, 2);
+    assert_eq!(n_flavors, 1);
     assert_eq!(r.read_u32().unwrap(), AUTH_UNIX);
-    assert_eq!(r.read_u32().unwrap(), AUTH_NONE);
 
     let mut bad_mnt = XdrWriter::new();
     bad_mnt.write_string("/nonexistent").unwrap();
@@ -479,7 +488,7 @@ async fn mount_and_nfs_readonly_procedures_and_dotdot_traversal() {
     assert_eq!(r.read_u32().unwrap(), NFS3_OK);
     let (ftype, mode, _size, fileid) = skip_fattr3(&mut r);
     assert_eq!(ftype, NF3DIR);
-    assert_eq!(mode, 0o555);
+    assert_eq!(mode, 0o500);
     assert_eq!(fileid, ROOT_FILE_ID);
 
     // LOOKUP root/sub, root/sub/nested.txt, and ".." back to root, plus root/.. stays at root.
@@ -535,7 +544,7 @@ async fn mount_and_nfs_readonly_procedures_and_dotdot_traversal() {
     let nested_fh = r.read_opaque().unwrap().to_vec();
     let (nested_type, nested_mode, nested_size, _) = skip_post_op_attr(&mut r).unwrap();
     assert_eq!(nested_type, NF3REG);
-    assert_eq!(nested_mode, 0o444);
+    assert_eq!(nested_mode, 0o400);
     assert_eq!(nested_size, b"deep nested content\n".len() as u64);
 
     let mut read_arg = XdrWriter::new();
@@ -779,7 +788,7 @@ async fn rpc_stream_drains_inflight_replies_on_client_half_close() {
         MOUNT_PROGRAM,
         MOUNT_VERSION,
         MountProc::Mnt as u32,
-        &RpcAuth::None,
+        &owner_auth(),
         mnt.as_slice(),
     )
     .unwrap();

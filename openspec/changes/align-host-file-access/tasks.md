@@ -15,4 +15,4 @@
 
 - [ ] 3.1 Record strict OpenSpec, targeted tests, quality checks, deterministic E2E, platform coverage and measurement results against the tested revision in #1847.
 - [ ] 3.2 Review behavior and remaining platform limits in the delivery PRs and confirm merge.
-- [ ] 3.3 After merge, sync both canonical specs, validate and archive when all tasks are complete.
+- [ ] 3.3 After merge, sync the affected canonical specs, validate and archive when all tasks are complete.
