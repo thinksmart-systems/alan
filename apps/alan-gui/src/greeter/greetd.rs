@@ -167,24 +167,30 @@ pub fn resolve_greetd_socket_path() -> Result<PathBuf, GreetdClientError> {
 /// Encode a `greetd` request with its 4-byte native-endian length prefix.
 pub fn encode_request(req: &GreetdRequest) -> Result<Vec<u8>, GreetdClientError> {
     validate_request(req)?;
-    let payload = serde_json::to_vec(req)?;
-    if payload.is_empty() {
-        return Err(GreetdClientError::EmptyFrame);
-    }
-    if payload.len() > MAX_GREETD_MESSAGE_BYTES {
-        return Err(GreetdClientError::FrameTooLarge {
-            len: payload.len(),
-            max: MAX_GREETD_MESSAGE_BYTES,
-        });
-    }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| GreetdClientError::FrameTooLarge {
-        len: payload.len(),
-        max: MAX_GREETD_MESSAGE_BYTES,
-    })?;
-    let mut out = Vec::with_capacity(4 + payload.len());
-    out.extend_from_slice(&len_u32.to_ne_bytes());
-    out.extend_from_slice(&payload);
-    Ok(out)
+    let mut payload = serde_json::to_vec(req)?;
+    let res = (|| {
+        if payload.is_empty() {
+            return Err(GreetdClientError::EmptyFrame);
+        }
+        if payload.len() > MAX_GREETD_MESSAGE_BYTES {
+            return Err(GreetdClientError::FrameTooLarge {
+                len: payload.len(),
+                max: MAX_GREETD_MESSAGE_BYTES,
+            });
+        }
+        let len_u32 =
+            u32::try_from(payload.len()).map_err(|_| GreetdClientError::FrameTooLarge {
+                len: payload.len(),
+                max: MAX_GREETD_MESSAGE_BYTES,
+            })?;
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&len_u32.to_ne_bytes());
+        out.extend_from_slice(&payload);
+        Ok(out)
+    })();
+    payload.fill(0);
+    std::hint::black_box(payload.as_slice());
+    res
 }
 
 /// Validate request invariants fail-closed before serialization.

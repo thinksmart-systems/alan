@@ -124,11 +124,11 @@ impl Default for GreeterConfig {
 }
 
 impl GreeterConfig {
-    /// Build the argv vector passed to `greetd` `start_session` (strict argv, never a shell line).
+    /// Build the argv vector passed to `greetd` `start_session` (strict argv, never a shell line;
+    /// matches `/usr/libexec/alan-os/start-session.sh <niri|alan-comp>`).
     pub fn session_command(&self, choice: CompositorChoice) -> Vec<String> {
         vec![
             self.session_launcher.to_string_lossy().into_owned(),
-            "--compositor".to_string(),
             choice.as_str().to_string(),
         ]
     }

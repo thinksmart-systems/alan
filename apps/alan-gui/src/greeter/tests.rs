@@ -65,7 +65,7 @@ fn session_command_and_env_target_alan_comp_or_niri_without_shell() {
     let cfg = GreeterConfig::default();
     assert_eq!(
         cfg.session_command(CompositorChoice::AlanComp),
-        vec![DEFAULT_SESSION_LAUNCHER, "--compositor", "alan-comp"]
+        vec![DEFAULT_SESSION_LAUNCHER, "alan-comp"]
     );
     assert_eq!(
         cfg.session_env(CompositorChoice::AlanComp),
@@ -73,7 +73,7 @@ fn session_command_and_env_target_alan_comp_or_niri_without_shell() {
     );
     assert_eq!(
         cfg.session_command(CompositorChoice::Niri),
-        vec![DEFAULT_SESSION_LAUNCHER, "--compositor", "niri"]
+        vec![DEFAULT_SESSION_LAUNCHER, "niri"]
     );
     assert_eq!(
         cfg.session_env(CompositorChoice::Niri),
@@ -261,11 +261,7 @@ async fn greetd_client_handles_happy_path_multistep_pam_wrong_password_and_overs
         assert_eq!(
             read_mock_greetd_req(&mut s).await,
             GreetdRequest::StartSession {
-                cmd: vec![
-                    DEFAULT_SESSION_LAUNCHER.to_string(),
-                    "--compositor".to_string(),
-                    "niri".to_string(),
-                ],
+                cmd: vec![DEFAULT_SESSION_LAUNCHER.to_string(), "niri".to_string()],
                 env: vec!["ALAN_OS_COMPOSITOR=niri".to_string()],
             }
         );

@@ -132,7 +132,8 @@ fn spawn_greetd_auth(
     compositor: CompositorChoice,
     ui_tx: tokio::sync::mpsc::UnboundedSender<WorkerEvent>,
 ) {
-    let _ = std::thread::Builder::new()
+    let err_tx = ui_tx.clone();
+    if let Err(err) = std::thread::Builder::new()
         .name("alan-greeter-ipc".to_string())
         .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -197,7 +198,12 @@ fn spawn_greetd_auth(
                     }
                 }
             });
-        });
+        })
+    {
+        let _ = err_tx.send(WorkerEvent::Failed(format!(
+            "Unable to start authentication worker: {err}"
+        )));
+    }
 }
 
 #[cfg(not(unix))]

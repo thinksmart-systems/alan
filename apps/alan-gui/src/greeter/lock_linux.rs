@@ -330,7 +330,7 @@ impl LockClientState {
                         let verifier = Arc::clone(&self.verifier);
                         let tx = self.auth_tx.clone();
                         let wake_fd = self.wake_write_fd.try_clone().ok();
-                        let _ = std::thread::Builder::new()
+                        if let Err(err) = std::thread::Builder::new()
                             .name("alan-lock-verify".to_string())
                             .spawn(move || {
                                 let outcome = verifier.verify(&payload.username, &payload.secret);
@@ -343,7 +343,12 @@ impl LockClientState {
                                         libc::write(fd.as_raw_fd(), (&raw const byte).cast(), 1)
                                     };
                                 }
-                            });
+                            })
+                        {
+                            self.view.apply_failure(format!(
+                                "Unable to start authentication worker: {err}"
+                            ));
+                        }
                     }
                     Err(_) => {
                         dirty = true;
@@ -553,11 +558,9 @@ impl Dispatch<ExtSessionLockV1, ()> for LockClientState {
             }
             ext_session_lock_v1::Event::Finished => {
                 state.finished = true;
-                if state.locked_acked {
-                    lock.unlock_and_destroy();
-                } else {
-                    lock.destroy();
-                }
+                // Per ext-session-lock-v1, `finished` means the lock is no longer active; always
+                // destroy (never `unlock_and_destroy`, which triggers `InvalidUnlock`).
+                lock.destroy();
                 state.session_lock = None;
             }
             _ => {}
