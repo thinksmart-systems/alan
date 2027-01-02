@@ -156,22 +156,9 @@ fn validate(rules: Rules) -> Option<Rules> {
     // A revision covers the entire program including its examples, but skips
     // admitted Rust images. Always check hydrated images independently.
     let mut seen = std::collections::BTreeSet::new();
-    let mut check = |p: crate::method::program::Program| -> Option<()> {
-        if !p.builds.is_empty() || seen.insert(p.revision().ok()?) {
-            p.check().ok()?;
-        }
-        Some(())
-    };
     for lib in std::iter::once(&rules.library).chain(&rules.undo) {
         check_size(lib).ok()?;
-        if let Some(p) = &lib.source {
-            let mut p = p.clone();
-            lib.hydrate(&mut p);
-            check(p)?;
-        }
-        for site in lib.sites() {
-            check(lib.resolve(site)?)?;
-        }
+        lib.validate(true, &mut seen).ok()?;
     }
     Some(rules)
 }
@@ -259,16 +246,42 @@ impl Book {
         } else {
             rules.undo.take()?
         };
+        rules
+            .library
+            .validate(true, &mut std::collections::BTreeSet::new())
+            .ok()?;
         rules.generation = rules.generation.checked_add(1)?;
         self.replace(next)
     }
 
+    #[allow(
+        dead_code,
+        reason = "Consumed by Phase 7 Slice 4 (P0.2b) live adoption wiring"
+    )]
+    pub(super) fn methods_at_generation(
+        &self,
+        expected_generation: u64,
+        library: Option<Library>,
+    ) -> Option<Self> {
+        (self.rules.generation == expected_generation)
+            .then(|| self.methods(library))
+            .flatten()
+    }
+
     fn replace(&self, next: Self) -> Option<Self> {
         check_size(&next.rules.library).ok()?;
+        next.rules
+            .library
+            .validate(false, &mut std::collections::BTreeSet::new())
+            .ok()?;
         let path = self.path.as_ref()?;
         fs::create_dir_all(path.parent()?).ok()?;
         let _lock = WriteLock::acquire(&path.with_extension("lock"))?;
-        if self.unavailable || read(path)? != self.rules {
+        if self.unavailable {
+            return None;
+        }
+        let current = read(path)?;
+        if current.generation != self.rules.generation || current != self.rules {
             return None;
         }
         publish(path, &encode(&next.rules)?, None)?;
@@ -363,5 +376,98 @@ mod tests {
         assert!(open().write(Change::Save(false)).is_none());
         assert_eq!(fs::read_to_string(&path).unwrap(), "future");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_preserves_follow_pin_fork_undo_enforces_cas_and_blocks_grants_or_broken_chains() {
+        use crate::method::{SiteScope, program::Program};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitor-order.json");
+        let open = || Book::open(Some(path.clone()));
+        let (dev, alpha, beta) = (
+            SiteScope::Device,
+            SiteScope::Project("Alpha".into()),
+            SiteScope::Project("Beta".into()),
+        );
+        let make = |n: i64| -> Program {
+            let d = json!({"run":"check","definitions":{"check":{"input":"int","output":"bool","body":{"gt":["it",{"value":n}]}}},"examples":[{"run":"check","input":10,"want":true}]});
+            serde_json::from_value(d).unwrap()
+        };
+        let ex = Example {
+            unknown: [false, true],
+            reverse: true,
+        };
+        let taught = open().write(Change::Teach(ex)).unwrap();
+        let mut lib1 = Library::default();
+        lib1.bind("Monitor", make(1), false).unwrap();
+        lib1.follow_site("Quick Open", "Monitor", dev).unwrap();
+        lib1.bind_scoped("Pinned", make(1), alpha, true).unwrap();
+        lib1.pin_input("Manual", make(1)).unwrap();
+        let rev = lib1.resolve("Monitor").unwrap().revision().unwrap();
+        lib1.fork("Forked", rev.clone(), "check".into(), make(5), beta)
+            .unwrap();
+
+        let saved1 = taught.methods(Some(lib1.clone())).unwrap();
+        let re = open();
+        assert_eq!(re, saved1);
+        assert_eq!(
+            re.rules.library.fork_origin("Forked"),
+            Some((rev.as_str(), "check"))
+        );
+        assert_eq!(
+            re.rules.library.site_scope("input/Manual"),
+            Some(SiteScope::ExplicitInput)
+        );
+        assert_eq!(
+            re.rules.library.affected_sites("Monitor"),
+            ["Monitor", "Quick Open"]
+        );
+
+        let mut lib2 = re.rules.library.clone();
+        lib2.bind("Monitor", make(3), false).unwrap();
+        let saved2 = re
+            .methods_at_generation(re.rules.generation, Some(lib2))
+            .unwrap();
+        assert!(saved1.methods(Some(Library::default())).is_none());
+        assert!(
+            saved2
+                .methods_at_generation(saved1.rules.generation, Some(Library::default()))
+                .is_none()
+        );
+        assert_eq!(open(), saved2);
+
+        let mut broken = saved2.rules.library.clone();
+        broken.detach("Monitor");
+        assert!(saved2.methods(Some(broken)).is_none());
+        let bad_doc = json!({"source":null,"links":{"F":{"Fork":{"site_scope":{"Project":"/Users/x"},"origin_revision":"bad","origin_name":"check","program":make(1)}}}});
+        let bad: Library = serde_json::from_value(bad_doc).unwrap();
+        assert!(saved2.methods(Some(bad)).is_none());
+        assert_eq!(open(), saved2);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        for s in [
+            "grant_ref",
+            "grant_id",
+            "grant_token",
+            "mount_path",
+            "canonical_root_path",
+            "/Users/",
+        ] {
+            assert!(!raw.contains(s), "unexpected `{s}`");
+        }
+        let undone = saved2.methods(None).unwrap();
+        assert_eq!(undone.rules.generation, saved2.rules.generation + 1);
+        assert_eq!(undone.rules.library, lib1);
+        assert_eq!(undone.rules.examples, taught.rules.examples);
+        assert_eq!(open(), undone);
+
+        let mut tampered: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        tampered["library"]["links"]["Bad"] = json!({"Follow":{"site":"Bad"}});
+        let bytes = serde_json::to_vec(&tampered).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(open().unavailable);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
