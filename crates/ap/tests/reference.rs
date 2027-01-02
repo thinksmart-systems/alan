@@ -631,45 +631,48 @@ async fn writable_memfs_replaces_shorter_write_only_documents_on_clunk() {
     );
     t.call(Request::Clunk { fid: Fid::new(3) }).await.unwrap();
 
-    // Rewrite with empty payload (no Write calls) clears the file on clunk.
-    t.call(Request::Walk {
-        fid: Fid::ROOT,
-        newfid: Fid::new(4),
-        names: vec!["note.txt".into()],
-    })
-    .await
-    .unwrap();
-    t.call(Request::Open {
-        fid: Fid::new(4),
-        mode: OpenMode::Write,
-    })
-    .await
-    .unwrap();
-    t.call(Request::Clunk { fid: Fid::new(4) }).await.unwrap();
-
-    t.call(Request::Walk {
-        fid: Fid::ROOT,
-        newfid: Fid::new(5),
-        names: vec!["note.txt".into()],
-    })
-    .await
-    .unwrap();
-    t.call(Request::Open {
-        fid: Fid::new(5),
-        mode: OpenMode::Read,
-    })
-    .await
-    .unwrap();
-    let empty_resp = t
-        .call(Request::Read {
-            fid: Fid::new(5),
-            offset: 0,
-            count: 64,
-        })
-        .await
-        .unwrap();
-    assert_eq!(empty_resp, Response::Read { data: Vec::new() });
-    t.call(Request::Clunk { fid: Fid::new(5) }).await.unwrap();
+    // A write-only open is inert. Only an explicit empty write clears the file.
+    for (send_empty, expected) in [(false, b"xy".as_slice()), (true, b"".as_slice())] {
+        for (fid, mode) in [
+            (Fid::new(4), OpenMode::Write),
+            (Fid::new(5), OpenMode::Read),
+        ] {
+            t.call(Request::Walk {
+                fid: Fid::ROOT,
+                newfid: fid,
+                names: vec!["note.txt".into()],
+            })
+            .await
+            .unwrap();
+            t.call(Request::Open { fid, mode }).await.unwrap();
+            if mode == OpenMode::Read {
+                assert_eq!(
+                    t.call(Request::Read {
+                        fid,
+                        offset: 0,
+                        count: 64
+                    })
+                    .await
+                    .unwrap(),
+                    Response::Read {
+                        data: expected.to_vec()
+                    }
+                );
+            } else if send_empty {
+                assert_eq!(
+                    t.call(Request::Write {
+                        fid,
+                        offset: 0,
+                        data: Vec::new()
+                    })
+                    .await
+                    .unwrap(),
+                    Response::Write { count: 0 }
+                );
+            }
+            t.call(Request::Clunk { fid }).await.unwrap();
+        }
+    }
 
     // Failed write (whether on first or later chunk) must never commit partial or empty data.
     t.call(Request::Walk {
@@ -723,6 +726,15 @@ async fn writable_memfs_replaces_shorter_write_only_documents_on_clunk() {
                 fid,
                 offset: 1 << 20,
                 data: b"overflow".to_vec(),
+            })
+            .await,
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            t.call(Request::Write {
+                fid,
+                offset: 0,
+                data: b"retry".to_vec()
             })
             .await,
             Err(ErrorCode::BadRequest)

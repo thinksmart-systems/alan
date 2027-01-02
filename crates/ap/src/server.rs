@@ -603,6 +603,39 @@ async fn route_imported_responses<R>(
     close_imported_connection(&closed, &closed_tx, &pending);
 }
 
+/// Forward one write in bounded chunks. Preserve explicit empty writes,
+/// return genuine short progress, and propagate errors after any prefix.
+pub async fn write_chunks<'a, F, Fut>(
+    offset: Offset,
+    mut data: &'a [u8],
+    limit: usize,
+    mut send: F,
+) -> Result<u32, ErrorCode>
+where
+    F: FnMut(Offset, &'a [u8]) -> Fut,
+    Fut: Future<Output = Result<u32, ErrorCode>>,
+{
+    if limit == 0 || u32::try_from(data.len()).is_err() {
+        return Err(ErrorCode::BadRequest);
+    }
+    let mut accepted = 0u32;
+    loop {
+        let (chunk, tail) = data.split_at(data.len().min(limit));
+        let position = offset
+            .checked_add(u64::from(accepted))
+            .ok_or(ErrorCode::BadRequest)?;
+        let count = send(position, chunk).await?;
+        if count as usize > chunk.len() || (count == 0 && !data.is_empty()) {
+            return Err(ErrorCode::BadRequest);
+        }
+        accepted = accepted.checked_add(count).ok_or(ErrorCode::BadRequest)?;
+        if tail.is_empty() || (count as usize) < chunk.len() {
+            return Ok(accepted);
+        }
+        data = tail;
+    }
+}
+
 #[async_trait]
 impl<R, W> FileServer for ImportedFileServer<R, W>
 where
@@ -642,60 +675,25 @@ where
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        if data.is_empty() {
-            return match self
-                .remote_call(Request::Write {
-                    fid,
-                    offset,
-                    data: Vec::new(),
-                })
-                .await?
-            {
-                Response::Write { count } => Ok(count),
-                _ => Err(ErrorCode::BadRequest),
-            };
-        }
-
-        let mut accepted_total = 0usize;
-        let accepted_count = |accepted_total: usize| {
-            u32::try_from(accepted_total).map_err(|_| ErrorCode::BadRequest)
-        };
-        for chunk in data.chunks(MAX_WIRE_PAYLOAD_CHUNK_BYTES) {
-            let chunk_offset = offset
-                .checked_add(accepted_total as u64)
-                .ok_or(ErrorCode::BadRequest)?;
-            let response = match self
-                .remote_call(Request::Write {
-                    fid,
-                    offset: chunk_offset,
-                    data: chunk.to_vec(),
-                })
-                .await
-            {
-                Ok(response) => response,
-                Err(_) if accepted_total > 0 => return accepted_count(accepted_total),
-                Err(error) => return Err(error),
-            };
-            let accepted = match response {
-                Response::Write { count } => count as usize,
-                _ if accepted_total > 0 => return accepted_count(accepted_total),
-                _ => return Err(ErrorCode::BadRequest),
-            };
-            if accepted > chunk.len() {
-                return if accepted_total > 0 {
-                    accepted_count(accepted_total)
-                } else {
-                    Err(ErrorCode::BadRequest)
-                };
-            }
-            accepted_total = accepted_total
-                .checked_add(accepted)
-                .ok_or(ErrorCode::BadRequest)?;
-            if accepted < chunk.len() {
-                break;
-            }
-        }
-        accepted_count(accepted_total)
+        write_chunks(
+            offset,
+            data,
+            MAX_WIRE_PAYLOAD_CHUNK_BYTES,
+            |offset, chunk| async move {
+                match self
+                    .remote_call(Request::Write {
+                        fid,
+                        offset,
+                        data: chunk.to_vec(),
+                    })
+                    .await?
+                {
+                    Response::Write { count } => Ok(count),
+                    _ => Err(ErrorCode::BadRequest),
+                }
+            },
+        )
+        .await
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
