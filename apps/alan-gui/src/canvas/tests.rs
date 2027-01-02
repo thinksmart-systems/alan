@@ -17,6 +17,7 @@ fn decode_file_url_handles_spaces_utf8_and_localhost() {
 fn groups_adjacent_read_only_actions_into_action_summary() {
     let mk = |id: &str, name: &str, status: &str| ActionReceipt {
         evaluation: None,
+        observed_evaluation: None,
         id: id.into(),
         name: name.into(),
         status: status.into(),

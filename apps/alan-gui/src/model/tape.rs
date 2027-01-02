@@ -4,6 +4,11 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+pub use super::evaluation::{
+    EffectClass, IdentitySourceKind, NamespaceReadReceipt, ObjectIdentity, ProposalReceipt,
+    ProvenanceRecord, ProvenanceResolution, json_sha256,
+};
+
 /// Live viewport budgets. Retained history is paged from the same AgentFS files.
 pub const LIVE_RECORDS: usize = 200;
 pub const LIVE_RECEIPTS: usize = 40;
@@ -30,6 +35,7 @@ pub struct Message {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActionReceipt {
     pub(crate) evaluation: Option<std::sync::Arc<super::Evaluation>>,
+    pub(crate) observed_evaluation: Option<std::sync::Arc<super::Evaluation>>,
     pub child_run: Option<(u64, String)>,
     /// One bounded line from a finished background action's output.
     pub child_reply: Option<String>,
@@ -134,6 +140,7 @@ impl ActionReceipt {
             command,
             diff_stats,
             evaluation: None,
+            observed_evaluation: None,
             input_number: None,
             in_current_turn: true,
         }
