@@ -209,7 +209,7 @@ expect_fail "architecture forbidden kernel dep" "alan-kernel must not depend on 
 make_gui_arch_case() {
     local dir="$tmp_root/arch-gui-$1"
     mkdir -p "$dir/scripts" "$dir/crates/ap/src" "$dir/crates/shell/src" \
-        "$dir/crates/agent-protocol/src" "$dir/crates/llm/src" "$dir/apps/alan-gui/src"
+        "$dir/crates/agent-protocol/src" "$dir/crates/sysfs/src" "$dir/crates/llm/src" "$dir/apps/alan-gui/src"
     cp "$repo_root/scripts/check-rust-architecture.sh" "$dir/scripts/"
     cat > "$dir/crates/ap/Cargo.toml" <<'EOF'
 [package]
@@ -235,6 +235,13 @@ version = "0.1.0"
 edition = "2024"
 EOF
     printf 'pub fn proto_ok() {}\n' > "$dir/crates/agent-protocol/src/lib.rs"
+    cat > "$dir/crates/sysfs/Cargo.toml" <<'EOF'
+[package]
+name = "alan-sysfs"
+version = "0.1.0"
+edition = "2024"
+EOF
+    printf 'pub fn sysfs_ok() {}\n' > "$dir/crates/sysfs/src/lib.rs"
     cat > "$dir/crates/llm/Cargo.toml" <<'EOF'
 [package]
 name = "alan-llm"
@@ -255,6 +262,7 @@ resolver = "2"
 alan-ap = { path = "../../crates/ap" }
 alan-shell = { path = "../../crates/shell" }
 alan-agent-protocol = { path = "../../crates/agent-protocol" }
+alan-sysfs = { path = "../../crates/sysfs" }
 EOF
     printf 'pub fn gui_ok() {}\n' > "$dir/apps/alan-gui/src/lib.rs"
     (cd "$dir/apps/alan-gui" && cargo generate-lockfile --offline >/dev/null 2>&1)

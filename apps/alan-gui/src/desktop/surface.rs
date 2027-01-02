@@ -149,6 +149,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
         Target::Settings => "Settings".into(),
         Target::Quartermaster => "Quartermaster".into(),
         Target::Memory => "Memory".into(),
+        Target::ExternalWindow(wid) => super::external_window::tile_title(wid),
         Target::Home => "Desktop".into(),
     }
 }
@@ -272,6 +273,7 @@ fn tag(store: Store, id: Id) -> View {
             | Target::Settings
             | Target::Quartermaster
             | Target::Memory
+            | Target::ExternalWindow(_)
             | Target::Welcome
     );
     let diff = matches!(initial, Target::Diff(_) | Target::Record(..));
@@ -316,6 +318,9 @@ fn tag(store: Store, id: Id) -> View {
                         Target::Settings => include_str!("../../assets/iconmcp/settings.path"),
                         Target::Quartermaster => include_str!("../../assets/iconmcp/box.path"),
                         Target::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
+                        Target::ExternalWindow(_) => {
+                            include_str!("../../assets/iconmcp/monitor.path")
+                        }
                         Target::Namespace(_) => include_str!("../../assets/iconmcp/folder.path"),
                         Target::Record(..) => {
                             include_str!("../../assets/iconmcp/history.path")
@@ -381,6 +386,11 @@ fn tag(store: Store, id: Id) -> View {
         bar = bar
             .child(view().w(px(1.)).h(px(14.)).bg(ink::line_strong))
             .child(small("Draft").ml(px(5.)).text_color(ink::muted));
+    } else if let Target::ExternalWindow(ref wid) = initial {
+        let app_label = super::external_window::tile_app_id(wid);
+        bar = bar
+            .child(view().w(px(1.)).h(px(14.)).bg(ink::line_strong))
+            .child(mono_small(app_label).ml(px(5.)).text_color(ink::muted));
     } else if matches!(initial, Target::Quartermaster | Target::Memory) {
         let mount_tag = if initial == Target::Quartermaster {
             crate::quartermaster::PACKAGE_MOUNT_PATH
@@ -548,6 +558,8 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
         content = content.child(crate::quartermaster::render(store));
     } else if target(store, id) == Target::Memory {
         content = content.child(crate::memory::render(store));
+    } else if let Target::ExternalWindow(wid) = target(store, id) {
+        content = content.child(super::external_window::render(store, id, wid));
     } else if target(store, id) == Target::Settings {
         content = content.child(
             row()

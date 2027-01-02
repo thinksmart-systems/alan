@@ -8,6 +8,8 @@ mod tests;
 mod ui;
 
 pub(crate) use empty_banner::empty_scope_banner;
+#[cfg(test)]
+pub(crate) use projection::{ScopeSnapshot, tile_matches_scope_pure};
 pub(crate) use store_bridge::{
     ScopeMatcher, active_scope_telemetry, host_badge_for_target, new_environment_for_scope,
     preferred_boot_for_scope, tile_matches_scope,

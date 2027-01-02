@@ -79,6 +79,12 @@ use state::{Store, ThemeMode};
 /// Bundle identifier shared by the desktop launchers.
 pub const APP_ID: &str = "systems.thinksmart.alan";
 
+/// Register AlanOS Linux native components (`"alan/external-window"`) before launching NSH.
+#[cfg(target_os = "linux")]
+pub fn register_linux_native_components(components: &nsh_platform_linux::Components) {
+    desktop::register_linux_native_components(components);
+}
+
 const BAR: f32 = 40.0;
 
 static LAUNCH_ATTACH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();

@@ -73,6 +73,16 @@ pub(super) fn mini(store: Store, id: Id, map: Signal<f32>, hidden: bool) -> View
                             .opacity(0.65)
                     }))
             }
+            Target::ExternalWindow(_) => row().justify_center().mt(px(3.)).child(
+                view()
+                    .h(px(11.))
+                    .w(relative(0.62))
+                    .max_w(px(140.))
+                    .rounded(px(2.5))
+                    .bg(ink::accent_wash)
+                    .border_1()
+                    .border_color(ink::accent_border),
+            ),
             _ if blank => row().justify_center().mt(px(3.)).child(
                 view()
                     .h(px(10.))

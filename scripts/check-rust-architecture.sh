@@ -41,7 +41,7 @@ function checkGui() {
   const manifest = 'apps/alan-gui/Cargo.toml';
   if (!fs.existsSync(manifest)) return;
   const pkg = metadata(manifest).packages.find(p => p.name === 'alan-gui');
-  compare('alan-gui', pkg, 'alan-agent-protocol alan-ap alan-shell');
+  compare('alan-gui', pkg, 'alan-agent-protocol alan-ap alan-shell alan-sysfs');
 }
 function checkComp() {
   const manifest = 'apps/alan-comp/Cargo.toml';

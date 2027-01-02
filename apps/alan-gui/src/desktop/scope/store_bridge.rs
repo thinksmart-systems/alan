@@ -262,6 +262,7 @@ pub(crate) fn host_badge_for_target(store: Store, target: &Target) -> Option<Str
         | Target::Welcome
         | Target::Home
         | Target::Project(_)
+        | Target::ExternalWindow(_)
         | Target::RestoringSlot(_) => None,
     }
 }
@@ -315,6 +316,7 @@ fn focus_fallback_environment(store: Store) -> Environment {
         | Target::Quartermaster
         | Target::Memory
         | Target::Welcome
+        | Target::ExternalWindow(_)
         | Target::RestoringSlot(_) => Environment::Home(None),
     }
 }

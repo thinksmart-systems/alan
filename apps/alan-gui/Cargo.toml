@@ -6,8 +6,9 @@ license = "Apache-2.0"
 publish = false
 
 # Deliberately outside Alan's CLI workspace. The only Alan crates linked are the
-# dependency-light aP protocol, the aP-only Shell client and the shared wire
-# types; runtime, providers and Host internals stay out of the App.
+# dependency-light aP protocol, the aP-only Shell client, shared wire types, and
+# the AlanOS /mnt/sys/* + Texture-in-Tile surface bridge primitives; runtime,
+# providers and Host internals stay out of the App.
 [workspace]
 members = ["src/method"]
 resolver = "3"
@@ -53,6 +54,7 @@ oxc_span.workspace = true
 alan-ap = { path = "../../crates/ap" }
 alan-shell = { path = "../../crates/shell" }
 alan-agent-protocol = { path = "../../crates/agent-protocol" }
+alan-sysfs = { path = "../../crates/sysfs" }
 anyhow = "1"
 wasmi.workspace = true
 tempfile.workspace = true

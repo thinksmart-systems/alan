@@ -45,6 +45,7 @@ dependencies = [
  "alan-agent-protocol",
  "alan-ap",
  "alan-shell",
+ "alan-sysfs",
  "anyhow",
  "base64 0.22.1",
  "chrono",
@@ -81,6 +82,22 @@ dependencies = [
  "alan-ap",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "alan-sysfs"
+version = "0.1.15"
+dependencies = [
+ "alan-ap",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

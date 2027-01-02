@@ -98,7 +98,7 @@ jobs:
           }
           {
             echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|\.githooks/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|scripts/|\.github/workflows/(ci|_product-gate|promote-stable|_release-build|release|release-beta)\.yml)')"
-            echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
+            echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|crates/sysfs/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "comp=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-comp/|crates/ap/|crates/sysfs/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "apns=$(match '^(services/apns-wake-bridge/|\.github/workflows/ci\.yml)')"
