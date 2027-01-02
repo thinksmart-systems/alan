@@ -227,6 +227,20 @@ pub struct LinuxReifiedNamespaceBackendReadiness {
 }
 
 impl LinuxReifiedNamespaceBackendReadiness {
+    /// Failed selection gates for public diagnostics. Probe stderr can contain
+    /// private paths, environment values or tool arguments.
+    pub fn unavailable_requirements(&self) -> Vec<&'static str> {
+        self.capability_report
+            .capabilities()
+            .into_iter()
+            .chain([
+                ("runner_smoke", &self.runner_smoke),
+                ("toolchain_smoke", &self.toolchain_smoke),
+            ])
+            .filter_map(|(name, probe)| (!probe.is_available()).then_some(name))
+            .collect()
+    }
+
     /// Stable fields for startup/debug audits.
     pub fn audit_fields(&self) -> Vec<(&'static str, String)> {
         let mut fields = self.capability_report.audit_fields();

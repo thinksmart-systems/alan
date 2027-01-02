@@ -262,6 +262,12 @@ impl Sandbox {
         let sandbox_profile_build_ms =
             u64::try_from(profile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         SANDBOX_PROFILE_BUILD_LAST_MS.store(sandbox_profile_build_ms, Ordering::Relaxed);
+        tracing::debug!(
+            target: "alan::sandbox::profile",
+            backend = backend.name(),
+            sandbox_profile_build_ms,
+            "sandbox profile built"
+        );
         if sandbox_profile_build_ms > SANDBOX_PROFILE_BUILD_WARN_MS {
             let slow_total = SANDBOX_PROFILE_BUILD_SLOW_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(

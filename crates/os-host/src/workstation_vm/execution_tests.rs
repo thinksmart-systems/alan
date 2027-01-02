@@ -104,6 +104,44 @@ async fn wait_for_turn_idle(events: &mut alan_shell::Tail, phase: &str) {
     .unwrap_or_else(|err| panic!("Workstation Root Agent {phase} turn did not reach idle: {err}"));
 }
 
+async fn check_command_observation(
+    shell: &Shell,
+    call: &str,
+    exit: i32,
+    expected: &serde_json::Value,
+) {
+    for action in shell.ls("/agent/root/actions").await.unwrap() {
+        if !action.starts_with('a') {
+            continue;
+        }
+        let base = format!("/agent/root/actions/{action}");
+        let result: serde_json::Value =
+            serde_json::from_slice(&shell.cat(&format!("{base}/result")).await.unwrap()).unwrap();
+        if result["call_id"] != call {
+            continue;
+        }
+        assert_eq!(result["exit_code"], exit, "{result}");
+        assert_eq!(&result["isolation"], expected);
+        let process =
+            String::from_utf8(shell.cat(&format!("{base}/process")).await.unwrap()).unwrap();
+        let observation = shell.cat(&format!("{process}/isolation")).await.unwrap();
+        if expected.is_null() {
+            assert!(observation.is_empty());
+        } else {
+            let observed: alan_agent_protocol::CommandIsolation =
+                serde_json::from_slice(&observation).unwrap();
+            assert_eq!(&json!(observed), expected);
+            assert_eq!(observed.rows()[1].1, "simulated");
+        }
+        let output: serde_json::Value =
+            serde_json::from_slice(&shell.cat(&format!("{base}/output")).await.unwrap()).unwrap();
+        assert!(output.get("execution").is_none());
+        assert!(output.get("isolation").is_none());
+        return;
+    }
+    panic!("missing VM Action {call}");
+}
+
 #[tokio::test]
 async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backend() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -125,8 +163,9 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         mock_bash_call("call-vm-pwd-sub", json!({ "command": "pwd" })),
         mock_bash_call(
             "call-vm-write-sub",
-            json!({ "command": "write inside.txt from-shared-cwd" }),
+            json!({ "command": "write inside.txt from-shared-cwd", "isolation": "sandbox" }),
         ),
+        mock_bash_call("call-vm-failure", json!({ "command": "false" })),
         mock_text_response("subdir turn completed"),
     ]);
 
@@ -182,6 +221,19 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         .await
         .unwrap();
     wait_for_turn_idle(&mut events, "vm bash execution").await;
+    let owner = format!("/agent/{}", vm.root_pid().unwrap().as_u64());
+    let path = alan_agent_protocol::CommandIsolation::path_for(&owner).unwrap();
+    // Both clients consume this same recording through their /proc readers.
+    let first: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../agent-protocol/tests/fixtures/simulated-vm-command.json"
+    ))
+    .unwrap();
+    check_command_observation(&shell, "call-vm-write", 0, &first).await;
+    check_command_observation(&shell, "call-vm-bad-cwd", 1, &serde_json::Value::Null).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&shell.cat(&path).await.unwrap()).unwrap(),
+        first
+    );
 
     // Shared `! cd /mnt/personal/myproj` works without any separate Host Mount grant.
     let cd_ok = "alan-input-v1\n{\"version\":1,\"submission_id\":\"22222222-2222-4222-8222-222222222222\",\"intent\":\"command\",\"mode\":\"follow_up\",\"body\":\"cd /mnt/personal/myproj\"}";
@@ -206,6 +258,15 @@ async fn attached_workstation_root_agent_routes_bash_execution_through_vm_backen
         .await
         .unwrap();
     wait_for_turn_idle(&mut events, "vm bash execution in shared cwd").await;
+    let mut last = first.clone();
+    last["required"] = serde_json::Value::Null;
+    check_command_observation(&shell, "call-vm-write-sub", 0, &first).await;
+    check_command_observation(&shell, "call-vm-failure", 1, &last).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&shell.cat(&path).await.unwrap()).unwrap(),
+        last
+    );
+    check_command_observation(&shell, "call-vm-write", 0, &first).await;
 
     // Prove commands actually executed inside the VM substrate (not host-native BashTool).
     let commands = substrate.recorded_commands();
@@ -849,6 +910,7 @@ async fn bash_tool_enforces_process_mount_authority_and_access_modes_before_vm_d
         .await
         .unwrap();
     assert_eq!(ok["success"], json!(true));
+    assert_eq!(ok["execution"]["services"], json!(["/mnt/workstation"]));
     assert_eq!(
         fs::read_to_string(canonical_personal.join("authorized.txt")).unwrap(),
         "allowed"
