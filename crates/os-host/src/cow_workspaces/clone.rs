@@ -207,8 +207,7 @@ pub(crate) fn remove_cloned_tree(
             .output();
     }
     if tree_path.exists() {
-        fs::remove_dir_all(tree_path)
-            .with_context(|| format!("remove cloned workspace tree {}", tree_path.display()))?;
+        fs::remove_dir_all(tree_path).context("remove cloned workspace tree")?;
     }
     if is_linked_worktree {
         let _ = Command::new("git")
@@ -221,9 +220,7 @@ pub(crate) fn remove_cloned_tree(
     if let Some(sibling_dir) = sibling_root
         && sibling_dir.exists()
     {
-        fs::remove_dir_all(sibling_dir).with_context(|| {
-            format!("remove sibling CoW workspace dir {}", sibling_dir.display())
-        })?;
+        fs::remove_dir_all(sibling_dir).context("remove sibling CoW workspace dir")?;
     }
     Ok(())
 }
@@ -251,10 +248,9 @@ fn create_git_worktree(
         .arg(head.trim())
         .output()?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
-            "git worktree add failed: {}",
-            stderr.trim()
+            "git worktree add failed with status {}",
+            output.status
         )));
     }
     Ok(())
@@ -323,10 +319,9 @@ fn native_cow_clone(
     use std::os::unix::ffi::OsStrExt;
 
     if dst.exists() {
-        return Err(CowWorkspaceError::InvalidInput(format!(
-            "clone destination already exists: {}",
-            dst.display()
-        )));
+        return Err(CowWorkspaceError::InvalidInput(
+            "clone destination already exists".into(),
+        ));
     }
     let src_c = CString::new(src.as_os_str().as_bytes())
         .map_err(|_| CowWorkspaceError::InvalidInput("NUL byte in source path".into()))?;

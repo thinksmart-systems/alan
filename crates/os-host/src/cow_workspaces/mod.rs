@@ -444,6 +444,15 @@ impl CowWorkspaceManager {
                 };
                 if let Some(parent) = parent {
                     (m, parent.source_git_head.clone(), parent.source_was_dirty)
+                } else if m.source_is_git {
+                    // Re-inspect the private materialized tree after cloning so concurrent
+                    // Host edits during `materialize_clone` never pass as a clean Git base.
+                    let post_snapshot = git_base::inspect_git_base(&m.tree_path);
+                    let dirty = git_snapshot.dirty
+                        || post_snapshot.dirty
+                        || !post_snapshot.is_git
+                        || git_snapshot.head_oid != post_snapshot.head_oid;
+                    (m, post_snapshot.head_oid, dirty)
                 } else {
                     (m, git_snapshot.head_oid, git_snapshot.dirty)
                 }
@@ -697,7 +706,7 @@ impl CowWorkspaceManager {
         expected: &str,
         authorize: impl Fn() -> Result<()>,
     ) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
-        authorize()?;
+        authorize().map_err(|err| CowWorkspaceError::InvalidInput(err.to_string()))?;
         let (record, store) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let store = state.config.system_store.clone();

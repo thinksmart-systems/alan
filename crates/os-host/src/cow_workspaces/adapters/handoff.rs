@@ -12,23 +12,21 @@ pub(in crate::cow_workspaces) struct ManagedWorkstreamMeta {
     pub(super) why: String,
 }
 
-/// Scrub raw Host paths before returning CoW workspace errors across `WorkspaceIsolationPort` (`ADR-0050`).
-pub(super) fn sanitize_port_error(err: CowWorkspaceError) -> anyhow::Error {
+/// Scrub raw Host paths before returning CoW workspace errors across Ring-3/4 ports (`ADR-0050`).
+pub(in crate::cow_workspaces) fn sanitize_port_error(err: CowWorkspaceError) -> anyhow::Error {
     match &err {
         CowWorkspaceError::Io(io_err) => {
             anyhow::anyhow!("workspace I/O error ({:?})", io_err.kind())
         }
-        CowWorkspaceError::Other(inner) => {
-            let msg = inner.to_string();
-            if validate_no_raw_host_path(&msg).is_ok() {
-                anyhow::anyhow!("{msg}")
-            } else {
-                anyhow::anyhow!("isolated workspace operation failed on Host storage")
-            }
+        CowWorkspaceError::Other(_) => {
+            anyhow::anyhow!("isolated workspace operation failed on Host storage")
         }
         _ => {
             let msg = err.to_string();
-            if validate_no_raw_host_path(&msg).is_ok() {
+            if validate_no_raw_host_path(&msg).is_ok()
+                && !msg.contains("/mnt/")
+                && !msg.contains("/srv/")
+            {
                 anyhow::anyhow!("{msg}")
             } else {
                 anyhow::anyhow!("isolated workspace operation rejected on Host storage")
@@ -327,18 +325,21 @@ pub(super) fn to_isolated_backing(backing: WorkspaceBacking) -> IsolatedWorkspac
     }
 }
 
-pub(super) fn map_cow_err_to_branch(err: CowWorkspaceError) -> BranchWorkspacePortError {
+pub(in crate::cow_workspaces) fn map_cow_err_to_branch(
+    err: CowWorkspaceError,
+) -> BranchWorkspacePortError {
     match err {
-        CowWorkspaceError::UnknownWorkspace(msg) => BranchWorkspacePortError::not_found(msg),
-        CowWorkspaceError::InvalidInput(msg)
-        | CowWorkspaceError::NativeCowRequiredButUnavailable(msg) => {
-            BranchWorkspacePortError::rejected(msg)
+        CowWorkspaceError::UnknownWorkspace(msg) => {
+            let sanitized = sanitize_port_error(CowWorkspaceError::UnknownWorkspace(msg));
+            BranchWorkspacePortError::not_found(sanitized.to_string())
         }
-        CowWorkspaceError::ActiveCapacityReached { .. }
+        CowWorkspaceError::InvalidInput(_)
+        | CowWorkspaceError::NativeCowRequiredButUnavailable(_)
+        | CowWorkspaceError::ActiveCapacityReached { .. }
         | CowWorkspaceError::CrossVolumeNonGitUnsupported => {
-            BranchWorkspacePortError::rejected(err.to_string())
+            BranchWorkspacePortError::rejected(sanitize_port_error(err).to_string())
         }
-        other => BranchWorkspacePortError::io(other.to_string()),
+        other => BranchWorkspacePortError::io(sanitize_port_error(other).to_string()),
     }
 }
 

@@ -69,7 +69,11 @@ pub(crate) fn export_workspace_to_git_branch(
     };
 
     let branch_name = branch_name.trim();
-    if branch_name.is_empty() || branch_name.starts_with('-') {
+    if branch_name.is_empty()
+        || branch_name.starts_with('-')
+        || branch_name == "@"
+        || branch_name.starts_with("refs/")
+    {
         return Err(CowWorkspaceError::InvalidInput(format!(
             "invalid Git branch name `{branch_name}`"
         )));
@@ -130,6 +134,8 @@ pub(crate) fn export_workspace_to_git_branch(
         .arg(expected_base_oid)
         .output()?;
     if !add_out.status.success() {
+        drop(temp_parent);
+        let _ = git_cmd(host_root).args(["worktree", "prune"]).output();
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
             "git worktree add failed with status {}",
             add_out.status
@@ -150,6 +156,7 @@ pub(crate) fn export_workspace_to_git_branch(
         .args(["worktree", "remove", "--force"])
         .arg(&temp_wt)
         .output();
+    drop(temp_parent);
     let _ = git_cmd(host_root).args(["worktree", "prune"]).output();
 
     let (commit_oid, staged_paths) = result?;
@@ -183,22 +190,39 @@ fn apply_commit_and_branch(
     branch_name: &str,
     provenance: &IntentProvenance,
 ) -> std::result::Result<(String, BTreeSet<String>), CowWorkspaceError> {
+    // Apply deletions first (and prune emptied parent dirs) so directory-to-file
+    // replacements (`a/b` deleted, `a` added) never collide with `EISDIR`.
     for changed in &diff_summary.changed_paths {
-        let rel = &changed.path;
-        let dst = temp_wt.join(rel);
-        match changed.kind {
-            FileChangeKind::Deleted => {
-                if dst.symlink_metadata().is_ok() {
-                    fs::remove_file(&dst)?;
+        if changed.kind != FileChangeKind::Deleted {
+            continue;
+        }
+        let dst = temp_wt.join(&changed.path);
+        if dst.symlink_metadata().is_ok() {
+            fs::remove_file(&dst)?;
+            let mut cur = dst.parent();
+            while let Some(dir) = cur {
+                if dir == temp_wt {
+                    break;
                 }
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                cur = dir.parent();
             }
-            FileChangeKind::Added | FileChangeKind::Modified => {
-                let entry = workspace_now
-                    .entries
-                    .get(rel)
-                    .context("missing changed workspace entry")?;
-                copy_entry_into_worktree(workspace_tree, rel, entry, &dst)?;
-            }
+        }
+    }
+    for changed in &diff_summary.changed_paths {
+        if matches!(
+            changed.kind,
+            FileChangeKind::Added | FileChangeKind::Modified
+        ) {
+            let rel = &changed.path;
+            let dst = temp_wt.join(rel);
+            let entry = workspace_now
+                .entries
+                .get(rel)
+                .context("missing changed workspace entry")?;
+            copy_entry_into_worktree(workspace_tree, rel, entry, &dst)?;
         }
     }
 
@@ -209,12 +233,14 @@ fn apply_commit_and_branch(
             stage_out.status
         )));
     }
+    // Use plumbing `diff-index` (never runs rename detection and ignores user
+    // porcelain `diff.*` config) so renamed source paths stay in `staged_paths`.
     let cached_out = git_cmd(temp_wt)
-        .args(["diff", "--cached", "--name-only", "-z"])
+        .args(["diff-index", "--cached", "--name-only", "-z", "HEAD"])
         .output()?;
     if !cached_out.status.success() {
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
-            "git diff --cached failed with status {}",
+            "git diff-index --cached failed with status {}",
             cached_out.status
         )));
     }

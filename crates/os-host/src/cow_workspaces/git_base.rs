@@ -86,10 +86,11 @@ pub(crate) fn verify_clean_git_base(
     if require_clean_host_tree && snapshot.dirty {
         return Err(CowWorkspaceError::DirtySourceTree);
     }
-    if let Some(expected) = expected_rev.map(str::trim).filter(|s| !s.is_empty()) {
-        if expected.starts_with('-') {
+    if let Some(raw_expected) = expected_rev {
+        let expected = raw_expected.trim();
+        if expected.is_empty() || expected.starts_with('-') {
             return Err(CowWorkspaceError::InvalidInput(
-                "expected Git revision must not start with `-`".into(),
+                "expected Git revision must be non-empty and not start with `-`".into(),
             ));
         }
         let resolved = git_cmd(host_root)
@@ -108,7 +109,9 @@ pub(crate) fn verify_clean_git_base(
                 actual: head_oid,
             });
         }
-        let explicit_branch_ref = expected.strip_prefix("refs/heads/");
+        let explicit_branch_ref = expected
+            .strip_prefix("refs/heads/")
+            .or_else(|| expected.strip_prefix("heads/"));
         let short_branch = explicit_branch_ref.unwrap_or(expected);
         let is_local_branch = !short_branch.is_empty()
             && !short_branch.starts_with('-')

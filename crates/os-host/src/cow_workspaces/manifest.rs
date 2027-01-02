@@ -89,7 +89,7 @@ impl TreeManifest {
             .truncate(true)
             .write(true)
             .open(blob_path)
-            .with_context(|| format!("create base blob pack {}", blob_path.display()))?;
+            .context("create base blob pack")?;
         let mut blob_writer = BufWriter::new(blob_file);
         let mut blob_cursor = 0u64;
         let mut entries = BTreeMap::new();
@@ -127,8 +127,7 @@ struct BlobCaptureContext<'a> {
 }
 
 pub(crate) fn read_base_blob(blob_path: &Path, slice: BlobSlice) -> Result<Vec<u8>> {
-    let mut file = File::open(blob_path)
-        .with_context(|| format!("open base blob pack {}", blob_path.display()))?;
+    let mut file = File::open(blob_path).context("open base blob pack")?;
     file.seek(SeekFrom::Start(slice.offset))?;
     let len = usize::try_from(slice.len).context("base blob exceeds addressable usize")?;
     let mut buf = vec![0u8; len];
@@ -190,7 +189,7 @@ fn scan_dir_recursive(
     mut blob_ctx: Option<&mut BlobCaptureContext<'_>>,
 ) -> Result<()> {
     let mut children = Vec::new();
-    for entry in fs::read_dir(dir).with_context(|| format!("read directory {}", dir.display()))? {
+    for entry in fs::read_dir(dir).context("read workspace directory")? {
         children.push(entry?);
     }
     children.sort_by_key(|e| e.file_name());
@@ -203,18 +202,18 @@ fn scan_dir_recursive(
             .context("workspace contains non-UTF-8 path component")?;
         let rel_path = path
             .strip_prefix(root)
-            .with_context(|| format!("strip prefix {} from {}", root.display(), path.display()))?;
+            .context("strip workspace root prefix")?;
         let rel = normalize_rel_path(rel_path)?;
         if is_excluded(&rel, name_str, excludes) {
             continue;
         }
 
         let meta = fs::symlink_metadata(&path)
-            .with_context(|| format!("inspect metadata for {}", path.display()))?;
+            .with_context(|| format!("inspect metadata for workspace path `{rel}`"))?;
         let file_type = meta.file_type();
         if file_type.is_symlink() {
-            let target =
-                fs::read_link(&path).with_context(|| format!("read symlink {}", path.display()))?;
+            let target = fs::read_link(&path)
+                .with_context(|| format!("read symlink for workspace path `{rel}`"))?;
             entries.insert(rel, ManifestEntry::Symlink { target });
         } else if file_type.is_dir() {
             scan_dir_recursive(root, &path, excludes, entries, blob_ctx.as_deref_mut())?;
@@ -227,8 +226,8 @@ fn scan_dir_recursive(
                 && file_len <= ctx.max_per_file
                 && ctx.cursor.saturating_add(file_len) <= ctx.max_total
             {
-                let bytes = fs::read(&path)
-                    .with_context(|| format!("read file for base blob {}", path.display()))?;
+                let bytes =
+                    fs::read(&path).with_context(|| format!("read file for base blob `{rel}`"))?;
                 let actual_len = bytes.len() as u64;
                 let digest = sha256_hex(&bytes);
                 let offset = *ctx.cursor;

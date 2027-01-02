@@ -94,7 +94,7 @@ pub(super) fn perform_sync_back(
         .append(true)
         .open(dir.join("cow-sync.lock"))?;
     lane.lock()?;
-    authorize()?;
+    authorize().map_err(|err| CowWorkspaceError::InvalidInput(err.to_string()))?;
     if journal::read(&path)?.is_some_and(|prior| !prior.applied) {
         return Err(CowWorkspaceError::InvalidInput(
             "previous sync requires inspection".into(),
@@ -135,7 +135,7 @@ pub(super) fn perform_sync_back(
     let mut deleted_paths = Vec::new();
     for (index, (rel, change, original)) in actions.into_iter().enumerate() {
         before_write(index)?;
-        authorize()?;
+        authorize().map_err(|err| CowWorkspaceError::InvalidInput(err.to_string()))?;
         let check = || -> Result<()> {
             authorize()?;
             ensure!(

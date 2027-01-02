@@ -613,3 +613,134 @@ fn round2_hardening_covers_flushed_patch_binding_gitignore_branch_nested_dirty_a
     assert_eq!(gc.retained_unsafe_workspaces, 1);
     assert!(dead_ws_dir.join(WORKSPACE_META_FILE).is_file());
 }
+
+#[test]
+fn round3_hardening_covers_rename_reclaim_branch_refs_dir_to_file_whitespace_rev_and_adr0050() {
+    let temp = tempfile::tempdir().unwrap();
+    let host_repo = temp.path().join("repo-r3");
+    fs::create_dir_all(&host_repo).unwrap();
+    init_git_repo(&host_repo);
+    fs::create_dir_all(host_repo.join("dir_swap")).unwrap();
+    fs::write(
+        host_repo.join("old_name.rs"),
+        "pub fn stable() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    fs::write(host_repo.join("dir_swap/inner.txt"), "nested\n").unwrap();
+    git_commit_all(&host_repo, "add rename and dir_swap");
+    let (manager, _) = manager_with_config(temp.path(), "inst-r3", |_| {});
+    let prov = |why: &str| IntentProvenance {
+        workstream: "p9-4-r3".into(),
+        rollout_ref: "rollout-r3".into(),
+        why: why.into(),
+    };
+
+    // [P1-1] ADR-0050: `/mnt/` and `/srv/` raw host paths inside `CowWorkspaceError::Other`
+    // and branch/arena adapters must never leak past `sanitize_port_error` or `map_cow_err_to_branch`.
+    for raw in [
+        "/mnt/data/private-client/secret",
+        "/srv/work/customer/repo",
+        "/Users/alice/private/repo",
+    ] {
+        let port_err = super::adapters::handoff::sanitize_port_error(CowWorkspaceError::Other(
+            anyhow::anyhow!("read directory {raw}"),
+        ));
+        assert!(
+            !port_err.to_string().contains(raw),
+            "port error leaked raw path: {port_err}"
+        );
+        let branch_err = super::adapters::handoff::map_cow_err_to_branch(CowWorkspaceError::Other(
+            anyhow::anyhow!("git worktree failed at {raw}"),
+        ));
+        assert!(
+            !format!("{branch_err:?}").contains(raw),
+            "branch error leaked raw path: {branch_err:?}"
+        );
+    }
+
+    // [P2-4] & [P3-4] Whitespace-only `expected_rev` fails closed with `InvalidInput`,
+    // and `heads/<other>` branch mismatch fails closed with `BaseRevisionMismatch`.
+    let ws_err = manager.create_workspace(
+        &host_repo,
+        CreateWorkspaceOptions {
+            source_mode: SourceIsolationMode::CleanGitBase {
+                expected_rev: Some("   ".into()),
+                require_clean_host_tree: false,
+            },
+            ..Default::default()
+        },
+    );
+    assert!(matches!(ws_err, Err(CowWorkspaceError::InvalidInput(_))));
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&host_repo)
+            .args(["branch", "alt-head"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let head_branch_err = manager.create_workspace(
+        &host_repo,
+        CreateWorkspaceOptions {
+            source_mode: SourceIsolationMode::CleanGitBase {
+                expected_rev: Some("heads/alt-head".into()),
+                require_clean_host_tree: false,
+            },
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        head_branch_err,
+        Err(CowWorkspaceError::BaseRevisionMismatch { .. })
+    ));
+
+    // [P2-1], [P2-2], [P3-3] Rename (`old_name.rs` -> `new_name.rs`) + directory-to-file
+    // replacement (`dir_swap/inner.txt` -> file `dir_swap`) must reject `refs/...`/`@`,
+    // report deletions accurately, and allow safe reclamation.
+    let ws = manager
+        .create_workspace(
+            &host_repo,
+            CreateWorkspaceOptions {
+                source_mode: SourceIsolationMode::CleanGitBase {
+                    expected_rev: None,
+                    require_clean_host_tree: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tree = manager.workspace_tree_path(&ws.workspace_ref).unwrap();
+    fs::rename(tree.join("old_name.rs"), tree.join("new_name.rs")).unwrap();
+    fs::remove_dir_all(tree.join("dir_swap")).unwrap();
+    fs::write(tree.join("dir_swap"), "now a file\n").unwrap();
+
+    for bad_branch in ["refs/heads/main", "refs/tags/v1", "@", "@{-1}"] {
+        let err = manager
+            .export_to_git_branch(&ws.workspace_ref, bad_branch, &prov("bad-ref"))
+            .unwrap_err();
+        assert!(
+            matches!(err, CowWorkspaceError::InvalidInput(_)),
+            "{bad_branch} -> {err:?}"
+        );
+    }
+
+    let report = manager
+        .export_to_git_branch(
+            &ws.workspace_ref,
+            "feat/rename-and-dir-swap",
+            &prov("rename-ok"),
+        )
+        .unwrap();
+    assert_eq!(report.diff_summary.files_deleted, 2);
+    assert_eq!(report.diff_summary.files_added, 2);
+    manager
+        .reclaim_workspace_if_safe(
+            &ws.workspace_ref,
+            None,
+            "test-reclaim-rename",
+            ReclaimPolicy::default(),
+        )
+        .unwrap();
+    assert!(manager.workspace_tree_path(&ws.workspace_ref).is_none());
+}

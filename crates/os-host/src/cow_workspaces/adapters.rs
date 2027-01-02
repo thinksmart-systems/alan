@@ -326,8 +326,10 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         let input =
             tokio::task::spawn_blocking(move || manager.pin_input(root, grant, pid, policy))
                 .await
-                .map_err(|err| err.to_string())?
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| format!("join pin_input: {err}"))?
+                .map_err(|err| {
+                    handoff::sanitize_port_error(CowWorkspaceError::Other(err)).to_string()
+                })?;
         scoped.input = Some(Arc::new(input));
         Ok(Arc::new(scoped))
     }
@@ -368,7 +370,7 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         })
         .await
         .map_err(|err| format!("join create_workspace: {err}"))?
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| handoff::sanitize_port_error(err).to_string())?;
 
         let parent_namespace_path = format!("/mnt/cow-{}", summary.workspace_ref.as_str());
         let grant = match self.manager.project_into_process(
@@ -388,7 +390,8 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
                 })
                 .await;
                 return Err(format!(
-                    "failed to project CoW workspace into parent Process: {err}"
+                    "failed to project CoW workspace into parent Process: {}",
+                    handoff::sanitize_port_error(CowWorkspaceError::Other(err))
                 ));
             }
         };
@@ -420,7 +423,7 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         let diff = tokio::task::spawn_blocking(move || manager.diff_summary(&ws_ref))
             .await
             .map_err(|err| format!("join diff_summary: {err}"))?
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| handoff::sanitize_port_error(err).to_string())?;
         let diff_summary = format_opaque_diff_summary(&diff);
         validate_no_raw_host_path(&diff_summary)
             .map_err(|_| "diff summary unexpectedly contained a raw Host path".to_string())?;
@@ -442,7 +445,7 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         .map_err(|err| format!("join discard_workspace: {err}"))?
         {
             Ok(()) | Err(CowWorkspaceError::UnknownWorkspace(_)) => Ok(()),
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(handoff::sanitize_port_error(err).to_string()),
         }
     }
 
@@ -480,7 +483,7 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
         })
         .await
         .map_err(|err| format!("join flush_winner_patch_on_exit: {err}"))?
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| handoff::sanitize_port_error(err).to_string())?;
 
         Ok(ArenaWinnerFlushOutcome {
             patch_artifact_ref: evidence.as_ref().map(|item| item.patch_file_name.clone()),
@@ -834,7 +837,9 @@ impl CowHostRuntime {
             .await;
         let manager = self.manager.clone();
         // Revoke all projections for non-retained clones before sweeping remaining arenas/branches.
-        if let Some(svc) = host_mount {
+        let attached_mount = self.isolation_adapter.host_mount.get();
+        let effective_mount = host_mount.or(attached_mount.map(Arc::as_ref));
+        if let Some(svc) = effective_mount {
             for ws in manager.list_workspaces() {
                 if retained.contains(&ws.workspace_ref) {
                     continue;
@@ -876,4 +881,4 @@ use handoff::{
     to_source_isolation_mode,
 };
 
-mod handoff;
+pub(in crate::cow_workspaces) mod handoff;

@@ -152,13 +152,18 @@ pub(crate) fn gc_orphaned_instances(
                 report.retained_unsafe_workspaces += 1;
                 continue;
             }
-            if let Some(ws_meta) = parsed_meta.as_ref() {
-                let _ = remove_cloned_tree(
+            if let Some(ws_meta) = parsed_meta.as_ref()
+                && remove_cloned_tree(
                     &ws_meta.host_root,
                     &ws_meta.tree_path,
                     ws_meta.backing_kind,
                     ws_meta.sibling_root.as_deref(),
-                );
+                )
+                .is_err()
+            {
+                retained = true;
+                report.retained_unsafe_workspaces += 1;
+                continue;
             }
             fs::remove_dir_all(&ws_dir)?;
             swept_count += 1;
