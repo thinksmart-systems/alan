@@ -3,12 +3,13 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     os::unix::process::CommandExt,
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 pub(super) fn compile(source: super::Source<'_>) -> Result<(Vec<u8>, String), String> {
-    run(source).map_err(|e| e.to_string())
+    run(source).map_err(|e| strip_host_paths(&e.to_string(), &[]))
 }
 
 fn run(source: super::Source<'_>) -> std::io::Result<(Vec<u8>, String)> {
@@ -68,17 +69,18 @@ fn run(source: super::Source<'_>) -> std::io::Result<(Vec<u8>, String)> {
         .ok_or(Error::other(
             "Need stable rustup with wasm32-unknown-unknown",
         ))?;
-    let mut input = File::create(scratch.join("lib.rs"))?;
-    if source.typed {
-        writeln!(
-            input,
-            "mod wire {{\n{}\n}}\n{}",
+    let preamble = if source.typed {
+        format!(
+            "mod wire {{\n{}\n}}\n{}\n",
             include_str!("wire.rs"),
             include_str!("typed.rs.in")
-        )?;
+        )
     } else {
-        writeln!(input, "{}", include_str!("guest.rs.in"))?;
-    }
+        format!("{}\n", include_str!("guest.rs.in"))
+    };
+    let preamble_lines = preamble.bytes().filter(|&b| b == b'\n').count();
+    let mut input = File::create(scratch.join("lib.rs"))?;
+    input.write_all(preamble.as_bytes())?;
     writeln!(input, "{}", source.code)?;
     cmd.args([
         "lib.rs",
@@ -88,6 +90,7 @@ fn run(source: super::Source<'_>) -> std::io::Result<(Vec<u8>, String)> {
         "--target",
         "wasm32-unknown-unknown",
         "--crate-type=cdylib",
+        "--error-format=json",
         "-Copt-level=s",
         "-Cstrip=symbols",
         "-Cpanic=abort",
@@ -135,11 +138,15 @@ fn run(source: super::Source<'_>) -> std::io::Result<(Vec<u8>, String)> {
     if !status.success() {
         let mut errors = Vec::new();
         File::open(scratch.join("diagnostics"))?
-            .take(1024)
+            .take(128 * 1024)
             .read_to_end(&mut errors)?;
-        return Err(Error::other(format!(
-            "Build failed: {}",
-            String::from_utf8_lossy(&errors)
+        let raw = String::from_utf8_lossy(&errors);
+        let paths = [scratch.as_path(), toolchain.as_path()];
+        return Err(Error::other(sanitize_rustc(
+            &raw,
+            preamble_lines,
+            source.typed,
+            &paths,
         )));
     }
     let bytes = fs::read(scratch.join("method.wasm"))?;
@@ -147,6 +154,210 @@ fn run(source: super::Source<'_>) -> std::io::Result<(Vec<u8>, String)> {
         return Err(Error::other("Artifact too large"));
     }
     Ok((bytes, version))
+}
+
+const ROOTS: &[&str] = &[
+    "/tmp", "/var", "/etc", "/usr", "/opt", "/mnt", "/home", "/Users", "/private", "/System",
+    "/Library", "/Volumes",
+];
+
+fn sanitize_rustc(raw: &str, preamble: usize, typed: bool, paths: &[&Path]) -> String {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Ok(d) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let is_err = d["level"]
+            .as_str()
+            .is_some_and(|l| l == "error" || l.starts_with("error:"));
+        let Some(m) = is_err.then(|| d["message"].as_str()).flatten() else {
+            continue;
+        };
+        if out.len() >= 2 || m.starts_with("aborting due to ") || m.starts_with("For more ") {
+            continue;
+        }
+        let code = d["code"]["code"].as_str().filter(|c| {
+            !c.is_empty() && c.len() <= 16 && c.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+        let sp = d["spans"]
+            .as_array()
+            .and_then(|s| s.iter().find(|x| x["is_primary"] == true).or(s.first()));
+        let (mut pos, mut harness, mut label) = (None, false, None);
+        if let Some(sp) = sp {
+            let f = sp["file_name"].as_str().unwrap_or_default();
+            let ln = sp["line_start"].as_u64().unwrap_or(0) as usize;
+            if (f == "lib.rs" || f.ends_with("/lib.rs")) && ln > 0 {
+                if ln > preamble {
+                    pos = Some((
+                        (ln - preamble) as u32,
+                        sp["column_start"].as_u64().unwrap_or(1) as u32,
+                    ));
+                } else {
+                    harness = true;
+                }
+            }
+            label = sp["label"].as_str().map(|l| strip_host_paths(l, paths));
+        }
+        let msg = strip_host_paths(m, paths);
+        let detail = match label.as_deref().filter(|l| !l.is_empty()) {
+            Some(l)
+                if !msg.contains(l)
+                    && !(l == "not found in this scope" && msg.ends_with("in this scope")) =>
+            {
+                format!("{msg}: {l}")
+            }
+            _ => msg.clone(),
+        };
+        let pfx = code.map_or_else(|| "error".into(), |c| format!("error[{c}]"));
+        let entry =
+            if harness && (code == Some("E0425") || msg.contains("cannot find function `apply`")) {
+                let sig = if typed {
+                    "fn apply(x: T) -> R"
+                } else {
+                    "fn apply(input: &str) -> String"
+                };
+                format!("{pfx}: missing entry function `fn apply` (define `{sig}`)")
+            } else if harness {
+                format!("{pfx}: `fn apply` signature mismatch: {detail}")
+            } else {
+                match pos {
+                    Some((l, c)) => format!("{pfx} at line {l}, column {c}: {detail}"),
+                    None => format!("{pfx}: {detail}"),
+                }
+            };
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    let summary = if out.is_empty() {
+        let non_json: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('{'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fb = strip_host_paths(&non_json, paths);
+        if fb.is_empty() {
+            "Rust build failed".into()
+        } else {
+            format!("Rust build failed: {fb}")
+        }
+    } else {
+        out.join("; ")
+    };
+    summary[..summary.floor_char_boundary(800)].to_owned()
+}
+
+fn strip_host_paths(text: &str, paths: &[&Path]) -> String {
+    let delim = |c: char| c.is_whitespace() || "`'\"()[]{}:;,=".contains(c);
+    let mut s: String = text
+        .split_inclusive(delim)
+        .map(|seg| {
+            let (tok, tail) = seg.split_at(seg.trim_end_matches(delim).len());
+            let rest = tok.trim_start_matches('/');
+            let unix = tok.starts_with('/')
+                && rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+                && (rest.contains('/') || ROOTS.iter().any(|r| r.strip_prefix('/') == Some(rest)));
+            let win = tok.starts_with('\\') && tok[1..].contains('\\');
+            if unix || win {
+                format!("<path>{tail}")
+            } else {
+                seg.to_owned()
+            }
+        })
+        .collect();
+    for p in paths
+        .iter()
+        .copied()
+        .filter_map(Path::to_str)
+        .filter(|p| p.len() > 1)
+    {
+        s = s.replace(p.trim_end_matches('/'), "<path>");
+        if let Some(rest) = p.strip_prefix("/private") {
+            s = s.replace(rest.trim_end_matches('/'), "<path>");
+        }
+    }
+    let clean: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let out = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    out[..out.floor_char_boundary(800)].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sanitizes_apply_errors_guest_locations_secrets_and_host_paths() {
+        let diag = |c, m, f, l: u64, col: u64| -> String {
+            json!({"level":"error","code":{"code":c},"message":m,"spans":[{"file_name":f,"line_start":l,"column_start":col,"is_primary":true,"text":[{"text":"PRIVATE_STRING"}]}],"rendered":"PRIVATE_STRING"}).to_string()
+        };
+        let s = sanitize_rustc(
+            &diag("E0425", "cannot find function `apply`", "lib.rs", 140, 5),
+            144,
+            true,
+            &[],
+        );
+        assert!(
+            s.contains("error[E0425]")
+                && s.contains("missing entry function `fn apply`")
+                && !s.contains("140")
+        );
+        let s = sanitize_rustc(
+            &diag("E0061", "takes 2 arguments", "lib.rs", 140, 5),
+            144,
+            true,
+            &[],
+        );
+        assert!(s.contains("`fn apply` signature mismatch"));
+        let sc = Path::new("/private/tmp/.tmpSecret");
+        let s = sanitize_rustc(
+            &diag(
+                "E0425",
+                "cannot find value `x`",
+                "/private/tmp/.tmpSecret/lib.rs",
+                147,
+                9,
+            ),
+            144,
+            true,
+            &[sc],
+        );
+        assert_eq!(s, "error[E0425] at line 3, column 9: cannot find value `x`");
+        let s = sanitize_rustc(
+            &diag(
+                "",
+                "couldn't read `/private/tmp/.tmpSecret/a`: Operation not permitted",
+                "lib.rs",
+                145,
+                30,
+            ),
+            144,
+            true,
+            &[sc],
+        );
+        assert!(
+            s.contains("Operation not permitted")
+                && s.contains("line 1, column 30")
+                && !s.contains("/private/tmp")
+        );
+        let note = json!({"level":"failure-note","message":"see source","spans":[{"text":[{"text":"PRIVATE_STRING"}]}],"rendered":"PRIVATE_STRING"}).to_string();
+        assert_eq!(sanitize_rustc(&note, 144, true, &[]), "Rust build failed");
+        let ice = json!({"level":"error: internal compiler error","message":"ice at file:///Users/bob/secret.rs","spans":[{"text":[{"text":"PRIVATE_STRING"}]}],"rendered":"PRIVATE_STRING"}).to_string();
+        let s = sanitize_rustc(&ice, 144, true, &[]);
+        assert!(
+            s.contains("ice at file:<path>")
+                && !s.contains("PRIVATE_STRING")
+                && !s.contains("bob")
+                && !s.contains("secret.rs"),
+            "{s}"
+        );
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::namespace_fs::{
 use alan_agent_engine::tools::alan_ap::ErrorCode;
 use alan_agent_engine::tools::{Tool, ToolContext, ToolResult};
 use alan_agent_protocol::{ExecutionIsolation, ToolCapability};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail};
 use personal_method_command::{LIMIT, methods};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -18,12 +18,12 @@ impl Tool for CheckCommand {
         "check_command"
     }
     fn description(&self) -> &str {
-        "Create or change a reusable Alan command. Start with op discover. Follow example_request for op build. Test one input and include a different example for the entry. Preserve each helper and its own examples. Build checks every example, compiles typed Rust if needed, then calls the entry with input. A body may reuse a project file from Code Mode via {file:'name.ts'} or {file:'name.rs'}. Every typed Rust file defines fn apply, independent of the entry name. Nothing is installed. Summarize the result for review. Return JSON only if explicitly requested."
+        "Inspect, evaluate, build, or propose a reusable Alan command. Ops: discover, inspect(program), evaluate(program,input?,inputs?), build(program,input,modules?), propose(program,base,if_revision,input?,inputs?). Use inputs for batch counterexamples. Pure inline checks need no project grant; {file:'name.ts'|'name.rs'} or file paths require an open project grant. Typed Rust defines fn apply. Nothing is installed or adopted; summarize results for human review."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["op"],"additionalProperties":false,"properties":{
-            "op":{"type":"string","enum":["discover","build"]},
-            "program":{"description":"Build only. An object or a project-relative path to a JSON file.","anyOf":[
+            "op":{"type":"string","enum":["discover","inspect","evaluate","build","propose"]},
+            "program":{"description":"Program object or project-relative JSON path.","anyOf":[
                 {"type":"object","properties":{
                     "definitions":{"type":"object","description":"Map each name to {input,output,body}. Kinds are bool, int, text, list or record. For TypeScript, body.imports maps local aliases to names."},
                     "run":{"type":"string","description":"Entry name"},
@@ -33,7 +33,10 @@ impl Tool for CheckCommand {
                 },"required":["definitions","run"]},
                 {"type":"string","description":"Project path to the JSON file"}
             ]},
-            "input":{"description":"Build only. One argument to program.run, with its declared kind. For a list pass the list itself. Put test cases in program.examples.","anyOf":[{"type":"array","items":{}},{"type":"integer"},{"type":"boolean"},{"type":"string"},{"type":"object"}]},
+            "base":{"description":"Propose only. Base program object or project-relative JSON path.","anyOf":[{"type":"object"},{"type":"string"}]},
+            "if_revision":{"type":"string","description":"Propose only. Expected base revision."},
+            "input":{"description":"One argument to program.run, with its declared kind. Put extra cases in program.examples or inputs.","anyOf":[{"type":"array","items":{}},{"type":"integer"},{"type":"boolean"},{"type":"string"},{"type":"object"}]},
+            "inputs":{"type":"array","minItems":1,"maxItems":32,"description":"Optional batch counterexample inputs (evaluate, propose)."},
             "modules":{"type":"object","description":"Optional named imports. Each value is a program object or path."}
         }})
     }
@@ -46,73 +49,157 @@ impl Tool for CheckCommand {
     fn execute(&self, mut args: Value, ctx: &ToolContext) -> ToolResult {
         let ctx = ctx.clone();
         Box::pin(async move {
-            // Discovery is inert. Some clients supply optional build fields
-            // even when reading the manual. Never open those files here.
-            if args["op"] == "discover" {
+            let op = args["op"].as_str().unwrap_or_default().to_owned();
+            // Discovery is inert. Never open files here.
+            if op == "discover" {
                 let mut reply = methods(br#"{"op":"discover"}"#);
-                reply["requests"] = json!(["discover", "build(program,input,modules?)"]);
+                reply["requests"] = json!([
+                    "discover",
+                    "inspect(program)",
+                    "evaluate(program,input?,inputs?)",
+                    "build(program,input,modules?)",
+                    "propose(program,base,if_revision,input?,inputs?)"
+                ]);
                 reply["files"] = json!(
-                    "Use write_file and edit_file for .ts function expressions and .rs source. Use body {file:'relative/path.ts',imports:{...}} or {file:'relative/path.rs'} in place of inline code. Use paths relative to the active project for all files. The same .ts file can be run once with codemode {file:'relative/path.ts',input:...} and reused here."
+                    "Inline programs run without a project grant. Project {file:'relative/path.ts'|'relative/path.rs'} or file paths require an active project grant."
                 );
                 return Ok(reply);
             }
-            ensure!(
-                args["op"] == "build"
-                    && args.get("program").is_some()
-                    && args.get("input").is_some(),
-                "Supply op build, program and input. Use op discover for the contract."
-            );
-            ensure!(
-                serde_json::to_vec(&args)?.len() <= LIMIT,
-                "Request too large"
-            );
-            ensure!(
-                matches!(ctx.isolation, None | Some(ExecutionIsolation::Sandbox)),
-                "Command check cannot satisfy guest isolation"
-            );
-            let transport = ctx
-                .namespace()
-                .cloned()
-                .context("Need a Process namespace")?;
-            let fs = NamespaceFs::with_observer(transport, ctx.clone())
-                .with_read_budget(NamespaceReadBudget::new(LIMIT));
-            let cwd = &ctx.namespace_cwd;
-            ensure!(
-                is_project_grant(cwd),
-                "Open a project grant before testing commands"
-            );
-            fs.stat(&resolve_namespace_path(cwd, None)?).await?;
-            hydrate(&fs, cwd, &mut args["program"], &SourceOwner::Program).await?;
-            if let Some(modules) = args.get_mut("modules").and_then(Value::as_object_mut) {
-                for (alias, module) in modules.iter_mut() {
-                    hydrate(&fs, cwd, module, &SourceOwner::Module(alias)).await?;
+            if !valid_args(&op, &args) {
+                return Err(err("invalid_args", "Invalid op or fields"));
+            }
+            if serde_json::to_vec(&args)?.len() > LIMIT {
+                return Err(err("limit", "Request too large"));
+            }
+            if !matches!(ctx.isolation, None | Some(ExecutionIsolation::Sandbox)) {
+                return Err(err(
+                    "isolation_denied",
+                    "Command check cannot satisfy guest isolation",
+                ));
+            }
+            if needs_files(&op, &args) {
+                let fs = open_grant(&ctx).await?;
+                let cwd = &ctx.namespace_cwd;
+                let map = |e: anyhow::Error| err("source_read_failed", e.to_string());
+                hydrate(&fs, cwd, &mut args["program"], &SourceOwner::Program)
+                    .await
+                    .map_err(map)?;
+                if op == "propose" {
+                    hydrate(&fs, cwd, &mut args["base"], &SourceOwner::Base)
+                        .await
+                        .map_err(map)?;
+                }
+                if op == "build"
+                    && let Some(modules) = args.get_mut("modules").and_then(Value::as_object_mut)
+                {
+                    for (alias, module) in modules.iter_mut() {
+                        hydrate(&fs, cwd, module, &SourceOwner::Module(alias))
+                            .await
+                            .map_err(map)?;
+                    }
                 }
             }
             let bytes = serde_json::to_vec(&args)?;
-            ensure!(
-                bytes.len() <= LIMIT,
-                "Combined sources exceed the command size limit"
-            );
+            if bytes.len() > LIMIT {
+                return Err(err("limit", "Combined sources exceed size limit"));
+            }
             // A cancelled request cannot leave an unbounded queue of rustc
             // processes. The shared permit is held through child cleanup.
-            let reply = crate::method_command::run(bytes).await?;
+            let mut reply = crate::method_command::run(bytes).await?;
             if reply.get("error_code").is_some() {
                 bail!("{reply}");
             }
-            let mut reply = reply;
-            // A checked input may differ from every example in the proposal.
-            reply["input"] = args["input"].take();
-            reply["review"] = json!(
-                "The examples and input passed. If a different input is still needed, test it using this same program. Summarize the result. The desktop can review the proposal from this Action."
-            );
+            if matches!(op.as_str(), "build" | "propose") {
+                if let Some(input) = args.get_mut("input").map(Value::take) {
+                    reply["input"] = input;
+                }
+                reply["review"] = json!(
+                    "The examples and inputs passed. Nothing is installed or adopted. Summarize the result and diff for human review."
+                );
+            }
             Ok(reply)
         })
     }
 }
 
+fn err(code: &'static str, msg: impl Into<String>) -> anyhow::Error {
+    let rem = match code {
+        "invalid_args" => "Use op discover for required fields.",
+        "project_grant_required" => {
+            "Open a project grant for {file:...} paths, or pass inline source."
+        }
+        "namespace_unavailable" => {
+            "Run in a Process with an active project namespace or pass inline source."
+        }
+        "source_read_failed" => {
+            "Check relative .ts/.rs/.json paths inside the active project grant."
+        }
+        "limit" => "Keep request and combined sources within 32 KiB.",
+        _ => "Run command checks under native sandbox isolation.",
+    };
+    anyhow!(
+        "{}",
+        json!({"error_code": code, "message": msg.into(), "remediation": rem})
+    )
+}
+
+fn valid_args(op: &str, a: &Value) -> bool {
+    let has_in = a.get("input").is_some() || a["inputs"].as_array().is_some_and(|v| !v.is_empty());
+    match op {
+        "inspect" => a.get("program").is_some(),
+        "evaluate" => a.get("program").is_some() && has_in,
+        "build" => a.get("program").is_some() && a.get("input").is_some(),
+        "propose" => {
+            a.get("program").is_some()
+                && a.get("base").is_some()
+                && a["if_revision"].is_string()
+                && has_in
+        }
+        _ => false,
+    }
+}
+
+fn needs_files(op: &str, a: &Value) -> bool {
+    let has = |v: &Value| {
+        v.is_string()
+            || v["definitions"]
+                .as_object()
+                .is_some_and(|d| d.values().any(|x| x["body"].get("file").is_some()))
+    };
+    a.get("program").is_some_and(has)
+        || (op == "propose" && a.get("base").is_some_and(has))
+        || (op == "build"
+            && a["modules"]
+                .as_object()
+                .is_some_and(|m| m.values().any(has)))
+}
+
+async fn open_grant(ctx: &ToolContext) -> Result<NamespaceFs> {
+    let cwd = &ctx.namespace_cwd;
+    if !is_project_grant(cwd) {
+        return Err(err(
+            "project_grant_required",
+            "Open a project grant before hydrating command files",
+        ));
+    }
+    let ns = ctx
+        .namespace()
+        .cloned()
+        .ok_or_else(|| err("namespace_unavailable", "Need a Process namespace"))?;
+    let fs = NamespaceFs::with_observer(ns, ctx.clone())
+        .with_read_budget(NamespaceReadBudget::new(LIMIT));
+    let root = resolve_namespace_path(cwd, None)
+        .map_err(|_| err("project_grant_required", "Invalid project grant"))?;
+    fs.stat(&root)
+        .await
+        .map_err(|_| err("source_read_failed", "Project grant directory unavailable"))?;
+    Ok(fs)
+}
+
 /// Which part of the request a file-backed source belongs to.
 enum SourceOwner<'a> {
     Program,
+    Base,
     Module(&'a str),
 }
 
@@ -122,6 +209,8 @@ impl SourceOwner<'_> {
         match (self, definition) {
             (Self::Program, None) => "program".to_string(),
             (Self::Program, Some(name)) => format!("definition {name}"),
+            (Self::Base, None) => "base program".to_string(),
+            (Self::Base, Some(name)) => format!("definition {name} in base program"),
             (Self::Module(alias), None) => format!("module {}", display_name(alias)),
             (Self::Module(alias), Some(name)) => {
                 format!("definition {name} in module {}", display_name(alias))
@@ -468,5 +557,55 @@ mod tests {
             program["definitions"]["helper"]["body"]["typescript"],
             "() => 1"
         );
+    }
+
+    #[tokio::test]
+    async fn inline_ops_run_without_grant_while_file_hydration_fails_closed() {
+        let b = alan_agent_engine::tools::ToolExecutionBinding::awaiting_host_projection(
+            "/".into(),
+            "<t>".into(),
+        );
+        let ctx = ToolContext::from_binding(b, Arc::new(alan_agent_engine::Config::default()));
+        let prog = |n: i64| json!({"run":"r","definitions":{"r":{"input":"record","output":"bool","body":{"gt":[{"field":"n"},{"value":n}]}}},"examples":[{"run":"r","input":{"n":10},"want":true}]});
+        let base = prog(5);
+        let insp = CheckCommand
+            .execute(json!({"op":"inspect","program":base}), &ctx)
+            .await
+            .unwrap();
+        let eval = CheckCommand
+            .execute(
+                json!({"op":"evaluate","program":base,"input":{"n":6},"inputs":[{"n":3},{"n":8}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (&eval["result"], &eval["results"]),
+            (&json!(true), &json!([false, true]))
+        );
+        let prop = CheckCommand.execute(json!({"op":"propose","base":base,"if_revision":insp["revision"],"program":prog(3),"input":{"n":4},"inputs":[{"n":2},{"n":4},{"n":8}]}), &ctx).await.unwrap();
+        assert_eq!(
+            (&prop["before"], &prop["result"], &prop["changed_count"]),
+            (&json!(false), &json!(true), &json!(1))
+        );
+        assert_eq!(
+            prop["comparisons"][1],
+            json!({"before":false,"after":true,"changed":true})
+        );
+        for req in [
+            json!({"op":"inspect","program":"cmd.json"}),
+            json!({"op":"evaluate","program":{"run":"f","definitions":{"f":{"input":"int","output":"int","body":{"file":"f.ts"}}},"examples":[{"run":"f","input":1,"want":1}]},"input":1}),
+            json!({"op":"propose","base":"base.json","if_revision":"abc","program":prog(2),"input":{"n":4}}),
+        ] {
+            let e: Value = serde_json::from_str(
+                &CheckCommand
+                    .execute(req, &ctx)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            )
+            .unwrap();
+            assert_eq!(e["error_code"], "project_grant_required", "{e}");
+        }
     }
 }

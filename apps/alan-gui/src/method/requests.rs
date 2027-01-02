@@ -1,7 +1,9 @@
 //! Stateless document exchange. The caller owns source, examples and acceptance.
-use super::program::{Budget, Failure, LIMIT, Program};
+use super::program::{Budget, BuildFailure, Failure, LIMIT, Program};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+const MAX_BATCH: usize = 32;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
@@ -18,11 +20,15 @@ enum Request {
     },
     Evaluate {
         program: Program,
-        input: Value,
+        input: Option<Value>,
+        #[serde(default)]
+        inputs: Vec<Value>,
     },
     Propose {
         program: Program,
-        input: Value,
+        input: Option<Value>,
+        #[serde(default)]
+        inputs: Vec<Value>,
         base: Program,
         if_revision: String,
     },
@@ -36,8 +42,8 @@ pub(crate) fn discover() -> Value {
         "language":"alan-method/1", "effect":"pure", "max_bytes":LIMIT,
         "authoring":"For a build call use example_request. Input is one argument to the function named by program.run. For a standalone program return only definitions, run and examples.",
         "rust":"Use a named body {rust_fn: source} for typed Rust 2024. Define fn apply(xs: Vec<i64>) -> i64 or another combination of i64, String, bool, Vec<T> or Value (Bool, Int, Text, List, Record). Values cross directly. std only, no Cargo, imports or effects. Include a direct example for each Rust function and test with build. Old {rust: source} reads and writes JSON strings.",
-        "requests":["build(program,input) explicitly compiles Rust using rustup stable with wasm32-unknown-unknown on macOS. Runs examples and evaluates, returns the catalog and result. No install.","inspect(program)", "evaluate(program,input)",
-            "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
+        "requests":["build(program,input) explicitly compiles Rust using rustup stable with wasm32-unknown-unknown on macOS. Runs examples and evaluates, returns the catalog and result. No install.","inspect(program)", "evaluate(program,input?,inputs?)",
+            "propose(program,base,if_revision,input?,inputs?) compares the whole base revision on input and optional batch counterexamples and returns a portable candidate. No writes."],
         "program":program,
         "kinds":["bool","text","int","list","record"],
         "typescript":"Offline Code Mode on macOS. Write a synchronous TypeScript function expression. Declared input and output kinds supply context. For a record, infer the parameter or use Record<string, any>. Check optional fields inside the function. A parameter requiring a specific field cannot accept every record. Only explicit values and safe integers. No alan, imports from disk, clock or randomness. Supply a direct example for every function. To reuse another definition include imports in the body as in composition. Declare call as the second parameter, as in (x, call) => call(\"helper\", x). It is not global.",
@@ -75,6 +81,42 @@ pub(crate) fn discover() -> Value {
     })
 }
 
+fn build_error(f: BuildFailure) -> Value {
+    let msg = if f.safe {
+        f.message
+    } else {
+        "Rust build failed".into()
+    };
+    let rem = if f.entry_mismatch && f.typed {
+        "Define top-level `fn apply(x: T) -> R` matching declared kinds (bool, i64, String, Vec<T>, Value). Keep the entry name in program.definitions; Rust entry is always `apply`."
+    } else if f.entry_mismatch {
+        "Define top-level `fn apply(input: &str) -> String` in the Rust body."
+    } else if f.rustc_code.is_some() || f.position.is_some() {
+        "Fix the Rust compile error at the reported line and column (std only, no Cargo/host I/O; entry is `fn apply`)."
+    } else {
+        "Check Rust diagnostics, macOS sandbox and rustup stable wasm32-unknown-unknown."
+    };
+    let mut r = json!({"error_code":"build","message":msg,"failure":"build","remediation":rem});
+    if let Some(d) = f.definition {
+        r["definition"] = json!(d);
+    }
+    if let Some(c) = f.rustc_code {
+        r["rustc_code"] = json!(c);
+    }
+    if let Some((l, c)) = f.position {
+        r["line"] = json!(l);
+        r["column"] = json!(c);
+    }
+    r
+}
+
+fn eval_batch(p: &Program, xs: &[Value], b: &mut Budget) -> Result<Vec<Value>, Failure> {
+    xs.iter()
+        .enumerate()
+        .map(|(i, x)| p.evaluating(x, b).map_err(|f| f.in_case(i)))
+        .collect()
+}
+
 fn execute(bytes: &[u8]) -> Result<Value, Failure> {
     if bytes.len() > LIMIT {
         return Err(Failure::new("limit", "request"));
@@ -82,7 +124,7 @@ fn execute(bytes: &[u8]) -> Result<Value, Failure> {
     let request: Request =
         serde_json::from_slice(bytes).map_err(|_| Failure::new("format", "request"))?;
     let mut budget = Budget::new();
-    let (program, input, prior) = match request {
+    let (program, input, inputs, prior) = match request {
         Request::Discover => return Ok(discover()),
         Request::Build {
             mut program,
@@ -93,21 +135,7 @@ fn execute(bytes: &[u8]) -> Result<Value, Failure> {
                 .link(modules)
                 .map_err(|code| Failure::new(code, "graph"))?;
             if let Err(f) = program.building() {
-                let message = if f.safe {
-                    f.message
-                } else {
-                    "Rust build failed".to_owned()
-                };
-                let mut reply = json!({
-                    "error_code":"build",
-                    "message":message,
-                    "failure":"build",
-                    "remediation":"Check Rust diagnostics, macOS sandbox and rustup stable wasm32-unknown-unknown."
-                });
-                if let Some(definition) = f.definition {
-                    reply["definition"] = json!(definition);
-                }
-                return Ok(reply);
+                return Ok(build_error(f));
             }
             let catalog = program.checking()?;
             let result = program.evaluating(&input, &mut budget)?;
@@ -120,36 +148,88 @@ fn execute(bytes: &[u8]) -> Result<Value, Failure> {
                 json!({"catalog":program.checking()?,"revision":program.revision().map_err(|code| Failure::new(code, "definition"))?,"program":program}),
             );
         }
-        Request::Evaluate { program, input } => (program, input, None),
-        Request::Propose {
+        Request::Evaluate {
             program,
             input,
-            base,
+            inputs,
+        } => (program, input, inputs, None),
+        Request::Propose {
+            mut program,
+            input,
+            inputs,
+            mut base,
             if_revision,
         } => {
-            if base
-                .revision()
-                .map_err(|code| Failure::new(code, "definition"))?
-                != if_revision
-            {
+            if input.is_none() && inputs.is_empty() {
+                return Err(Failure::new("format", "request"));
+            }
+            if inputs.len() > MAX_BATCH {
+                return Err(Failure::new("limit", "request"));
+            }
+            if base.revision().map_err(|c| Failure::new(c, "definition"))? != if_revision {
                 return Err(Failure::new("stale", "request"));
             }
-            base.checking()?;
             if !program.retains(&base) {
                 return Err(Failure::new("example", "example"));
             }
-            let before = base.evaluating(&input, &mut budget)?;
-            (program, input, Some((before, if_revision)))
+            if base.sources().next().is_some() {
+                if let Err(f) = base.building() {
+                    return Ok(build_error(f));
+                }
+                program.reuse_builds_from(&base);
+            }
+            if program.sources().next().is_some()
+                && let Err(f) = program.building()
+            {
+                return Ok(build_error(f));
+            }
+            base.checking()?;
+            let b1 = input
+                .as_ref()
+                .map(|x| base.evaluating(x, &mut budget))
+                .transpose()?;
+            let bn = (!inputs.is_empty())
+                .then(|| eval_batch(&base, &inputs, &mut budget))
+                .transpose()?;
+            (program, input, inputs, Some((b1, bn, if_revision)))
         }
     };
+    if input.is_none() && inputs.is_empty() {
+        return Err(Failure::new("format", "request"));
+    }
+    if inputs.len() > MAX_BATCH {
+        return Err(Failure::new("limit", "request"));
+    }
     program.checking()?;
-    let result = program.evaluating(&input, &mut budget)?;
-    let mut reply = json!({"result":result,"revision":program.revision().map_err(|code| Failure::new(code, "definition"))?});
-    if let Some((before, revision)) = prior {
-        reply["before"] = before;
+    let rev = program
+        .revision()
+        .map_err(|c| Failure::new(c, "definition"))?;
+    let mut reply = json!({"revision": rev});
+    if let Some(x) = input {
+        reply["result"] = program.evaluating(&x, &mut budget)?;
+    }
+    let an = (!inputs.is_empty())
+        .then(|| eval_batch(&program, &inputs, &mut budget))
+        .transpose()?;
+    if let Some((b1, bn, revision)) = prior {
+        if let Some(b) = b1 {
+            reply["before"] = b;
+        }
+        if let (Some(bs), Some(as_)) = (bn, an) {
+            let changed = bs.iter().zip(&as_).filter(|(b, a)| b != a).count();
+            let cmp = bs
+                .into_iter()
+                .zip(as_)
+                .map(|(b, a)| json!({"before":b,"after":a,"changed":b!=a}))
+                .collect();
+            reply["comparisons"] = Value::Array(cmp);
+            reply["changed_count"] = json!(changed);
+        }
         reply["base_revision"] = json!(revision);
         reply["proposal"] =
             serde_json::to_value(program).map_err(|_| Failure::new("format", "request"))?;
+    } else if let Some(results) = an {
+        reply["results"] = Value::Array(results);
     }
     Ok(reply)
 }
@@ -237,6 +317,9 @@ pub fn methods(bytes: &[u8]) -> Value {
             if let Some(example) = f.example {
                 // Zero-based index into the program's examples.
                 reply["example"] = json!(example);
+            }
+            if let Some(case) = f.case {
+                reply["case"] = json!(case);
             }
             reply
         }
