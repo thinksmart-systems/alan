@@ -32,6 +32,7 @@ use crate::cli::rpc::{
 };
 use crate::cli::trust::{ResolvedBareTrustOptions, parse_fileserver_cli_spec};
 
+use super::binary_freshness::FreshnessStatus;
 use super::protocol::{EventCollector, WaitAccumulator, scan_wait_events, tool_text_result};
 use super::{McpInstance, McpRegistry, read_start_preflight, stop_instance_arc};
 
@@ -180,6 +181,17 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
     if !registry.isolated {
         return start_scoped_canonical_session(registry, instance_id, args, posture, reify_ro)
             .await;
+    }
+
+    if let FreshnessStatus::Stale { reason } = registry.check_binary_freshness() {
+        tracing::warn!(
+            %reason,
+            "refusing to boot in-process embedded Host from stale mcp-serve binary"
+        );
+        registry.request_stale_exit();
+        bail!(
+            "STALE_BINARY: Alan binary was updated on disk; reconnect MCP server to start a fresh Host ({reason})"
+        );
     }
 
     let mut explicit_packages = Vec::new();
