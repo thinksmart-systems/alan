@@ -127,11 +127,29 @@ impl Library {
         *self = next;
         Ok(())
     }
+    pub fn pin_input(&mut self, label: &str, program: Program) -> Result<(), &'static str> {
+        let label = label.trim();
+        if label.is_empty()
+            || label.len() > 80
+            || label.contains('/')
+            || label.chars().any(char::is_control)
+        {
+            return Err("Choose a short name without slashes");
+        }
+        if self.commands().any(|(_, name, _)| name == label) {
+            return Err("A command already has that name");
+        }
+        self.bind(&format!("input/{label}"), program, true)
+    }
+
     pub fn commands(&self) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
         self.links.iter().filter_map(|(site, link)| match link {
             Link::Command { name, project } => {
                 Some((site.as_str(), name.as_str(), project.as_deref()))
             }
+            Link::Pin(_) => site
+                .strip_prefix("input/")
+                .map(|label| (site.as_str(), label, None)),
             _ => None,
         })
     }

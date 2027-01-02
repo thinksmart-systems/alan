@@ -1,7 +1,9 @@
 //! A trial belongs to the open calculation. Neither rendering nor restoring a
 //! version executes the program. Only Compare starts the bounded local worker.
 use super::*;
+mod keep;
 use crate::method::program::Budget;
+pub(super) use keep::reuse;
 use serde_json::Value;
 
 #[derive(Clone, PartialEq)]
@@ -64,7 +66,22 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
             .child(scroll().max_h(px(310.)).child(mono_small(selected.source.clone()).selectable(true)))
             .child(button_sized("Close",Tone::Plain,BtnSize::Xs,move ||store.close_palette())));
     };
-    let (doc, name, key) = commands::function(&selected.source)?;
+    let label = selected.action.clone();
+    let text = selected.source.clone();
+    panel(store, label, &text, data, value, move || {
+        request.observed(store, &selected)
+    })
+}
+
+fn panel(
+    store: Store,
+    label: String,
+    text: &str,
+    data: Value,
+    value: Value,
+    valid: impl Fn() -> bool + Clone + 'static,
+) -> Option<View> {
+    let (doc, name, key) = commands::function(text)?;
     let initial = Version {
         program: serde_json::from_value(doc).ok()?,
         value,
@@ -73,7 +90,7 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
     let undo = signal(None::<Version>);
     let original = format!(
         "{} · {name} · {}\nInput · {data}\nObserved · {}",
-        selected.action,
+        label,
         if key == "rust_fn" {
             "Rust"
         } else {
@@ -94,7 +111,7 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
         )
         .child(mono_small(original).selectable(true))
         .child(caption(
-            "Only here until you close. The original result stays on the tape.",
+            "Changes last until you close. Save a copy to use it with new input.",
         ))
         .child(dynamic(move || {
             let active = current.get();
@@ -122,8 +139,7 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
                     })
             };
             let owner = Owner::current();
-            let req = request.clone();
-            let observation = selected.clone();
+            let valid_now = valid.clone();
             let original_input = data.clone();
             let mut body = column()
                 .gap(px(6.))
@@ -148,7 +164,7 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
                 if nsh_ui_sdk::is_agent_action_in_progress() || busy.get_untracked() {
                     return;
                 }
-                if !untracked(|| req.observed(store, &observation)) {
+                if !untracked(&valid_now) {
                     message.set("Work changed. Reopen the result.".into());
                     return;
                 }
@@ -182,21 +198,21 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
                     }))
                 });
             });
-            let req = request.clone();
-            let observation = selected.clone();
+            let valid_now = valid.clone();
             body.child(compare)
                 .child(dynamic(move || small(message.get()).selectable(true)))
                 .child(dynamic(move || {
                     let Some(next) = trial.get() else {
                         return view();
                     };
+                    let save_copy =
+                        keep::controls(store, trial, next.clone(), valid_now.clone(), message);
                     if next == active {
-                        return view();
+                        return save_copy;
                     }
                     let previous = active.clone();
-                    let req = req.clone();
-                    let observation = observation.clone();
-                    view().child(button_sized(
+                    let valid_now = valid_now.clone();
+                    column().gap(px(6.)).child(save_copy).child(button_sized(
                         "Use here",
                         Tone::Plain,
                         BtnSize::Sm,
@@ -204,7 +220,7 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
                             if nsh_ui_sdk::is_agent_action_in_progress() {
                                 return;
                             }
-                            if !untracked(|| req.observed(store, &observation))
+                            if !untracked(&valid_now)
                                 || current.get_untracked() != previous
                                 || trial.get_untracked().as_ref() != Some(&next)
                             {
