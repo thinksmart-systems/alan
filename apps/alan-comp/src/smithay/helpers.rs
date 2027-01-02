@@ -162,20 +162,29 @@ impl SmithayCompState {
     pub fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.record_physical_activity();
         self.refresh_pointer_focus();
-        if state == ButtonState::Pressed && !self.has_exclusive_layer_surface() {
-            if let Some(layer_surface) = self.focusable_layer_under_pointer(self.pointer_location) {
-                self.focused_layer_surface = Some(layer_surface.clone());
-                self.set_seat_focus(Some(layer_surface));
-            } else if let Some(window_id) = self.window_id_under_pointer(self.pointer_location) {
-                if let Err(code) =
-                    self.runtime
-                        .block_on(self.backend.win_ctl(WinControlCommand::Focus {
-                            window_id: window_id.clone(),
-                        }))
-                {
-                    tracing::debug!(window_id, %code, "click-to-focus backend update skipped");
+        if state == ButtonState::Pressed {
+            if self.is_session_locked() {
+                if let Some((hit, _)) = self.surface_under_pointer(self.pointer_location) {
+                    self.set_seat_focus(Some(root_surface_of(&hit)));
                 }
-                self.apply_focus_window(&window_id);
+            } else if !self.has_exclusive_layer_surface() {
+                if let Some(layer_surface) =
+                    self.focusable_layer_under_pointer(self.pointer_location)
+                {
+                    self.focused_layer_surface = Some(layer_surface.clone());
+                    self.set_seat_focus(Some(layer_surface));
+                } else if let Some(window_id) = self.window_id_under_pointer(self.pointer_location)
+                {
+                    if let Err(code) =
+                        self.runtime
+                            .block_on(self.backend.win_ctl(WinControlCommand::Focus {
+                                window_id: window_id.clone(),
+                            }))
+                    {
+                        tracing::debug!(window_id, %code, "click-to-focus backend update skipped");
+                    }
+                    self.apply_focus_window(&window_id);
+                }
             }
         }
         let serial = SERIAL_COUNTER.next_serial();
@@ -344,7 +353,10 @@ impl SmithayCompState {
         let mut out = Vec::with_capacity(geometries.len());
         for (id, mut output_name, mut rect, _) in geometries {
             if let Some(toplevel) = self.mapped_toplevels.get(&id) {
-                if let Some((shell_rect, shell_out)) = self.shell_fullscreen_rect(&id) {
+                if let Some((greeter_rect, greeter_out)) = self.greeter_fullscreen_rect(&id) {
+                    rect = greeter_rect;
+                    output_name = greeter_out;
+                } else if let Some((shell_rect, shell_out)) = self.shell_fullscreen_rect(&id) {
                     rect = shell_rect;
                     output_name = shell_out;
                 }
@@ -370,6 +382,9 @@ impl SmithayCompState {
     /// `Overlay popups -> Overlay layers -> Top popups -> Top layers -> toplevel popups ->
     /// toplevels -> Bottom popups -> Bottom layers -> Background popups -> Background layers`.
     pub fn stacked_render_targets(&self) -> Vec<(WlSurface, WindowRect, Option<String>)> {
+        if self.is_session_locked() {
+            return self.locked_render_targets();
+        }
         let layers = self.mapped_layer_render_targets();
         let toplevels = self.mapped_render_targets();
         let mut out = Vec::with_capacity(layers.len() + toplevels.len());
@@ -501,7 +516,7 @@ impl SmithayCompState {
         for (surface, rect, owner_output) in self.stacked_render_targets() {
             sync_surface_tree_outputs(&surface, rect, owner_output.as_deref(), &output_bounds);
         }
-        if self.has_mapped_shell_window() {
+        if !self.is_session_locked() && self.has_mapped_shell_window() {
             for (surface, rect, owner_output) in self.mapped_render_targets() {
                 if !self.is_shell_surface(&surface) {
                     sync_surface_tree_outputs(

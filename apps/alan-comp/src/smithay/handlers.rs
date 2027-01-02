@@ -26,7 +26,7 @@ use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::{Logical, Rectangle, Serial};
+use smithay::utils::{Logical, Rectangle, Serial, Size};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface, with_states,
@@ -41,7 +41,8 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::wlr_layer::{
-    Layer, LayerSurface, WlrLayerShellHandler, WlrLayerShellState,
+    KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellHandler,
+    WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
@@ -55,7 +56,9 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::{read_toplevel_identity, root_surface_of, send_frames_surface_tree};
+use crate::smithay::helpers::{
+    read_toplevel_identity, root_surface_of, send_frames_surface_tree, surface_has_buffer,
+};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -94,6 +97,7 @@ impl CompositorHandler for SmithayCompState {
         }
         self.sync_popup_anchors_to_bridge();
         self.reconcile_layer_keyboard_focus();
+        self.reconcile_lock_focus();
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
     }
@@ -126,8 +130,17 @@ impl XdgShellHandler for SmithayCompState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        let greeter_size = if self.greeter_mode {
+            self.primary_output_logical_size()
+                .map(|(w, h)| Size::from((w as i32, h as i32)))
+        } else {
+            None
+        };
         surface.with_pending_state(|st| {
             st.states.set(xdg_toplevel::State::Activated);
+            if let Some(size) = greeter_size {
+                st.size = Some(size);
+            }
         });
         surface.send_configure();
     }
@@ -146,6 +159,9 @@ impl XdgShellHandler for SmithayCompState {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
@@ -460,9 +476,19 @@ impl SmithayCompState {
         );
     }
 
-    /// Send Wayland frame-done callbacks to all mapped toplevel, layer, and popup surfaces.
+    /// Send Wayland frame-done callbacks to all mapped toplevel, layer, and popup surfaces
+    /// (or exclusively to active lock surfaces while locked).
     pub fn send_frame_callbacks(&self) {
         let time = self.elapsed_ms();
+        if self.is_session_locked() {
+            for (surface, _, _) in self.locked_render_targets() {
+                send_frames_surface_tree(&surface, time);
+            }
+            if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+                send_frames_surface_tree(cursor_surface, time);
+            }
+            return;
+        }
         for toplevel in self.mapped_toplevels.values() {
             let parent = toplevel.wl_surface();
             send_frames_surface_tree(parent, time);
@@ -494,7 +520,7 @@ impl SmithayCompState {
                 send_frames_surface_tree(&surface, time);
             }
         }
-        if self.has_mapped_shell_window() {
+        if !self.is_session_locked() && self.has_mapped_shell_window() {
             for (surface, _, owner_output) in self.mapped_render_targets() {
                 if !self.is_shell_surface(&surface)
                     && owner_output
@@ -569,8 +595,82 @@ impl SmithayCompState {
         self.sync_layout_to_wayland();
         self.sync_layer_exclusive_zones();
         self.reconfigure_all_layer_surfaces();
+        self.reconfigure_all_lock_surfaces();
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
+    }
+
+    /// Return `true` if any mapped layer surface currently requests `KeyboardInteractivity::Exclusive`.
+    pub(crate) fn has_exclusive_layer_surface(&self) -> bool {
+        self.top_exclusive_layer_surface().is_some()
+    }
+
+    /// Return the topmost mapped layer surface requesting `KeyboardInteractivity::Exclusive`.
+    pub(crate) fn top_exclusive_layer_surface(&self) -> Option<WlSurface> {
+        for target_layer in [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background] {
+            for entry in self.layer_surfaces.iter().rev() {
+                if entry.layer != target_layer {
+                    continue;
+                }
+                let surf = entry.surface.wl_surface();
+                if !surface_has_buffer(surf) {
+                    continue;
+                }
+                let interactivity = with_states(surf, |states| {
+                    states
+                        .cached_state
+                        .get::<LayerSurfaceCachedState>()
+                        .current()
+                        .keyboard_interactivity
+                });
+                if interactivity == KeyboardInteractivity::Exclusive {
+                    return Some(surf.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Reconcile seat keyboard focus with `wlr-layer-shell-v1` `Exclusive` and `OnDemand`
+    /// surfaces, restoring backend toplevel focus when a focused layer unmaps or clears.
+    pub(crate) fn reconcile_layer_keyboard_focus(&mut self) {
+        if self.is_session_locked() {
+            return;
+        }
+        if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
+            self.focused_layer_surface = Some(exclusive_surf.clone());
+            self.set_seat_focus(Some(exclusive_surf));
+            return;
+        }
+        let Some(focused_layer) = self.focused_layer_surface.as_ref() else {
+            return;
+        };
+        let still_focusable = self
+            .layer_surfaces
+            .iter()
+            .any(|e| e.surface.wl_surface() == focused_layer)
+            && surface_has_buffer(focused_layer)
+            && with_states(focused_layer, |states| {
+                states
+                    .cached_state
+                    .get::<LayerSurfaceCachedState>()
+                    .current()
+                    .keyboard_interactivity
+                    == KeyboardInteractivity::OnDemand
+            });
+        if still_focusable {
+            return;
+        }
+        self.focused_layer_surface = None;
+        let next_focused = self
+            .runtime
+            .block_on(self.backend.win_status())
+            .ok()
+            .and_then(|status| status.focused_id);
+        match next_focused {
+            Some(id) => self.apply_focus_window(&id),
+            None => self.set_seat_focus(None),
+        }
     }
 }
 

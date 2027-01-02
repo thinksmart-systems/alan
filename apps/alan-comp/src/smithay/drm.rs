@@ -45,14 +45,17 @@ use smithay::utils::{DeviceFd, Rectangle};
 use smithay::wayland::compositor::with_states;
 use tokio::runtime::Handle;
 
+use crate::boot::{BACKDROP_CLEAR_RGBA, PlymouthHandover};
 use crate::layout::OutputConfig;
 use crate::smithay::helpers::{
     apply_sysfs_backlight_percent, dispatch_libinput_event, rect_intersects_output,
 };
+use crate::smithay::session_lock::output_logical_rect;
 use crate::smithay::state::{ClientState, SmithayCompState};
 use crate::smithay::{
-    SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
-    start_surface_bridge, start_sysfs_service,
+    SmithayRunOptions, bind_wayland_socket, install_termination_signal, poll_greeter_child_exited,
+    shutdown_sysfs_service, spawn_greeter_child, start_surface_bridge, start_sysfs_service,
+    terminate_greeter_child,
 };
 
 type GbmDrmOutputManager = DrmOutputManager<
@@ -97,6 +100,9 @@ struct DrmGpuRuntime {
 
 /// Run the native Linux DRM/KMS + `libinput` + `libseat` compositor until `SIGTERM`/`SIGINT`.
 pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
+    let mut plymouth = PlymouthHandover::new(opts.plymouth_handover);
+    plymouth.on_drm_startup();
+
     let (mut session, session_notifier) = LibSeatSession::new()
         .context("initialize libseat session (DRM backend requires an active seat/logind)")?;
     let seat_name = session.seat();
@@ -153,6 +159,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         &seat_name,
         &opts.config.input,
     );
+    state.set_greeter_mode(opts.greeter_cmd.is_some());
 
     let dmabuf_global = state
         .dmabuf_state
@@ -254,6 +261,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("register DRM notifier source: {err}"))?;
 
     let mut bridge = start_surface_bridge(&opts, &runtime, loop_signal.clone())?;
+    let mut greeter_child = spawn_greeter_child(opts.greeter_cmd.as_ref(), &wayland_socket_name)?;
 
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
@@ -269,12 +277,20 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         wayland_display = %wayland_socket_name,
         seat = %seat_name,
         gpu = %primary_gpu_path.display(),
-        socket_dir = %opts.socket_dir.display(),
+        greeter_mode = opts.greeter_cmd.is_some(),
+        socket_dir = ?opts.socket_dir,
         "alan-comp DRM/KMS Wayland compositor ready"
     );
 
     let result = (|| -> Result<()> {
         while running.load(Ordering::Acquire) {
+            if let Some(status) = poll_greeter_child_exited(&mut greeter_child) {
+                tracing::info!(?status, "greeter child exited; stopping DRM compositor");
+                if !status.success() {
+                    anyhow::bail!("greeter child exited abnormally: {status}");
+                }
+                break;
+            }
             event_loop
                 .dispatch(Some(Duration::from_millis(16)), &mut state)
                 .context("dispatch DRM calloop event loop")?;
@@ -326,17 +342,24 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .dispatch_clients(&mut state)
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
-            state.drain_surface_bridge(&mut bridge);
+            if let Some(ref mut bridge_server) = bridge {
+                state.drain_surface_bridge(bridge_server);
+            }
             apply_pending_dpms_changes(&mut gpu, &mut state);
             apply_pending_mode_changes(&mut gpu, &mut state);
             apply_pending_brightness_changes(&gpu, &mut state);
             state.sync_layout_to_wayland();
 
             if !gpu.session_paused {
+                if !completed_outputs.is_empty() {
+                    plymouth.on_first_frame_presented();
+                }
                 for output_name in completed_outputs {
                     state.send_frame_callbacks_for_output(&output_name);
                 }
-                render_drm_outputs(&mut gpu, &state);
+                if render_drm_outputs(&mut gpu, &state) {
+                    plymouth.on_first_frame_presented();
+                }
             }
 
             display.flush_clients().context("flush Wayland clients")?;
@@ -345,7 +368,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     })();
 
     tracing::info!("shutting down alan-comp DRM/KMS Wayland compositor");
-    bridge.shutdown(&runtime);
+    terminate_greeter_child(&mut greeter_child);
+    if let Some(bridge_server) = bridge {
+        bridge_server.shutdown(&runtime);
+    }
     shutdown_sysfs_service(&runtime, watcher_task, service);
     result
 }
@@ -569,27 +595,48 @@ fn init_crtc_output(
         .map_err(|err| anyhow::anyhow!("initialize DRM output for CRTC {crtc_handle:?}: {err}"))
 }
 
-fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
+struct DrmOutputViewport {
+    origin_x: i32,
+    origin_y: i32,
+    logical_w: i32,
+    logical_h: i32,
+    scale: f64,
+}
+
+impl DrmOutputViewport {
+    fn for_output(state: &SmithayCompState, output_name: &str) -> Self {
+        match state.outputs.get(output_name) {
+            Some(output) => {
+                let (origin_x, origin_y, log_w, log_h) = output_logical_rect(output);
+                Self {
+                    origin_x,
+                    origin_y,
+                    logical_w: log_w as i32,
+                    logical_h: log_h as i32,
+                    scale: output.current_scale().fractional_scale().max(0.25),
+                }
+            }
+            None => Self {
+                origin_x: 0,
+                origin_y: 0,
+                logical_w: 1920,
+                logical_h: 1080,
+                scale: 1.0,
+            },
+        }
+    }
+}
+
+/// Render all active DRM outputs and return `true` if any output already had a presented
+/// frame with no new damage (`FrameError::EmptyFrame`).
+fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) -> bool {
+    let mut empty_frame_presented = false;
     let stacked = state.stacked_render_targets();
     for active in gpu.active_crtcs.values_mut() {
         if !active.dpms_on || active.waiting_for_vblank {
             continue;
         }
-        let (out_origin_x, out_origin_y, out_logical_w, out_logical_h, scale) =
-            match state.outputs.get(&active.output_name) {
-                Some(output) => {
-                    let loc = output.current_location();
-                    let scale = output.current_scale().fractional_scale().max(0.25);
-                    let (phys_w, phys_h) = output
-                        .current_mode()
-                        .map(|m| (m.size.w.max(1), m.size.h.max(1)))
-                        .unwrap_or((1920, 1080));
-                    let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
-                    let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
-                    (loc.x, loc.y, log_w, log_h, scale)
-                }
-                None => (0, 0, 1920, 1080, 1.0),
-            };
+        let vp = DrmOutputViewport::for_output(state, &active.output_name);
 
         // Smithay `DrmOutput::render_frame` expects cursor first, then canonical front-to-back order.
         let mut elements: Vec<DrmRenderElement> = Vec::new();
@@ -598,11 +645,7 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             &mut gpu.renderer,
             &gpu.cursor_element_id,
             state,
-            out_origin_x,
-            out_origin_y,
-            out_logical_w,
-            out_logical_h,
-            scale,
+            &vp,
         );
         for (surface, rect, owner_output) in &stacked {
             if owner_output
@@ -611,23 +654,13 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             {
                 continue;
             }
-            append_drm_surface_if_visible(
-                &mut elements,
-                &mut gpu.renderer,
-                surface,
-                *rect,
-                out_origin_x,
-                out_origin_y,
-                out_logical_w,
-                out_logical_h,
-                scale,
-            );
+            append_drm_surface_if_visible(&mut elements, &mut gpu.renderer, surface, *rect, &vp);
         }
 
         match active.drm_output.render_frame(
             &mut gpu.renderer,
             &elements,
-            [0.06, 0.07, 0.09, 1.0],
+            BACKDROP_CLEAR_RGBA,
             FrameFlags::DEFAULT,
         ) {
             Ok(render_result) => {
@@ -644,6 +677,7 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 match active.drm_output.queue_frame(()) {
                     Ok(()) => active.waiting_for_vblank = true,
                     Err(FrameError::EmptyFrame) => {
+                        empty_frame_presented = true;
                         let now = Instant::now();
                         if now >= active.next_empty_frame_cb_at {
                             state.send_frame_callbacks_for_output(&active.output_name);
@@ -669,43 +703,36 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             }
         }
     }
+    empty_frame_presented
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "DRM surface composition helper takes element list, renderer, surface, rect, and output transform"
-)]
 fn append_drm_surface_if_visible(
     elements: &mut Vec<DrmRenderElement>,
     renderer: &mut GlesRenderer,
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     rect: alan_sysfs::WindowRect,
-    out_origin_x: i32,
-    out_origin_y: i32,
-    out_logical_w: i32,
-    out_logical_h: i32,
-    scale: f64,
+    vp: &DrmOutputViewport,
 ) {
-    let local_x = rect.x.saturating_sub(out_origin_x);
-    let local_y = rect.y.saturating_sub(out_origin_y);
+    let local_x = rect.x.saturating_sub(vp.origin_x);
+    let local_y = rect.y.saturating_sub(vp.origin_y);
     if !rect_intersects_output(
         local_x,
         local_y,
         rect.width,
         rect.height,
-        out_logical_w,
-        out_logical_h,
+        vp.logical_w,
+        vp.logical_h,
     ) {
         return;
     }
-    let phys_x = (f64::from(local_x) * scale).round() as i32;
-    let phys_y = (f64::from(local_y) * scale).round() as i32;
+    let phys_x = (f64::from(local_x) * vp.scale).round() as i32;
+    let phys_y = (f64::from(local_y) * vp.scale).round() as i32;
     elements.extend(
         render_elements_from_surface_tree::<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>(
             renderer,
             surface,
             (phys_x, phys_y),
-            scale,
+            vp.scale,
             1.0,
             Kind::Unspecified,
         )
@@ -714,23 +741,15 @@ fn append_drm_surface_if_visible(
     );
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "DRM cursor composition requires output origin, extent, scale, renderer, and cursor state"
-)]
 fn append_drm_cursor_elements(
     elements: &mut Vec<DrmRenderElement>,
     renderer: &mut GlesRenderer,
     cursor_id: &Id,
     state: &SmithayCompState,
-    out_origin_x: i32,
-    out_origin_y: i32,
-    out_logical_w: i32,
-    out_logical_h: i32,
-    scale: f64,
+    vp: &DrmOutputViewport,
 ) {
-    let local_x = state.pointer_location.x - f64::from(out_origin_x);
-    let local_y = state.pointer_location.y - f64::from(out_origin_y);
+    let local_x = state.pointer_location.x - f64::from(vp.origin_x);
+    let local_y = state.pointer_location.y - f64::from(vp.origin_y);
     match &state.cursor_status {
         CursorImageStatus::Hidden => {}
         CursorImageStatus::Surface(cursor_surface) => {
@@ -744,9 +763,9 @@ fn append_drm_cursor_elements(
             });
             let cx = (local_x - f64::from(hotspot.x)).round() as i32;
             let cy = (local_y - f64::from(hotspot.y)).round() as i32;
-            if rect_intersects_output(cx, cy, 64, 64, out_logical_w, out_logical_h) {
-                let phys_x = (f64::from(cx) * scale).round() as i32;
-                let phys_y = (f64::from(cy) * scale).round() as i32;
+            if rect_intersects_output(cx, cy, 64, 64, vp.logical_w, vp.logical_h) {
+                let phys_x = (f64::from(cx) * vp.scale).round() as i32;
+                let phys_y = (f64::from(cy) * vp.scale).round() as i32;
                 elements.extend(
                     render_elements_from_surface_tree::<
                         GlesRenderer,
@@ -755,7 +774,7 @@ fn append_drm_cursor_elements(
                         renderer,
                         cursor_surface,
                         (phys_x, phys_y),
-                        scale,
+                        vp.scale,
                         1.0,
                         Kind::Cursor,
                     )
@@ -767,10 +786,10 @@ fn append_drm_cursor_elements(
         CursorImageStatus::Named(_) => {
             let cx = local_x.round() as i32;
             let cy = local_y.round() as i32;
-            if rect_intersects_output(cx, cy, 12, 12, out_logical_w, out_logical_h) {
-                let phys_x = (local_x * scale).round() as i32;
-                let phys_y = (local_y * scale).round() as i32;
-                let size = (12.0 * scale).round().max(4.0) as i32;
+            if rect_intersects_output(cx, cy, 12, 12, vp.logical_w, vp.logical_h) {
+                let phys_x = (local_x * vp.scale).round() as i32;
+                let phys_y = (local_y * vp.scale).round() as i32;
+                let size = (12.0 * vp.scale).round().max(4.0) as i32;
                 let geom = Rectangle::new((phys_x, phys_y).into(), (size, size).into());
                 elements.push(DrmRenderElement::Cursor(SolidColorRenderElement::new(
                     cursor_id.clone(),
@@ -905,31 +924,17 @@ fn apply_pending_mode_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompSt
         };
 
         let (final_w, final_h, final_refresh) = applied.unwrap_or(prev_mode);
-        let (logical_x, logical_y, scale) = state
-            .outputs
-            .get(&output_name)
-            .map(|out| {
-                let loc = out.current_location();
-                (loc.x, loc.y, out.current_scale().fractional_scale() as f32)
-            })
-            .unwrap_or((0, 0, 1.0));
         let dpms_on = gpu
             .active_crtcs
             .get(&crtc_handle)
             .map(|a| a.dpms_on)
             .unwrap_or(true);
-        state.register_output(OutputConfig {
-            name: output_name,
-            width: final_w,
-            height: final_h,
-            refresh_mhz: final_refresh,
-            logical_x,
-            logical_y,
-            scale,
-            enabled: true,
-            dpms_on: Some(dpms_on),
-            brightness_percent: None,
-        });
+        sync_output_mode_to_state(
+            state,
+            output_name,
+            (final_w, final_h, final_refresh),
+            dpms_on,
+        );
         state.reflow_output_positions();
     }
 }
@@ -954,26 +959,35 @@ fn apply_pending_brightness_changes(gpu: &DrmGpuRuntime, state: &mut SmithayComp
             .values()
             .find(|a| a.output_name == output_name)
         {
-            let (logical_x, logical_y, scale) = state
-                .outputs
-                .get(&output_name)
-                .map(|out| {
-                    let loc = out.current_location();
-                    (loc.x, loc.y, out.current_scale().fractional_scale() as f32)
-                })
-                .unwrap_or((0, 0, 1.0));
-            state.register_output(OutputConfig {
-                name: output_name,
-                width: active.active_mode.0,
-                height: active.active_mode.1,
-                refresh_mhz: active.active_mode.2,
-                logical_x,
-                logical_y,
-                scale,
-                enabled: true,
-                dpms_on: Some(active.dpms_on),
-                brightness_percent: None,
-            });
+            sync_output_mode_to_state(state, output_name, active.active_mode, active.dpms_on);
         }
     }
+}
+
+fn sync_output_mode_to_state(
+    state: &mut SmithayCompState,
+    output_name: String,
+    mode: (u32, u32, u32),
+    dpms_on: bool,
+) {
+    let (logical_x, logical_y, scale) = state
+        .outputs
+        .get(&output_name)
+        .map(|out| {
+            let loc = out.current_location();
+            (loc.x, loc.y, out.current_scale().fractional_scale() as f32)
+        })
+        .unwrap_or((0, 0, 1.0));
+    state.register_output(OutputConfig {
+        name: output_name,
+        width: mode.0,
+        height: mode.1,
+        refresh_mhz: mode.2,
+        logical_x,
+        logical_y,
+        scale,
+        enabled: true,
+        dpms_on: Some(dpms_on),
+        brightness_percent: None,
+    });
 }

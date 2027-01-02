@@ -529,17 +529,26 @@ impl SmithayCompState {
 
         // If session lock posture changed while a Shell is attached, immediately re-export all
         // external windows (redacted with 0 fds when locked, or live buffers when unlocked).
+        self.sync_lock_state_to_bridge_now();
         if self.surface_bridge.shell_connected {
-            let lock_state = self.current_lock_state();
-            if self.surface_bridge.last_lock_state != Some(lock_state) {
-                self.surface_bridge.last_lock_state = Some(lock_state);
-                for win_state in self.surface_bridge.windows.values_mut() {
-                    win_state.in_flight_frames.clear();
-                    win_state.pending_export = false;
-                }
-                self.snapshot_all_external_windows_to_bridge();
-            }
             self.flush_pending_bridge_exports();
+        }
+    }
+
+    /// Synchronize the latest `LockState` onto the connected Shell immediately (re-exporting
+    /// zero-FD redacted frames on lock or live frames on unlock).
+    pub(crate) fn sync_lock_state_to_bridge_now(&mut self) {
+        if !self.surface_bridge.shell_connected {
+            return;
+        }
+        let lock_state = self.current_lock_state();
+        if self.surface_bridge.last_lock_state != Some(lock_state) {
+            self.surface_bridge.last_lock_state = Some(lock_state);
+            for win_state in self.surface_bridge.windows.values_mut() {
+                win_state.in_flight_frames.clear();
+                win_state.pending_export = false;
+            }
+            self.snapshot_all_external_windows_to_bridge();
         }
     }
 

@@ -38,9 +38,9 @@ use smithay::wayland::selection::data_device::{
     DataDeviceState, clear_data_device_selection, set_data_device_focus, set_data_device_selection,
 };
 use smithay::wayland::selection::ext_data_control::DataControlState;
+use smithay::wayland::session_lock::SessionLockManagerState;
 use smithay::wayland::shell::wlr_layer::{
-    Anchor, ExclusiveZone, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState,
-    WlrLayerShellState,
+    Anchor, ExclusiveZone, Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
@@ -55,6 +55,7 @@ use crate::smithay::helpers::{
     clamp_point_to_output_rects, hit_test_surface_tree, key_combo_from_smithay,
     read_toplevel_identity, resolve_layer_axis, surface_has_buffer, vt_switch_target,
 };
+use crate::smithay::session_lock::ActiveSessionLock;
 use crate::smithay::surface_bridge::SurfaceBridgeState;
 use crate::state::AlanCompBackend;
 
@@ -129,6 +130,12 @@ pub struct SmithayCompState {
     pub text_input_state: TextInputManagerState,
     /// `wl_output` manager state.
     pub output_manager_state: OutputManagerState,
+    /// `ext-session-lock-v1` protocol manager state.
+    pub session_lock_state: SessionLockManagerState,
+    /// Active session lock surfaces and fail-closed lock state.
+    pub(crate) session_lock: ActiveSessionLock,
+    /// Isolated fullscreen `--greeter` mode (disables desktop keybindings & fills primary output).
+    pub(crate) greeter_mode: bool,
 
     /// Registered Smithay outputs keyed by connector name (`HEADLESS-1`, `WINIT-1`, `eDP-1`, ...).
     pub outputs: HashMap<String, Output>,
@@ -206,6 +213,7 @@ impl SmithayCompState {
         let idle_notifier_state = IdleNotifierState::new(&display_handle, loop_handle);
         let text_input_state = TextInputManagerState::new::<Self>(&display_handle);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
 
         Self {
             backend,
@@ -228,6 +236,9 @@ impl SmithayCompState {
             idle_notifier_state,
             text_input_state,
             output_manager_state,
+            session_lock_state,
+            session_lock: ActiveSessionLock::default(),
+            greeter_mode: false,
             outputs: HashMap::new(),
             output_globals: HashMap::new(),
             mapped_toplevels: HashMap::new(),
@@ -313,6 +324,7 @@ impl SmithayCompState {
             tracing::warn!(%code, "failed to mirror output registration into AlanCompBackend");
         }
         self.reconfigure_all_layer_surfaces();
+        self.reconfigure_all_lock_surfaces();
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
     }
@@ -323,6 +335,7 @@ impl SmithayCompState {
         if let Some(removed) = self.outputs.remove(name) {
             self.leave_output_for_all_surfaces(&removed);
         }
+        self.on_output_removed_lock(name);
         if let Some(global_id) = self.output_globals.remove(name) {
             self.display_handle.remove_global::<Self>(global_id);
         }
@@ -426,12 +439,17 @@ impl SmithayCompState {
                 );
             }
             CompositorCommand::SpawnTerminal { argv } => {
-                self.spawn_argv(&argv);
+                if !self.is_session_locked() && !self.greeter_mode {
+                    self.spawn_argv(&argv);
+                }
             }
         }
     }
 
     pub(crate) fn apply_focus_window(&mut self, window_id: &str) {
+        if self.is_session_locked() {
+            return;
+        }
         if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
             self.focused_layer_surface = Some(exclusive_surf.clone());
             self.set_seat_focus(Some(exclusive_surf));
@@ -504,6 +522,7 @@ impl SmithayCompState {
     /// Reconcile [`AlanCompBackend`] layout rectangles and focus state into live `xdg_toplevel`
     /// configure events whenever `/mnt/sys/win` generation advances.
     pub fn sync_layout_to_wayland(&mut self) {
+        self.reconcile_session_lock();
         let dead_ids: Vec<String> = self
             .mapped_toplevels
             .iter()
@@ -524,7 +543,9 @@ impl SmithayCompState {
         let geometries = self.runtime.block_on(self.backend.window_geometries());
         for (window_id, rect, focused) in geometries {
             let (target_w, target_h) =
-                if let Some((shell_rect, _)) = self.shell_fullscreen_rect(&window_id) {
+                if let Some((greeter_rect, _)) = self.greeter_fullscreen_rect(&window_id) {
+                    (greeter_rect.width, greeter_rect.height)
+                } else if let Some((shell_rect, _)) = self.shell_fullscreen_rect(&window_id) {
                     (shell_rect.width, shell_rect.height)
                 } else if let Some(tile) = self.surface_bridge.tile_geometry(&window_id) {
                     (tile.width, tile.height)
@@ -561,6 +582,7 @@ impl SmithayCompState {
             return;
         };
 
+        let allow_desktop_bindings = !self.is_session_locked() && !self.greeter_mode;
         let mut matched_action = None;
         let mut matched_vt = None;
         let _ = keyboard.input::<(), _>(
@@ -578,7 +600,8 @@ impl SmithayCompState {
                     matched_vt = Some(vt);
                     return FilterResult::Intercept(());
                 }
-                if let Some(combo) = key_combo_from_smithay(modifiers, sym)
+                if allow_desktop_bindings
+                    && let Some(combo) = key_combo_from_smithay(modifiers, sym)
                     && let Some(action) = lookup_builtin_keybinding(combo.modifiers, combo.key)
                 {
                     matched_action = Some(action);
@@ -763,75 +786,6 @@ impl SmithayCompState {
         }
     }
 
-    /// Return `true` if any mapped layer surface currently requests `KeyboardInteractivity::Exclusive`.
-    pub(crate) fn has_exclusive_layer_surface(&self) -> bool {
-        self.top_exclusive_layer_surface().is_some()
-    }
-
-    fn top_exclusive_layer_surface(&self) -> Option<WlSurface> {
-        for target_layer in [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background] {
-            for entry in self.layer_surfaces.iter().rev() {
-                if entry.layer != target_layer {
-                    continue;
-                }
-                let surf = entry.surface.wl_surface();
-                if !surface_has_buffer(surf) {
-                    continue;
-                }
-                let interactivity = with_states(surf, |states| {
-                    states
-                        .cached_state
-                        .get::<LayerSurfaceCachedState>()
-                        .current()
-                        .keyboard_interactivity
-                });
-                if interactivity == KeyboardInteractivity::Exclusive {
-                    return Some(surf.clone());
-                }
-            }
-        }
-        None
-    }
-
-    /// Reconcile seat keyboard focus with `wlr-layer-shell-v1` `Exclusive` and `OnDemand`
-    /// surfaces, restoring backend toplevel focus when a focused layer unmaps or clears.
-    pub(crate) fn reconcile_layer_keyboard_focus(&mut self) {
-        if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
-            self.focused_layer_surface = Some(exclusive_surf.clone());
-            self.set_seat_focus(Some(exclusive_surf));
-            return;
-        }
-        let Some(focused_layer) = self.focused_layer_surface.as_ref() else {
-            return;
-        };
-        let still_focusable = self
-            .layer_surfaces
-            .iter()
-            .any(|e| e.surface.wl_surface() == focused_layer)
-            && surface_has_buffer(focused_layer)
-            && with_states(focused_layer, |states| {
-                states
-                    .cached_state
-                    .get::<LayerSurfaceCachedState>()
-                    .current()
-                    .keyboard_interactivity
-                    == KeyboardInteractivity::OnDemand
-            });
-        if still_focusable {
-            return;
-        }
-        self.focused_layer_surface = None;
-        let next_focused = self
-            .runtime
-            .block_on(self.backend.win_status())
-            .ok()
-            .and_then(|status| status.focused_id);
-        match next_focused {
-            Some(id) => self.apply_focus_window(&id),
-            None => self.set_seat_focus(None),
-        }
-    }
-
     pub(crate) fn surface_under_pointer(
         &self,
         location: Point<f64, Logical>,
@@ -913,7 +867,8 @@ impl SmithayCompState {
                 self.mapped_toplevels
                     .insert(window_id.clone(), toplevel.clone());
                 let rect = self
-                    .shell_fullscreen_rect(&window_id)
+                    .greeter_fullscreen_rect(&window_id)
+                    .or_else(|| self.shell_fullscreen_rect(&window_id))
                     .map(|(r, _)| r)
                     .unwrap_or(meta.rect);
                 toplevel.with_pending_state(|st| {
@@ -949,24 +904,26 @@ impl SmithayCompState {
         }
 
         // Reconcile Wayland seat keyboard/data-device focus with the backend's replacement window,
-        // preserving active layer-shell focus (`Exclusive` or `OnDemand`).
-        self.reconcile_layer_keyboard_focus();
-        let next_focused = self
-            .runtime
-            .block_on(self.backend.win_status())
-            .ok()
-            .and_then(|status| status.focused_id);
-        match next_focused {
-            Some(next_id) => {
-                if self.focused_layer_surface.is_some() {
-                    self.sync_toplevel_activated_state(&next_id);
-                } else {
-                    self.apply_focus_window(&next_id);
+        // preserving active session-lock or layer-shell focus (`Exclusive` or `OnDemand`).
+        if !self.is_session_locked() {
+            self.reconcile_layer_keyboard_focus();
+            let next_focused = self
+                .runtime
+                .block_on(self.backend.win_status())
+                .ok()
+                .and_then(|status| status.focused_id);
+            match next_focused {
+                Some(next_id) => {
+                    if self.focused_layer_surface.is_some() {
+                        self.sync_toplevel_activated_state(&next_id);
+                    } else {
+                        self.apply_focus_window(&next_id);
+                    }
                 }
-            }
-            None => {
-                if self.focused_layer_surface.is_none() {
-                    self.set_seat_focus(None);
+                None => {
+                    if self.focused_layer_surface.is_none() {
+                        self.set_seat_focus(None);
+                    }
                 }
             }
         }
