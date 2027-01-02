@@ -21,6 +21,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alan_sysfs::surface_bridge::{
@@ -76,6 +77,8 @@ enum BridgeInboundEvent {
         shell_pid: Option<u32>,
         shell_name: String,
         out_tx: mpsc::Sender<OutboundBridgeMsg>,
+        outbound_drain_wake: Arc<AtomicBool>,
+        loop_signal: LoopSignal,
     },
     ShellDisconnected {
         generation: u64,
@@ -84,6 +87,17 @@ enum BridgeInboundEvent {
         generation: u64,
         msg: ShellToCompositorMessage,
     },
+}
+
+/// Wrapper implementing [`std::fmt::Debug`] for [`LoopSignal`] so [`SurfaceBridgeState`] keeps
+/// its derived `Debug` impl.
+#[derive(Clone)]
+struct DebugLoopSignal(LoopSignal);
+
+impl std::fmt::Debug for DebugLoopSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoopSignal")
+    }
 }
 
 /// Active tile placement metadata assigned to an external window by the connected `Board` Shell.
@@ -122,6 +136,8 @@ pub struct SurfaceBridgeState {
     shell_connected: bool,
     active_shell_pid: Option<u32>,
     out_tx: Option<mpsc::Sender<OutboundBridgeMsg>>,
+    outbound_drain_wake: Option<Arc<AtomicBool>>,
+    loop_signal: Option<DebugLoopSignal>,
     windows: HashMap<String, BridgeWindowState>,
     emitted_popups: HashMap<String, PopupSurfaceState>,
     last_lock_state: Option<LockState>,
@@ -260,12 +276,15 @@ async fn run_accept_loop(
 
         generation = generation.saturating_add(1);
         let (out_tx, mut out_rx) = mpsc::channel::<OutboundBridgeMsg>(OUTBOUND_CHANNEL_CAPACITY);
+        let outbound_drain_wake = Arc::new(AtomicBool::new(false));
         if inbound_tx
             .send(BridgeInboundEvent::ShellConnected {
                 generation,
                 shell_pid: creds.pid,
                 shell_name: shell_name.clone(),
                 out_tx,
+                outbound_drain_wake: Arc::clone(&outbound_drain_wake),
+                loop_signal: loop_signal.clone(),
             })
             .await
             .is_err()
@@ -279,6 +298,7 @@ async fn run_accept_loop(
         let mut writer_shutdown = shutdown_rx.clone();
         let writer_inbound = inbound_tx.clone();
         let writer_signal = loop_signal.clone();
+        let writer_drain_wake = Arc::clone(&outbound_drain_wake);
         let writer_task = tokio::spawn(async move {
             loop {
                 let item = tokio::select! {
@@ -303,6 +323,9 @@ async fn run_accept_loop(
                         .try_send(BridgeInboundEvent::ShellDisconnected { generation });
                     writer_signal.wakeup();
                     break;
+                }
+                if writer_drain_wake.swap(false, Ordering::SeqCst) {
+                    writer_signal.wakeup();
                 }
             }
         });
@@ -409,6 +432,8 @@ impl SmithayCompState {
                     shell_pid,
                     shell_name,
                     out_tx,
+                    outbound_drain_wake,
+                    loop_signal,
                 } => {
                     tracing::info!(
                         generation,
@@ -420,6 +445,8 @@ impl SmithayCompState {
                     self.surface_bridge.shell_connected = true;
                     self.surface_bridge.active_shell_pid = shell_pid;
                     self.surface_bridge.out_tx = Some(out_tx);
+                    self.surface_bridge.outbound_drain_wake = Some(outbound_drain_wake);
+                    self.surface_bridge.loop_signal = Some(DebugLoopSignal(loop_signal));
                     self.surface_bridge.emitted_popups.clear();
                     self.surface_bridge.last_lock_state = Some(self.current_lock_state());
                     for win_state in self.surface_bridge.windows.values_mut() {
@@ -445,6 +472,8 @@ impl SmithayCompState {
                     self.surface_bridge.shell_connected = false;
                     self.surface_bridge.active_shell_pid = None;
                     self.surface_bridge.out_tx = None;
+                    self.surface_bridge.outbound_drain_wake = None;
+                    self.surface_bridge.loop_signal = None;
                     self.surface_bridge.emitted_popups.clear();
                     self.surface_bridge.last_lock_state = None;
                     for win_state in self.surface_bridge.windows.values_mut() {
@@ -480,6 +509,7 @@ impl SmithayCompState {
                 }
                 self.snapshot_all_external_windows_to_bridge();
             }
+            self.flush_pending_bridge_exports();
         }
     }
 
@@ -750,6 +780,32 @@ impl SmithayCompState {
         }
     }
 
+    fn flush_pending_bridge_exports(&mut self) {
+        if !self.surface_bridge.shell_connected {
+            return;
+        }
+        let mut pending_ids: Vec<String> = self
+            .surface_bridge
+            .windows
+            .iter()
+            .filter(|(_, st)| st.pending_export && st.in_flight_frames.len() < MAX_IN_FLIGHT_FRAMES)
+            .map(|(id, _)| id.clone())
+            .collect();
+        pending_ids.sort();
+        for window_id in pending_ids {
+            if self.is_shell_window(&window_id) {
+                continue;
+            }
+            if let Some(surface) = self
+                .mapped_toplevels
+                .get(&window_id)
+                .map(|tl| tl.wl_surface().clone())
+            {
+                self.export_window_surface_to_bridge(&window_id, &surface);
+            }
+        }
+    }
+
     fn export_window_surface_to_bridge(&mut self, window_id: &str, surface: &WlSurface) {
         let Some(out_tx) = self.surface_bridge.out_tx.clone() else {
             return;
@@ -788,6 +844,14 @@ impl SmithayCompState {
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 win_state.pending_export = true;
+                if let Some(ref wake) = self.surface_bridge.outbound_drain_wake {
+                    wake.store(true, Ordering::SeqCst);
+                    if out_tx.capacity() > 0
+                        && let Some(ref signal) = self.surface_bridge.loop_signal
+                    {
+                        signal.0.wakeup();
+                    }
+                }
                 tracing::debug!(
                     window_id,
                     seq,

@@ -28,7 +28,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
     SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, with_states,
-    with_surface_tree_downward,
+    with_surface_tree_downward, with_surface_tree_upward,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::shell::xdg::SurfaceCachedState;
@@ -356,9 +356,8 @@ impl SmithayCompState {
                 |_, _, _| true,
             );
 
-            // `with_surface_tree_downward` collects bottom-to-top; `stacked_render_targets()` is
-            // front-to-back.
-            per_window.reverse();
+            // `with_surface_tree_downward` already visits top-to-bottom (front-to-back), matching
+            // `stacked_render_targets()` directly.
             out.extend(per_window);
         }
         out
@@ -369,6 +368,44 @@ fn surface_geometry_loc(surface: &WlSurface) -> Point<i32, Logical> {
     with_states(surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceCachedState>();
         guard.current().geometry.map(|g| g.loc).unwrap_or_default()
+    })
+}
+
+/// Read `xdg_surface` window geometry clamped to `(0, 0, buf_w, buf_h)` in buffer pixels.
+/// Returns `None` when no geometry is set or it covers the entire buffer.
+fn clamped_window_geometry_pixels(
+    surface: &WlSurface,
+    buf_w: u32,
+    buf_h: u32,
+    scale: i32,
+) -> Option<WindowRect> {
+    let geom = with_states(surface, |states| {
+        let mut guard = states.cached_state.get::<SurfaceCachedState>();
+        guard.current().geometry
+    })?;
+    let s = i64::from(scale.max(1));
+    let bw = i64::from(buf_w);
+    let bh = i64::from(buf_h);
+    let x0 = i64::from(geom.loc.x).saturating_mul(s).clamp(0, bw);
+    let y0 = i64::from(geom.loc.y).saturating_mul(s).clamp(0, bh);
+    let x1 = i64::from(geom.loc.x)
+        .saturating_add(i64::from(geom.size.w))
+        .saturating_mul(s)
+        .clamp(x0, bw);
+    let y1 = i64::from(geom.loc.y)
+        .saturating_add(i64::from(geom.size.h))
+        .saturating_mul(s)
+        .clamp(y0, bh);
+    let w = u32::try_from(x1 - x0).ok()?;
+    let h = u32::try_from(y1 - y0).ok()?;
+    if w == 0 || h == 0 || (x0 == 0 && y0 == 0 && w == buf_w && h == buf_h) {
+        return None;
+    }
+    Some(WindowRect {
+        x: i32::try_from(x0).ok()?,
+        y: i32::try_from(y0).ok()?,
+        width: w,
+        height: h,
     })
 }
 
@@ -426,7 +463,9 @@ struct TreeSurfaceBuffer {
 
 fn collect_surface_tree_buffers(root: &WlSurface) -> Vec<TreeSurfaceBuffer> {
     let mut entries = Vec::new();
-    with_surface_tree_downward(
+    // `with_surface_tree_upward` (`reverse = false`) traverses bottom-to-top in painter's order
+    // so above child `wl_subsurface`s composite on top of the root surface.
+    with_surface_tree_upward(
         root,
         (0i32, 0i32),
         |surf, states, &(px, py)| {
@@ -487,6 +526,10 @@ pub(crate) fn build_redacted_descriptor(
     {
         return None;
     }
+    let scale_i32 = with_states(surface, surface_scale_from_states);
+    let (width, height) = clamped_window_geometry_pixels(surface, width, height, scale_i32)
+        .map(|crop| (crop.width, crop.height))
+        .unwrap_or((width, height));
     let stride = width.checked_mul(4)?;
     let size = stride.checked_mul(height)?;
     Some(SurfaceFrameDescriptor {
@@ -549,6 +592,7 @@ pub(crate) fn extract_surface_frame_for_export(
             .zip(strides)
             .map(|(offset, stride)| DmaBufPlane { offset, stride })
             .collect();
+        let content_rect = clamped_window_geometry_pixels(surface, width, height, root_entry.scale);
         let desc = SurfaceFrameDescriptor {
             window_id: window_id.to_string(),
             seq,
@@ -561,7 +605,7 @@ pub(crate) fn extract_surface_frame_for_export(
                 modifier: u64::from(fmt.modifier),
                 planes,
             },
-            content_rect: None,
+            content_rect,
             privacy_redacted: false,
         };
         desc.validate().ok()?;
@@ -569,15 +613,15 @@ pub(crate) fn extract_surface_frame_for_export(
     }
 
     // 2. Fallback: wl_shm surface. Composite any mapped wl_shm child subsurfaces in bottom-to-top
-    //    Z-order onto a root-sized canvas before sealing into a private memfd; keep the single-
-    //    surface fast path when there are no wl_shm child subsurfaces.
+    //    Z-order onto a geometry-aligned canvas before sealing into a private memfd; crop single-
+    //    surface wl_shm buffers directly to xdg_surface window geometry when set.
     let has_shm_child = tree
         .iter()
         .any(|entry| !entry.is_root && get_dmabuf(&entry.buffer).is_err());
     let (width, height, pixel_format, buffer_kind, memfd) = if has_shm_child {
-        composite_shm_surface_tree_to_memfd(&tree, root_entry)?
+        composite_shm_surface_tree_to_memfd(surface, &tree, root_entry)?
     } else {
-        snapshot_shm_buffer_to_memfd(&root_entry.buffer)?
+        snapshot_shm_buffer_to_memfd(surface, &root_entry.buffer, root_entry.scale)?
     };
     let desc = SurfaceFrameDescriptor {
         window_id: window_id.to_string(),
@@ -655,9 +699,39 @@ fn write_sealed_memfd(pixels: &[u8]) -> Option<OwnedFd> {
 }
 
 fn snapshot_shm_buffer_to_memfd(
+    surface: &WlSurface,
     wl_buffer: &WlBuffer,
+    root_scale: i32,
 ) -> Option<(u32, u32, SurfacePixelFormat, SurfaceBufferKind, OwnedFd)> {
     let (width, height, stride, format, pixels) = read_shm_buffer_pixels(wl_buffer)?;
+    if let Some(crop) = clamped_window_geometry_pixels(surface, width, height, root_scale) {
+        let crop_stride = crop.width.checked_mul(4)?;
+        let crop_size_u64 = u64::from(crop_stride).checked_mul(u64::from(crop.height))?;
+        let crop_size = usize::try_from(crop_size_u64).ok()?;
+        let mut cropped = Vec::with_capacity(crop_size);
+        let src_stride = stride as usize;
+        let x_bytes = usize::try_from(crop.x).ok()?.checked_mul(4)?;
+        let row_bytes = crop_stride as usize;
+        let y0 = usize::try_from(crop.y).ok()?;
+        for row in 0..(crop.height as usize) {
+            let start = (y0 + row).checked_mul(src_stride)?.checked_add(x_bytes)?;
+            let end = start.checked_add(row_bytes)?;
+            cropped.extend_from_slice(pixels.get(start..end)?);
+        }
+        let size = u32::try_from(cropped.len()).ok()?;
+        let owned_fd = write_sealed_memfd(&cropped)?;
+        return Some((
+            crop.width,
+            crop.height,
+            format,
+            SurfaceBufferKind::Shm {
+                stride: crop_stride,
+                offset: 0,
+                size,
+            },
+            owned_fd,
+        ));
+    }
     let size = u32::try_from(pixels.len()).ok()?;
     let owned_fd = write_sealed_memfd(&pixels)?;
     Some((
@@ -674,6 +748,7 @@ fn snapshot_shm_buffer_to_memfd(
 }
 
 fn composite_shm_surface_tree_to_memfd(
+    surface: &WlSurface,
     tree: &[TreeSurfaceBuffer],
     root_entry: &TreeSurfaceBuffer,
 ) -> Option<(u32, u32, SurfacePixelFormat, SurfaceBufferKind, OwnedFd)> {
@@ -686,8 +761,18 @@ fn composite_shm_surface_tree_to_memfd(
     .ok()
     .flatten()?;
     let root_scale = i64::from(root_entry.scale.max(1));
-    let dst_stride = root_w.checked_mul(4)?;
-    let dst_size_u64 = u64::from(dst_stride).checked_mul(u64::from(root_h))?;
+    let (crop_x, crop_y, out_w, out_h) =
+        match clamped_window_geometry_pixels(surface, root_w, root_h, root_entry.scale) {
+            Some(crop) => (
+                i64::from(crop.x),
+                i64::from(crop.y),
+                crop.width,
+                crop.height,
+            ),
+            None => (0i64, 0i64, root_w, root_h),
+        };
+    let dst_stride = out_w.checked_mul(4)?;
+    let dst_size_u64 = u64::from(dst_stride).checked_mul(u64::from(out_h))?;
     let dst_size = usize::try_from(dst_size_u64).ok()?;
     if dst_size == 0 || dst_size > MAX_SHM_SNAPSHOT_BYTES || u32::try_from(dst_size).is_err() {
         return None;
@@ -704,8 +789,12 @@ fn composite_shm_surface_tree_to_memfd(
             continue;
         };
         let entry_scale = i64::from(entry.scale.max(1));
-        let dst_x0 = i64::from(entry.loc_x).saturating_mul(root_scale);
-        let dst_y0 = i64::from(entry.loc_y).saturating_mul(root_scale);
+        let dst_x0 = i64::from(entry.loc_x)
+            .saturating_mul(root_scale)
+            .saturating_sub(crop_x);
+        let dst_y0 = i64::from(entry.loc_y)
+            .saturating_mul(root_scale)
+            .saturating_sub(crop_y);
         let scaled_w = (i64::from(src_w).saturating_mul(root_scale)) / entry_scale;
         let scaled_h = (i64::from(src_h).saturating_mul(root_scale)) / entry_scale;
         if scaled_w <= 0 || scaled_h <= 0 {
@@ -713,8 +802,8 @@ fn composite_shm_surface_tree_to_memfd(
         }
         blit_premul_bgra_src_over(
             &mut canvas,
-            root_w,
-            root_h,
+            out_w,
+            out_h,
             &src_pixels,
             src_w,
             src_h,
@@ -732,8 +821,8 @@ fn composite_shm_surface_tree_to_memfd(
     let size = u32::try_from(canvas.len()).ok()?;
     let owned_fd = write_sealed_memfd(&canvas)?;
     Some((
-        root_w,
-        root_h,
+        out_w,
+        out_h,
         SurfacePixelFormat::Argb8888,
         SurfaceBufferKind::Shm {
             stride: dst_stride,
