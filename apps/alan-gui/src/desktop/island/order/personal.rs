@@ -376,7 +376,7 @@ pub(crate) fn editor(store: Store) -> View {
     // Unavailable persistent storage only blocks saving and library edits.
     let origin = store.desktop.method_from.get_untracked();
     if origin.is_none()
-        && let Some(req) = store.desktop.method_request.get_untracked()
+        && let Some(req) = store.desktop.method_trial.get_untracked()
         && let Some(panel) = live::from_action(store, req)
     {
         return panel;

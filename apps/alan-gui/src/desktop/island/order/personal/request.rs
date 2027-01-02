@@ -92,16 +92,7 @@ impl Request {
 
 pub(super) fn answer(store: Store) -> Option<(String, String, Origin)> {
     let request = store.desktop.method_request.get()?;
-    if let Some(result) = &request.selected {
-        return request.observed(store, result).then(|| {
-            (
-                result.submission.clone(),
-                result.source.clone(),
-                request.origin,
-            )
-        });
-    }
-    if !request.current(store) {
+    if request.selected.is_some() || !request.current(store) {
         return None;
     }
     let (id, program) = store.with_focused(|i| request.reply(&i.snap.messages))??;
@@ -110,11 +101,19 @@ pub(super) fn answer(store: Store) -> Option<(String, String, Origin)> {
 
 pub(crate) fn review_evaluation(store: Store, result: std::sync::Arc<Evaluation>) -> Option<View> {
     let target = destination(store)?;
-    let mut req = Request::new(store, target, &result.source, None, Origin::new_command());
+    // Do not construct a sharing document or expose the command manual for
+    // every visible result. The receipt already owns the exact program.
+    let req = Request {
+        target,
+        origin: Origin::new_command(),
+        generation: store.desktop.monitor_rules.with(|b| b.rules.generation),
+        values: None,
+        document: serde_json::Value::Null,
+        selected: Some(result.clone()),
+    };
     if !req.observed(store, &result) {
         return None;
     }
-    req.selected = Some(result.clone());
     Some(button_sized(
         format!("Review command · {}", result.action),
         Tone::Quiet,
@@ -130,7 +129,7 @@ pub(crate) fn review_evaluation(store: Store, result: std::sync::Arc<Evaluation>
                 return;
             }
             store.desktop.method_from.set(None);
-            store.desktop.method_request.set(Some(req.clone()));
+            store.desktop.method_trial.set(Some(req.clone()));
             store.palette_open.set(true);
             crate::palette::run(store, &crate::palette::Command::EditDefinition);
         },
@@ -148,15 +147,24 @@ pub(crate) fn review_action(store: Store, message: &Message) -> Option<View> {
             .cloned()
             .collect::<Vec<_>>()
     })?;
-    if !results.is_empty() {
-        let mut options = row().gap(px(4.)).flex_wrap();
-        for result in results {
-            if let Some(action) = review_evaluation(store, result) {
-                options = options.child(action);
-            }
-        }
-        return Some(options);
+    if results.is_empty() {
+        // Only an explicit editor request can supply an unverified draft.
+        // Never let chat text replace a checked Action.
+        return requested_draft(store, message);
     }
+    let mut options = row().gap(px(4.)).flex_wrap();
+    let mut present = false;
+    for result in results {
+        if let Some(action) = review_evaluation(store, result) {
+            options = options.child(action);
+            present = true;
+        }
+    }
+    present.then_some(options)
+}
+
+fn requested_draft(store: Store, message: &Message) -> Option<View> {
+    let id = message.submission_id.as_deref()?;
     if !message.text.trim_start().starts_with('{') {
         return None;
     }

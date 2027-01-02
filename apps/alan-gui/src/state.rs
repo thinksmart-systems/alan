@@ -699,6 +699,7 @@ impl Store {
 
     pub(crate) fn close_palette(&self) {
         self.desktop.editing_method.set(false);
+        self.desktop.method_trial.set(None);
         self.desktop.method_from.set(None);
         self.palette_open.set(false);
         self.palette_query.set(String::new());

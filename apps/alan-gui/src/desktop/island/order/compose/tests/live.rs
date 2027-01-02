@@ -45,7 +45,7 @@ fn checked_output_in_prose_keeps_the_selected_action_and_refuses_stale_targets()
         assert!(s.desktop.editing_method.get_untracked());
         assert_eq!(
             s.desktop
-                .method_request
+                .method_trial
                 .get_untracked()
                 .unwrap()
                 .selected
@@ -54,6 +54,7 @@ fn checked_output_in_prose_keeps_the_selected_action_and_refuses_stale_targets()
             "a1"
         );
         s.close_palette();
+        assert!(s.desktop.method_trial.get_untracked().is_none());
         s.focus.set(Some("B".into()));
     });
     later(&mut h);

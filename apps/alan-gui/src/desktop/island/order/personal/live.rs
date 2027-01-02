@@ -53,7 +53,17 @@ impl Version {
 
 pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
     let selected = request.selected.clone()?;
-    let (data, value) = selected.observation.clone()?;
+    let Some((data, value)) = selected
+        .observation
+        .clone()
+        .filter(|_| commands::function(&selected.source).is_some())
+    else {
+        return Some(column().p(px(16.)).gap(px(8.))
+            .child(small("Recorded program"))
+            .child(caption("This result has no captured input or editable function. Run a fresh check to compare changes."))
+            .child(scroll().max_h(px(310.)).child(mono_small(selected.source.clone()).selectable(true)))
+            .child(button_sized("Close",Tone::Plain,BtnSize::Xs,move ||store.close_palette())));
+    };
     let (doc, name, key) = commands::function(&selected.source)?;
     let initial = Version {
         program: serde_json::from_value(doc).ok()?,
