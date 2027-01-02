@@ -744,6 +744,43 @@ fn round3_hardening_covers_rename_reclaim_branch_refs_dir_to_file_whitespace_rev
         .unwrap();
     assert!(manager.workspace_tree_path(&ws.workspace_ref).is_none());
 
+    // [P2-1 R5] Nested fork must monotonically inherit parent's `allow_commit: false`.
+    let no_commit_parent = manager
+        .prepare_workspace(
+            &host_repo,
+            CreateWorkspaceOptions {
+                allow_commit: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    fs::write(
+        no_commit_parent.tree_path.join("unsubmitted.txt"),
+        "keep uncommitted\n",
+    )
+    .unwrap();
+    let child = manager
+        .create_from(
+            &host_repo,
+            CreateWorkspaceOptions {
+                allow_commit: true,
+                ..Default::default()
+            },
+            Some(&no_commit_parent),
+        )
+        .unwrap();
+    let bypass = manager.export_to_git_branch(
+        &child.workspace_ref,
+        "feat/bypass-no-commit",
+        &prov("must-block"),
+    );
+    assert!(matches!(bypass, Err(CowWorkspaceError::CommitProhibited)));
+    manager
+        .discard_workspace(&child.workspace_ref, None, "cleanup-child")
+        .unwrap();
+    let _ = fs::remove_dir_all(&no_commit_parent.workspace_dir);
+
     // [P2-1 R4] `CowHostRuntime::flush_on_exit(None)` must revoke active projected grants
     // when `HostMountService` was attached via `attach_host_mount` (branch/arena path).
     let rt = tokio::runtime::Runtime::new().unwrap();

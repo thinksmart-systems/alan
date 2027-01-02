@@ -841,8 +841,10 @@ impl CowHostRuntime {
             .isolation_adapter
             .flush_managed_workspaces_on_exit(effective_mount)
             .await;
+        arena.map_err(|err| anyhow::anyhow!("arena delivery failed: {err}"))?;
+        branches.map_err(|err| anyhow::anyhow!("branch delivery failed: {err:?}"))?;
         let manager = self.manager.clone();
-        // Revoke all projections for non-retained clones before sweeping remaining arenas/branches.
+        // Revoke all projections for non-retained clones right before sweeping remaining arenas/branches.
         if let Some(svc) = effective_mount {
             for ws in manager.list_workspaces() {
                 if retained.contains(&ws.workspace_ref) {
@@ -853,8 +855,6 @@ impl CowHostRuntime {
                 }
             }
         }
-        arena.map_err(|err| anyhow::anyhow!("arena delivery failed: {err}"))?;
-        branches.map_err(|err| anyhow::anyhow!("branch delivery failed: {err:?}"))?;
         let rest = tokio::task::spawn_blocking(move || {
             manager.flush_remaining_excluding(None, &retained, "host-exit")
         })

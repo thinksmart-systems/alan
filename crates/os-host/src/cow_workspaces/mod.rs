@@ -537,7 +537,7 @@ impl CowWorkspaceManager {
             source_is_git: materialized.source_is_git,
             source_git_head,
             source_was_dirty,
-            allow_commit: options.allow_commit,
+            allow_commit: options.allow_commit && parent.is_none_or(|p| p.allow_commit),
             created_at_ms,
             applied_to_host: false,
             exported_branch: None,
