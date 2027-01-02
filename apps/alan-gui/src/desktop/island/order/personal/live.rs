@@ -126,13 +126,16 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
                 ));
             if let Some(last) = undo.get_untracked() {
                 body = body.child(button_sized("Undo", Tone::Plain, BtnSize::Xs, move || {
+                    if nsh_ui_sdk::is_agent_action_in_progress() {
+                        return;
+                    }
                     undo.set(None);
                     current.set(last.clone());
                 }));
             }
             let before = active.clone();
             let compare = button_sized("Compare", Tone::Plain, BtnSize::Sm, move || {
-                if busy.get_untracked() {
+                if nsh_ui_sdk::is_agent_action_in_progress() || busy.get_untracked() {
                     return;
                 }
                 if !untracked(|| req.observed(store, &observation)) {
@@ -188,6 +191,9 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
                         Tone::Plain,
                         BtnSize::Sm,
                         move || {
+                            if nsh_ui_sdk::is_agent_action_in_progress() {
+                                return;
+                            }
                             if !untracked(|| req.observed(store, &observation))
                                 || current.get_untracked() != previous
                                 || trial.get_untracked().as_ref() != Some(&next)

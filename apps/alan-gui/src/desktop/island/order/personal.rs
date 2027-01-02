@@ -317,6 +317,9 @@ pub(super) fn compare(
 }
 
 fn save(store: Store, base: &Book, next: Option<Library>) -> bool {
+    if nsh_ui_sdk::is_agent_action_in_progress() {
+        return false;
+    }
     let book = store.desktop.monitor_rules;
     if book.with_untracked(|b| b == base)
         && let Some(new) = base.methods(next)
@@ -369,6 +372,15 @@ const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool"
 const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"field":"unknown"}}},"run":"check"}"#;
 
 pub(crate) fn editor(store: Store) -> View {
+    // An Action owns all the evidence needed for a temporary comparison.
+    // Unavailable persistent storage only blocks saving and library edits.
+    let origin = store.desktop.method_from.get_untracked();
+    if origin.is_none()
+        && let Some(req) = store.desktop.method_request.get_untracked()
+        && let Some(panel) = live::from_action(store, req)
+    {
+        return panel;
+    }
     let base = std::rc::Rc::new(store.desktop.monitor_rules.get_untracked());
     if base.unavailable {
         return column().p(px(16.)).gap(px(9.))
@@ -377,17 +389,10 @@ pub(crate) fn editor(store: Store) -> View {
             .child(button_sized("Close", Tone::Plain, BtnSize::Xs, move || store.close_palette()));
     }
     let old = &base.rules.library;
-    let origin = store.desktop.method_from.get_untracked();
     if let Some(from) = &origin
         && commands::scope(old, &from.site).is_some()
     {
         return commands::result(store, from.clone(), base);
-    }
-    if origin.is_none()
-        && let Some(req) = store.desktop.method_request.get_untracked()
-        && let Some(panel) = live::from_action(store, req)
-    {
-        return panel;
     }
     edit(store, base, origin)
 }

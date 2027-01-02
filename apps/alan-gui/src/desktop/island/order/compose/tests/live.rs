@@ -59,3 +59,106 @@ fn checked_output_in_prose_keeps_the_selected_action_and_refuses_stale_targets()
     later(&mut h);
     h.with_agent(move |_| assert!(!s.palette_open.get_untracked()));
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn live_changes_from_the_action_accept_and_restore_without_an_intent() {
+    use crate::desktop::product_gate::press_in;
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    let (mut h, s) = AgentCoreHarness::mount_with(|| {
+        let s = Store::new();
+        let mut a = work("A", "one", "failed");
+        let action = result("trial", "s");
+        let selected = action.evaluation.clone().unwrap();
+        a.snap.actions = vec![action];
+        s.instances.set(vec![a]);
+        s.focus.set(Some("A".into()));
+        (
+            column()
+                .child(personal::review_evaluation(s, selected).unwrap())
+                .child(palette::render(s)),
+            s,
+        )
+    });
+    h.core_mut().remount();
+    press_text(&mut h, "Review command · trial", 0, 1);
+    let frame = h.core_mut().commit().unwrap();
+    let compare = press_in(&mut h, &frame.items, "Compare", 0);
+    let edits = frame
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Create { id, .. } if h.core_mut().listens(*id, EventKind::ChangeText) => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(edits.len(), 2);
+    let start = Instant::now();
+    for (id, text) in edits
+        .into_iter()
+        .zip(["(xs: number[]) => xs.length + 1", "3"])
+    {
+        assert!(h.core_mut().component_event(
+            id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: text.into(),
+                count: 1
+            }
+        ));
+    }
+    compare(&mut h);
+    loop {
+        h.core_mut().run_component_tasks();
+        if let Some(frame) = h.core_mut().commit()
+            && frame
+                .items
+                .iter()
+                .any(|item| matches!(item,MountItem::Text{text,..} if text.text=="Use here"))
+        {
+            eprintln!(
+                "Live change through reviewed difference {:?}",
+                start.elapsed()
+            );
+            let adopt = press_in(&mut h, &frame.items, "Use here", 0);
+            nsh_ui_sdk::with_agent_action_guard(|| adopt(&mut h));
+            // A guarded press must leave this same review mounted.
+            if let Some(batch) = h.core_mut().commit() {
+                assert!(!batch.items.iter().any(|item|matches!(item,MountItem::Text{text,..} if text.text=="Current result · 3")));
+            }
+            adopt(&mut h);
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 30, "no checked difference");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let frame = h.core_mut().commit().unwrap();
+    assert!(
+        frame
+            .items
+            .iter()
+            .any(|item| matches!(item,MountItem::Text{text,..} if text.text=="Current result · 3"))
+    );
+    press_in(&mut h, &frame.items, "Undo", 0)(&mut h);
+    let frame = h.core_mut().commit().unwrap();
+    assert!(
+        frame
+            .items
+            .iter()
+            .any(|item| matches!(item,MountItem::Text{text,..} if text.text=="Current result · 2"))
+    );
+    h.with_agent(move |_| {
+        assert!(
+            s.desktop
+                .monitor_rules
+                .get_untracked()
+                .rules
+                .library
+                .commands()
+                .next()
+                .is_none()
+        )
+    });
+}
