@@ -16,6 +16,7 @@ mod helpers;
 pub mod state;
 pub mod surface_bridge;
 mod surface_bridge_io;
+mod surface_bridge_shm;
 #[cfg(test)]
 mod surface_bridge_tests;
 pub mod winit;

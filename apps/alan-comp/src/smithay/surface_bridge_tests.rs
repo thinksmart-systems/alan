@@ -9,18 +9,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use alan_sysfs::surface_bridge::{RoutedInputEvent, ShellToCompositorMessage};
+use alan_sysfs::WindowRect;
+use alan_sysfs::surface_bridge::{
+    CompositorToShellMessage, PopupSurfaceState, RoutedInputEvent, ShellToCompositorMessage,
+    SurfaceTransform,
+};
 use smithay::backend::input::ButtonState;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::Display;
+use smithay::utils::{Logical, Rectangle, Size, Transform};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use crate::config::{AlanCompConfig, InputConfig, OutputConfig};
+use crate::OutputConfig;
+use crate::config::{AlanCompConfig, InputConfig};
 use crate::smithay::state::{ClientState, SmithayCompState};
+use crate::smithay::surface_bridge_shm::{map_smithay_transform, untransform_pixel};
 use crate::state::AlanCompBackend;
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -524,4 +531,133 @@ fn routed_tile_click_releases_shell_click_grab_and_preserves_pointer_position() 
         shell_presses, 1,
         "routed click must not echo a duplicate button press back into the Shell: {final_log:?}"
     );
+}
+
+#[test]
+fn untransform_pixel_inverts_all_eight_wayland_surface_transforms() {
+    let raw_w: u32 = 4;
+    let raw_h: u32 = 3;
+    let area: Size<i32, Logical> = (raw_w as i32, raw_h as i32).into();
+    for smithay_tf in [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ] {
+        let wire_tf = map_smithay_transform(smithay_tf);
+        let expected_size = smithay_tf.transform_size(area);
+        assert_eq!(
+            wire_tf.transformed_size(raw_w, raw_h),
+            (expected_size.w as u32, expected_size.h as u32),
+            "size mismatch for {smithay_tf:?}"
+        );
+        assert_eq!(wire_tf == SurfaceTransform::Normal, wire_tf.is_normal());
+        for sv in 0..raw_h {
+            for su in 0..raw_w {
+                let px: Rectangle<i32, Logical> =
+                    Rectangle::new((su as i32, sv as i32).into(), (1, 1).into());
+                let mapped = smithay_tf.transform_rect_in(px, &area);
+                let tx = mapped.loc.x as u32;
+                let ty = mapped.loc.y as u32;
+                assert_eq!(
+                    untransform_pixel(wire_tf, tx, ty, raw_w, raw_h),
+                    (su, sv),
+                    "inverse pixel mismatch for {smithay_tf:?} at raw ({su},{sv}) -> ({tx},{ty})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn saturated_outbound_queue_retains_lifecycle_control_messages_in_fifo_order() {
+    let rt = must(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        "build tokio runtime",
+    );
+    let (backend, _cmd_rx) = AlanCompBackend::with_command_channel(AlanCompConfig::default(), 16);
+    let event_loop: EventLoop<'static, SmithayCompState> =
+        must(EventLoop::try_new(), "create calloop event loop");
+    let display: Display<SmithayCompState> = must(Display::new(), "create Wayland display");
+    let mut state = SmithayCompState::new(
+        display.handle(),
+        event_loop.handle(),
+        Arc::new(backend),
+        rt.handle().clone(),
+        "wayland-ctrl-queue-test".to_string(),
+        "seat0",
+        &InputConfig::default(),
+    );
+
+    let (mut rx, wake) = state.surface_bridge.attach_bounded_test_outbound_queue(1);
+    let popup_w1 = PopupSurfaceState {
+        popup_id: "p-1".to_string(),
+        parent_window_id: "w-1".to_string(),
+        rect: WindowRect {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 80,
+        },
+        visible: true,
+    };
+    let popup_w2 = PopupSurfaceState {
+        popup_id: "p-2".to_string(),
+        parent_window_id: "w-2".to_string(),
+        rect: WindowRect {
+            x: 30,
+            y: 40,
+            width: 120,
+            height: 90,
+        },
+        visible: true,
+    };
+
+    // First message fills the capacity-1 outbound channel.
+    state.send_bridge_msg(CompositorToShellMessage::PopupAnchor(popup_w2.clone()));
+    assert_eq!(state.surface_bridge.pending_control_msg_count(), 0);
+    assert!(!wake.load(Ordering::Acquire));
+
+    // Subsequent lifecycle control messages queue into `pending_control_msgs` without dropping,
+    // arming `outbound_drain_wake`, and `WindowRemoved(w-1)` prunes superseded `PopupAnchor(w-1)`.
+    state.send_bridge_msg(CompositorToShellMessage::PopupAnchor(popup_w1));
+    state.send_bridge_msg(CompositorToShellMessage::WindowRemoved {
+        window_id: "w-1".to_string(),
+    });
+    state.send_bridge_msg(CompositorToShellMessage::WindowRemoved {
+        window_id: "w-3".to_string(),
+    });
+    assert!(wake.load(Ordering::Acquire));
+    assert_eq!(state.surface_bridge.pending_control_msg_count(), 2);
+
+    let first = must(rx.try_recv(), "recv initial PopupAnchor(p-2)");
+    assert!(first.fds.is_empty());
+    assert_eq!(first.msg, CompositorToShellMessage::PopupAnchor(popup_w2));
+
+    state.flush_pending_bridge_exports();
+    let second = must(rx.try_recv(), "recv WindowRemoved(w-1)");
+    assert!(second.fds.is_empty());
+    assert_eq!(
+        second.msg,
+        CompositorToShellMessage::WindowRemoved {
+            window_id: "w-1".to_string()
+        }
+    );
+
+    state.flush_pending_bridge_exports();
+    let third = must(rx.try_recv(), "recv WindowRemoved(w-3)");
+    assert!(third.fds.is_empty());
+    assert_eq!(
+        third.msg,
+        CompositorToShellMessage::WindowRemoved {
+            window_id: "w-3".to_string()
+        }
+    );
+    assert_eq!(state.surface_bridge.pending_control_msg_count(), 0);
 }

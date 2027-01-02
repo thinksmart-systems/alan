@@ -25,14 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alan_sysfs::surface_bridge::{
-    CompositorToShellMessage, MAX_SURFACE_DIMENSION, PopupSurfaceState,
-    SURFACE_BRIDGE_PROTOCOL_VERSION, ShellToCompositorMessage, SurfaceBridgeListener,
-    SurfaceBridgeStream,
+    CompositorToShellMessage, PopupSurfaceState, SURFACE_BRIDGE_PROTOCOL_VERSION,
+    ShellToCompositorMessage, SurfaceBridgeListener, SurfaceBridgeStream,
 };
 use alan_sysfs::{LockState, SysCompositorBackend, WindowRect};
 use anyhow::{Context, Result};
 use smithay::backend::renderer::utils::Buffer as RendererBuffer;
-use smithay::desktop::PopupManager;
 use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -42,7 +40,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::smithay::helpers::{read_toplevel_identity, surface_has_buffer};
+use crate::smithay::helpers::read_toplevel_identity;
 use crate::smithay::state::SmithayCompState;
 use crate::smithay::surface_bridge_io::{
     build_redacted_descriptor, extract_surface_frame_for_export, surface_buffer_scale,
@@ -65,9 +63,9 @@ const INBOUND_CHANNEL_CAPACITY: usize = 256;
 const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
 
 /// Outbound frame/event queued from the calloop thread to the active Shell writer task.
-struct OutboundBridgeMsg {
-    msg: CompositorToShellMessage,
-    fds: Vec<OwnedFd>,
+pub(crate) struct OutboundBridgeMsg {
+    pub(crate) msg: CompositorToShellMessage,
+    pub(crate) fds: Vec<OwnedFd>,
 }
 
 /// Inbound lifecycle or protocol event forwarded from the Tokio accept/reader tasks to calloop.
@@ -138,8 +136,9 @@ pub struct SurfaceBridgeState {
     out_tx: Option<mpsc::Sender<OutboundBridgeMsg>>,
     outbound_drain_wake: Option<Arc<AtomicBool>>,
     loop_signal: Option<DebugLoopSignal>,
+    pending_control_msgs: VecDeque<CompositorToShellMessage>,
     windows: HashMap<String, BridgeWindowState>,
-    emitted_popups: HashMap<String, PopupSurfaceState>,
+    pub(crate) emitted_popups: HashMap<String, PopupSurfaceState>,
     last_lock_state: Option<LockState>,
 }
 
@@ -169,6 +168,24 @@ impl SurfaceBridgeState {
     #[cfg(test)]
     pub(crate) fn set_shell_connected_for_test(&mut self, connected: bool) {
         self.shell_connected = connected;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_bounded_test_outbound_queue(
+        &mut self,
+        capacity: usize,
+    ) -> (mpsc::Receiver<OutboundBridgeMsg>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel::<OutboundBridgeMsg>(capacity);
+        let wake = Arc::new(AtomicBool::new(false));
+        self.shell_connected = true;
+        self.out_tx = Some(tx);
+        self.outbound_drain_wake = Some(Arc::clone(&wake));
+        (rx, wake)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_control_msg_count(&self) -> usize {
+        self.pending_control_msgs.len()
     }
 }
 
@@ -452,6 +469,7 @@ impl SmithayCompState {
                     self.surface_bridge.out_tx = Some(out_tx);
                     self.surface_bridge.outbound_drain_wake = Some(outbound_drain_wake);
                     self.surface_bridge.loop_signal = Some(DebugLoopSignal(loop_signal));
+                    self.surface_bridge.pending_control_msgs.clear();
                     self.surface_bridge.emitted_popups.clear();
                     self.surface_bridge.last_lock_state = Some(self.current_lock_state());
                     for win_state in self.surface_bridge.windows.values_mut() {
@@ -479,6 +497,7 @@ impl SmithayCompState {
                     self.surface_bridge.out_tx = None;
                     self.surface_bridge.outbound_drain_wake = None;
                     self.surface_bridge.loop_signal = None;
+                    self.surface_bridge.pending_control_msgs.clear();
                     self.surface_bridge.emitted_popups.clear();
                     self.surface_bridge.last_lock_state = None;
                     for win_state in self.surface_bridge.windows.values_mut() {
@@ -659,90 +678,11 @@ impl SmithayCompState {
             .remove(window_id)
             .is_some_and(|st| st.exported);
         if self.surface_bridge.shell_connected && was_exported {
-            self.send_bridge_msg(
-                CompositorToShellMessage::WindowRemoved {
-                    window_id: window_id.to_string(),
-                },
-                Vec::new(),
-            );
+            self.send_bridge_msg(CompositorToShellMessage::WindowRemoved {
+                window_id: window_id.to_string(),
+            });
         }
         self.sync_popup_anchors_to_bridge();
-    }
-
-    /// Reconcile and emit `PopupAnchor` updates for active `xdg_popup` surfaces belonging to
-    /// external windows whenever popups map, reposition, destroy, or their parent tile moves.
-    pub(crate) fn sync_popup_anchors_to_bridge(&mut self) {
-        if !self.surface_bridge.shell_connected {
-            return;
-        }
-        let mut current_popups: HashMap<String, PopupSurfaceState> = HashMap::new();
-        let geometries: HashMap<String, WindowRect> = self
-            .runtime
-            .block_on(self.backend.window_geometries())
-            .into_iter()
-            .map(|(id, rect, _)| (id, rect))
-            .collect();
-
-        for (window_id, toplevel) in &self.mapped_toplevels {
-            if self.is_shell_window(window_id) {
-                continue;
-            }
-            let parent_surface = toplevel.wl_surface();
-            let (base_x, base_y, parent_visible) =
-                match self.surface_bridge.tile_geometry(window_id) {
-                    Some(tile) => (tile.screen_x, tile.screen_y, tile.visible),
-                    None => match geometries.get(window_id) {
-                        Some(rect) => (rect.x, rect.y, true),
-                        None => (0, 0, true),
-                    },
-                };
-            for (popup, rel_loc) in PopupManager::popups_for_surface(parent_surface) {
-                let popup_surface = popup.wl_surface();
-                let geom = popup.geometry();
-                let popup_id = format!("p-{}", popup_surface.id().protocol_id());
-                let state = PopupSurfaceState {
-                    popup_id: popup_id.clone(),
-                    parent_window_id: window_id.clone(),
-                    rect: WindowRect {
-                        x: base_x.saturating_add(rel_loc.x).saturating_sub(geom.loc.x),
-                        y: base_y.saturating_add(rel_loc.y).saturating_sub(geom.loc.y),
-                        width: (geom.size.w.max(1) as u32).min(MAX_SURFACE_DIMENSION),
-                        height: (geom.size.h.max(1) as u32).min(MAX_SURFACE_DIMENSION),
-                    },
-                    visible: parent_visible && surface_has_buffer(popup_surface),
-                };
-                current_popups.insert(popup_id, state);
-            }
-        }
-
-        let mut to_send: Vec<PopupSurfaceState> = Vec::new();
-        let removed_ids: Vec<String> = self
-            .surface_bridge
-            .emitted_popups
-            .keys()
-            .filter(|id| !current_popups.contains_key(*id))
-            .cloned()
-            .collect();
-        for id in removed_ids {
-            if let Some(mut prev) = self.surface_bridge.emitted_popups.remove(&id)
-                && prev.visible
-            {
-                prev.visible = false;
-                to_send.push(prev);
-            }
-        }
-        for (id, state) in current_popups {
-            if self.surface_bridge.emitted_popups.get(&id) != Some(&state) {
-                self.surface_bridge.emitted_popups.insert(id, state.clone());
-                to_send.push(state);
-            }
-        }
-        for popup_state in to_send {
-            self.send_bridge_msg(
-                CompositorToShellMessage::PopupAnchor(popup_state),
-                Vec::new(),
-            );
-        }
     }
 
     fn current_lock_state(&self) -> LockState {
@@ -759,12 +699,9 @@ impl SmithayCompState {
             .remove(window_id)
             .is_some_and(|st| st.exported);
         if was_exported {
-            self.send_bridge_msg(
-                CompositorToShellMessage::WindowRemoved {
-                    window_id: window_id.to_string(),
-                },
-                Vec::new(),
-            );
+            self.send_bridge_msg(CompositorToShellMessage::WindowRemoved {
+                window_id: window_id.to_string(),
+            });
         }
     }
 
@@ -785,8 +722,11 @@ impl SmithayCompState {
         }
     }
 
-    fn flush_pending_bridge_exports(&mut self) {
+    pub(crate) fn flush_pending_bridge_exports(&mut self) {
         if !self.surface_bridge.shell_connected {
+            return;
+        }
+        if !self.flush_pending_control_msgs() {
             return;
         }
         let mut pending_ids: Vec<String> = self
@@ -849,14 +789,7 @@ impl SmithayCompState {
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 win_state.pending_export = true;
-                if let Some(ref wake) = self.surface_bridge.outbound_drain_wake {
-                    wake.store(true, Ordering::SeqCst);
-                    if out_tx.capacity() > 0
-                        && let Some(ref signal) = self.surface_bridge.loop_signal
-                    {
-                        signal.0.wakeup();
-                    }
-                }
+                self.arm_outbound_drain_wake(&out_tx);
                 tracing::debug!(
                     window_id,
                     seq,
@@ -869,12 +802,74 @@ impl SmithayCompState {
         }
     }
 
-    fn send_bridge_msg(&self, msg: CompositorToShellMessage, fds: Vec<OwnedFd>) {
-        if let Some(ref out_tx) = self.surface_bridge.out_tx
-            && let Err(err) = out_tx.try_send(OutboundBridgeMsg { msg, fds })
-        {
-            tracing::debug!(error = %err, "surface bridge control message dropped");
+    fn arm_outbound_drain_wake(&self, out_tx: &mpsc::Sender<OutboundBridgeMsg>) {
+        if let Some(ref wake) = self.surface_bridge.outbound_drain_wake {
+            wake.store(true, Ordering::SeqCst);
+            if out_tx.capacity() > 0
+                && let Some(ref signal) = self.surface_bridge.loop_signal
+            {
+                signal.0.wakeup();
+            }
         }
+    }
+
+    pub(crate) fn send_bridge_msg(&mut self, msg: CompositorToShellMessage) {
+        if !self.surface_bridge.shell_connected {
+            return;
+        }
+        match &msg {
+            CompositorToShellMessage::PopupAnchor(next) => {
+                self.surface_bridge.pending_control_msgs.retain(|queued| {
+                    !matches!(
+                        queued,
+                        CompositorToShellMessage::PopupAnchor(prev) if prev.popup_id == next.popup_id
+                    )
+                });
+            }
+            CompositorToShellMessage::WindowRemoved { window_id } => {
+                self.surface_bridge
+                    .pending_control_msgs
+                    .retain(|queued| match queued {
+                        CompositorToShellMessage::PopupAnchor(prev) => {
+                            &prev.parent_window_id != window_id
+                        }
+                        CompositorToShellMessage::WindowRemoved {
+                            window_id: prev_wid,
+                        } => prev_wid != window_id,
+                        _ => true,
+                    });
+            }
+            _ => {}
+        }
+        self.surface_bridge.pending_control_msgs.push_back(msg);
+        let _ = self.flush_pending_control_msgs();
+    }
+
+    fn flush_pending_control_msgs(&mut self) -> bool {
+        let Some(out_tx) = self.surface_bridge.out_tx.clone() else {
+            self.surface_bridge.pending_control_msgs.clear();
+            return false;
+        };
+        while let Some(msg) = self.surface_bridge.pending_control_msgs.pop_front() {
+            match out_tx.try_send(OutboundBridgeMsg {
+                msg,
+                fds: Vec::new(),
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    self.surface_bridge
+                        .pending_control_msgs
+                        .push_front(item.msg);
+                    self.arm_outbound_drain_wake(&out_tx);
+                    return false;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.surface_bridge.pending_control_msgs.clear();
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn handle_shell_bridge_message(&mut self, msg: ShellToCompositorMessage) {
