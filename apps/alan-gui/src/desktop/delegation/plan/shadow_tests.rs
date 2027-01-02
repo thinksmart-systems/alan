@@ -808,3 +808,6 @@ fn p9_2_explicit_address_resolves_owner_and_type_before_incidental_mentions() {
         );
     }
 }
+
+#[path = "hardening_tests.rs"]
+mod hardening_tests;

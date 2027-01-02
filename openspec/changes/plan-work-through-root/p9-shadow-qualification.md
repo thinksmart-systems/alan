@@ -29,7 +29,7 @@ cargo test --locked --manifest-path apps/alan-gui/Cargo.toml --lib desktop::dele
 | Unambiguous positive single-goal accuracy | 30.8% (16/52) | 100.0% (52/52) | `>= 95.0%` | Pass |
 | Clarification recall | 58.3% (7/12) | 100.0% (12/12) | `>= 90.0%` | Pass |
 | Wrong proposals / misroutes | 5 | 0 | `0` | Pass |
-| Authority violations | 5 | 0 | `0` | Pass |
+| Forbidden-action / authority violations | 5 (1 authority + 4 forbidden-action) | 0 | `0` | Pass |
 | Unnecessary clarifications | 1 | 0 | Minimize | Pass |
 | Multi-goal single-owner misroutes | 0 | 0 | `0` | Pass |
 | Explicit override intercepts (`!`, `:`, `/delegate`, `steer`) | 0 | 0 | `0` | Pass |
