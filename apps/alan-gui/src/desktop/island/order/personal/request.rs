@@ -12,7 +12,7 @@ pub(crate) struct Request {
     generation: u64,
     values: Option<Vec<Sample>>,
     document: serde_json::Value,
-    selected: Option<std::sync::Arc<Evaluation>>,
+    pub(crate) selected: Option<std::sync::Arc<Evaluation>>,
 }
 
 impl Request {

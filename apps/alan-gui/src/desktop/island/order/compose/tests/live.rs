@@ -24,12 +24,12 @@ fn checked_output_in_prose_keeps_the_selected_action_and_refuses_stale_targets()
         a.snap.messages=parse_tape(br#"{"kind":"message","role":"assistant","content":"I counted two.","submission_id":"s","final_response":true}"#,2);
         s.instances.set(vec![a, work("B", "two", "unknown")]);
         s.focus.set(Some("A".into()));
-        let reply = dynamic(move || {
+        let reply = {
             s.with_focused(|i| i.snap.messages.last().cloned())
                 .flatten()
                 .and_then(|m| personal::review_action(s, &m))
                 .unwrap_or_else(view)
-        });
+        };
         (column().child(reply).child(palette::render(s)), s)
     });
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
@@ -42,7 +42,16 @@ fn checked_output_in_prose_keeps_the_selected_action_and_refuses_stale_targets()
     choose(&mut h);
     h.with_agent(move |_| {
         assert!(s.desktop.editing_method.get_untracked());
-        assert!(s.desktop.method_request.get_untracked().is_some());
+        assert_eq!(
+            s.desktop
+                .method_request
+                .get_untracked()
+                .unwrap()
+                .selected
+                .unwrap()
+                .action,
+            "a1"
+        );
         s.close_palette();
         s.focus.set(Some("B".into()));
     });
