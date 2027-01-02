@@ -19,7 +19,14 @@ pub(super) fn load(path: &Path, original: &[u8]) -> Option<Rules> {
         if let Some(links) = lib.get_mut("links").and_then(Value::as_object_mut) {
             for link in links.values_mut() {
                 if let Some(pin) = link.get_mut("Pin") {
-                    convert(pin, &mut old, &mut new)?;
+                    let target = if pin.get("program").is_some() {
+                        pin.get_mut("program")?
+                    } else {
+                        pin
+                    };
+                    convert(target, &mut old, &mut new)?;
+                } else if let Some(fork) = link.get_mut("Fork") {
+                    convert(fork.get_mut("program")?, &mut old, &mut new)?;
                 }
             }
         }
@@ -225,6 +232,12 @@ mod tests {
         let mut future = legacy();
         future["undo"]["links"]["workspace"]["Command"]["unknown"] = json!(1);
         verify(&serde_json::to_vec(&future).unwrap());
+        let mut bad_fork = legacy();
+        bad_fork["library"]["links"]["f"] = json!({"Fork": {"site_scope": "Device", "origin_revision": "bad", "origin_name": "next"}});
+        verify(&serde_json::to_vec(&bad_fork).unwrap());
+        let mut grant_leak = legacy();
+        grant_leak["library"]["links"]["g"] = json!({"Pin": {"site_scope": "Device", "program": legacy()["library"]["source"], "grant_ref": "g1"}});
+        verify(&serde_json::to_vec(&grant_leak).unwrap());
         let mut mixed = legacy();
         mixed["undo"]["source"]["definitions"]["next"]["body"] = json!({"typescript":"x => x+1"});
         verify(&serde_json::to_vec(&mixed).unwrap());

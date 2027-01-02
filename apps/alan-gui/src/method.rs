@@ -9,6 +9,47 @@ pub(crate) mod uses;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Explicit consumer scope for a bound method (logical identifiers only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum SiteScope {
+    #[default]
+    Device,
+    Project(String),
+    ExplicitInput,
+}
+
+impl SiteScope {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        let Self::Project(k) = self else {
+            return Ok(());
+        };
+        let b = k.as_bytes();
+        let ok = !b.is_empty() && b.len() <= 128 && b[0].is_ascii_alphanumeric();
+        let ok = ok
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(c));
+        ok.then_some(()).ok_or("Invalid project key")
+    }
+    pub(crate) fn project(&self) -> Option<&str> {
+        match self {
+            Self::Project(k) => Some(k),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn is_path_or_uri(s: &str) -> bool {
+    s.starts_with(['/', '~', '.']) || ["//", "..", "\\", "://"].iter().any(|p| s.contains(p))
+}
+
+pub(crate) fn validate_site_key(s: &str) -> Result<(), &'static str> {
+    let ok = !s.is_empty() && s.len() <= 128 && s.trim() == s && !s.chars().any(char::is_control);
+    (ok && !is_path_or_uri(s))
+        .then_some(())
+        .ok_or("Invalid site key")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) enum Binding<D> {
