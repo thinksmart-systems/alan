@@ -177,6 +177,18 @@ impl SessionLockHandler for SmithayCompState {
             return;
         };
         let output_name = smithay_output.name();
+        if self
+            .session_lock
+            .surfaces
+            .get(&output_name)
+            .is_some_and(LockSurface::alive)
+        {
+            tracing::warn!(
+                output = %output_name,
+                "ignoring duplicate ext_session_lock_surface_v1 for output with active lock surface"
+            );
+            return;
+        }
         let (_, _, log_w, log_h) = output_logical_rect(&smithay_output);
         surface.with_pending_state(|st| {
             st.size = Some(Size::from((log_w, log_h)));

@@ -62,32 +62,27 @@ async fn wait_for_socket(path: &Path, timeout: Duration) {
 async fn connect_ap(path: &Path) -> UnixApClient {
     let stream = must(UnixStream::connect(path).await, "connect aP socket");
     let (read_half, write_half) = stream.into_split();
-    let client = ImportedFileServer::new(BufReader::new(read_half), write_half);
-    must(
-        client
-            .attach(Fid::ROOT, None, "root", "")
-            .await
-            .map_err(|e| format!("{e:?}")),
-        "attach aP root",
-    );
-    client
+    ImportedFileServer::new(BufReader::new(read_half), write_half)
 }
 
 async fn ap_read_string(client: &UnixApClient, segments: &[&str]) -> Result<String, ErrorCode> {
-    let fid = Fid::new(901);
-    let _ = client.walk(Fid::ROOT, fid, segments).await?;
-    let _ = client.open(fid, OpenMode::READ).await?;
-    let bytes = client.read(fid, 0, 16 * 1024).await?;
+    let fid = Fid::fresh();
+    let names: Vec<String> = segments.iter().map(|s| (*s).to_string()).collect();
+    let _ = client.walk(Fid::ROOT, fid, &names).await?;
+    if let Err(err) = client.open(fid, OpenMode::Read).await {
+        let _ = client.clunk(fid).await;
+        return Err(err);
+    }
+    let bytes = client.read(fid, 0, 16 * 1024).await;
     let _ = client.clunk(fid).await;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(&bytes?).into_owned())
 }
 
 async fn handshake_shell(bridge_sock: &Path, shell_name: &str) -> SurfaceBridgeStream {
-    let stream = must(
-        UnixStream::connect(bridge_sock).await,
+    let bridge = must(
+        SurfaceBridgeStream::connect(bridge_sock).await,
         "connect surface bridge",
     );
-    let bridge = SurfaceBridgeStream::new(stream);
     must(
         bridge
             .send_shell_message(&ShellToCompositorMessage::Hello {
