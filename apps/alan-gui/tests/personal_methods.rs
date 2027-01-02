@@ -132,10 +132,16 @@ fn confined_builds_compose_and_refuse_bad_candidates() {
     );
     let denied = ask(unit(&read));
     assert_eq!(denied["error_code"], "build", "{denied}");
-    // The compiler test checks the actual OS denial. The public tool
-    // identifies the failing definition without exposing raw diagnostics.
+    // The public tool identifies the failing definition and sanitized OS denial
+    // without exposing raw host filesystem or temporary directory paths.
     assert_eq!(denied["definition"], "unit");
-    assert_eq!(denied["message"], "Rust build failed");
+    assert!(
+        denied["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Operation not permitted")),
+        "{denied}"
+    );
+    assert!(!denied.to_string().contains("/private/tmp"), "{denied}");
     assert!(
         !denied
             .to_string()

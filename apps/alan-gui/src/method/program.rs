@@ -25,6 +25,7 @@ pub(crate) struct Failure {
     pub definition: Option<String>,
     /// Zero-based index into the program's examples.
     pub example: Option<usize>,
+    pub case: Option<u16>,
     pub mismatch: Option<(&'static str, Kind, Kind)>,
     pub position: Option<(u32, u32)>,
 }
@@ -36,6 +37,7 @@ impl Failure {
             failure,
             definition: None,
             example: None,
+            case: None,
             mismatch: None,
             position: None,
         }
@@ -48,6 +50,10 @@ impl Failure {
     }
     fn in_example(mut self, index: usize) -> Self {
         self.example = Some(index);
+        self
+    }
+    pub(crate) fn in_case(mut self, index: usize) -> Self {
+        self.case = u16::try_from(index).ok();
         self
     }
 }
@@ -65,12 +71,43 @@ fn fail(code: &'static str) -> Failure {
     )
 }
 
+#[derive(Default)]
 pub(crate) struct BuildFailure {
-    /// Detailed compiler output, kept local to the developer editor.
+    /// Sanitized, host-path-free compiler diagnostic.
     pub message: String,
     pub definition: Option<String>,
+    pub rustc_code: Option<String>,
+    pub position: Option<(u32, u32)>,
+    pub entry_mismatch: bool,
+    pub typed: bool,
     /// Whether `message` is safe to echo in a structured reply.
     pub safe: bool,
+}
+
+impl BuildFailure {
+    fn from_compile(message: String, definition: Option<String>, typed: bool) -> Self {
+        let first = message.split("; ").next().unwrap_or(&message);
+        let rustc_code = first
+            .strip_prefix("error[")
+            .and_then(|r| r.split_once(']'))
+            .map(|(c, _)| c.to_owned())
+            .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let position = first.split_once(" at line ").and_then(|(_, r)| {
+            let (l, rest) = r.split_once(", column ")?;
+            Some((l.parse().ok()?, rest.split_once(':')?.0.parse().ok()?))
+        });
+        let entry_mismatch = first.contains("missing entry function `fn apply`")
+            || first.contains("`fn apply` signature mismatch");
+        Self {
+            message,
+            definition,
+            rustc_code,
+            position,
+            entry_mismatch,
+            typed,
+            safe: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -467,14 +504,21 @@ impl Program {
     pub(crate) fn sources(&self) -> impl Iterator<Item = rust::Source<'_>> {
         self.definitions.values().filter_map(|d| d.body.source())
     }
+    pub(crate) fn reuse_builds_from(&mut self, other: &Self) {
+        for id in self.sources().map(rust::Source::id).collect::<Vec<_>>() {
+            if let Some(build) = other.builds.get(&id) {
+                self.builds.insert(id, build.clone());
+            }
+        }
+    }
     pub(crate) fn build(&mut self) -> std::result::Result<(), String> {
         self.building().map_err(|f| f.message)
     }
     pub(crate) fn building(&mut self) -> std::result::Result<(), BuildFailure> {
-        self.revision().map_err(|code| BuildFailure {
-            message: code.into(),
-            definition: None,
+        self.revision().map_err(|c| BuildFailure {
+            message: c.into(),
             safe: true,
+            ..Default::default()
         })?;
         let sources = self
             .definitions
@@ -484,8 +528,8 @@ impl Program {
         if sources.len() > 4 {
             return Err(BuildFailure {
                 message: "At most four distinct Rust sources".into(),
-                definition: None,
                 safe: true,
+                ..Default::default()
             });
         }
         for source in sources {
@@ -498,11 +542,8 @@ impl Program {
                     .filter(|s| s.id() == source.id())
                     .map(|_| name.clone())
             });
-            let build = rust::Build::compile(source).map_err(|message| BuildFailure {
-                message,
-                definition,
-                safe: false,
-            })?;
+            let build = rust::Build::compile(source)
+                .map_err(|m| BuildFailure::from_compile(m, definition, source.typed))?;
             self.builds.insert(source.id(), build);
         }
         Ok(())

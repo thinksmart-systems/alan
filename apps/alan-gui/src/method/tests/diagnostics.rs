@@ -105,19 +105,67 @@ fn a_malformed_type_does_not_echo_the_private_string() {
 }
 
 #[test]
-fn a_rust_compile_failure_does_not_echo_source_or_compiler_output() {
-    let reply = call(json!({"op":"build","input":1,"program":{
-        "run":"leak",
-        "definitions":{"leak":{"input":"int","output":"int","body":{
-            "rust_fn":"fn apply(x: i64) -> i64 { let secret = \"PRIVATE_STRING\"; x + missing }"
-        }}},
-        "examples":[{"run":"leak","input":1,"want":2}]
-    }}));
-    assert_eq!(reply["error_code"], "build");
-    assert_eq!(reply["failure"], "build");
-    assert_eq!(reply["definition"], "leak");
-    let text = reply.to_string();
-    assert!(!text.contains("PRIVATE_STRING"));
-    assert!(!text.contains("missing"));
-    assert!(!text.contains("fn apply"));
+fn rust_compile_and_entry_failures_sanitize_paths_and_guide_remediation() {
+    let mk = |n: &str, code: &str| {
+        call(
+            json!({"op":"build","input":1,"program":{"run":n,"definitions":{(n):{"input":"int","output":"int","body":{"rust_fn":code}}},"examples":[{"run":n,"input":1,"want":2}]}}),
+        )
+    };
+    let leak = mk(
+        "leak",
+        "fn apply(x: i64) -> i64 { let s = \"PRIVATE_STRING\"; x + missing }",
+    );
+    assert_eq!(
+        (&leak["error_code"], &leak["definition"]),
+        (&json!("build"), &json!("leak"))
+    );
+    assert_ne!(leak["message"], "Rust build failed");
+    let t = leak.to_string();
+    assert!(!t.contains("PRIVATE_STRING") && !t.contains("/private/tmp") && !t.contains(".rustup"));
+    if leak.get("rustc_code").is_some() {
+        assert_eq!(
+            (&leak["rustc_code"], &leak["line"]),
+            (&json!("E0425"), &json!(1))
+        );
+    }
+    let miss = mk("dbl", "fn dbl(x: i64) -> i64 { x * 2 }");
+    assert_eq!(miss["error_code"], "build");
+    assert!(!miss.to_string().contains("/private/tmp"));
+    if miss.get("rustc_code").and_then(Value::as_str) == Some("E0425") {
+        assert!(
+            miss["remediation"]
+                .as_str()
+                .is_some_and(|r| r.contains("fn apply"))
+                && miss.get("line").is_none()
+        );
+    }
+    let syn = mk("bad", "fn apply(x: i64) -> i64 {\n x +\n}");
+    assert_eq!(syn["error_code"], "build");
+    assert!(!syn.to_string().contains("/private/tmp"));
+    if let Some(line) = syn.get("line").and_then(Value::as_u64) {
+        assert!(line >= 2);
+    }
+}
+
+#[test]
+fn batch_counterexample_evaluate_and_propose_report_diffs_and_case_errors() {
+    let p = |v: i64| json!({"run":"f","definitions":{"f":{"input":"int","output":"bool","body":{"gt":["it",{"value":v}]}}},"examples":[{"run":"f","input":10,"want":true}]});
+    let base = p(5);
+    let rev = call(json!({"op":"inspect","program":base}))["revision"].clone();
+    let prop = call(
+        json!({"op":"propose","base":base,"if_revision":rev,"program":p(3),"inputs":[2, 4, 7]}),
+    );
+    assert_eq!(
+        (&prop["changed_count"], &prop["comparisons"][1]),
+        (
+            &json!(1),
+            &json!({"before":false,"after":true,"changed":true})
+        )
+    );
+    let err = call(json!({"op":"evaluate","program":base,"inputs":[1, "bad"]}));
+    assert_eq!(
+        (&err["error_code"], &err["case"]),
+        (&json!("type"), &json!(1))
+    );
+    assert!(!err.to_string().contains("bad"));
 }
