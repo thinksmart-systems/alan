@@ -244,5 +244,6 @@ pub(super) fn child_template(
                 .narrow(&invocation.namespace),
         )),
         allow_profile_switch: false,
+        pin_llm_connection: parent.pin_llm_connection,
     })
 }

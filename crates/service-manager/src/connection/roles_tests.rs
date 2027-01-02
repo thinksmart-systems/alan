@@ -367,3 +367,73 @@ async fn role_mount_injects_role_default_reasoning_effort_into_generation() {
         Some(alan_llm::ReasoningEffort::High)
     );
 }
+
+#[test]
+fn pinned_role_mounts_ignore_root_reloads_and_narrow_child_access_fail_closed() {
+    let llmfs = llmfs_with_account();
+    let mut configured = RolesFile::default();
+    configured
+        .set("default", Some(RoleTarget::account_call("acc1", "gpt-5.4")))
+        .unwrap();
+    configured
+        .set("system1", Some(RoleTarget::account_call("acc1", "gpt-5.4")))
+        .unwrap();
+
+    let mut pinned = RoleMounts::pinned(llmfs.clone(), &configured);
+    assert_eq!(pinned.default_target(), Some("accounts/acc1/call/gpt-5.4"));
+    assert!(
+        !pinned.needs_root_reload_sync(1),
+        "pinned roles must never subscribe to Root reload sync"
+    );
+
+    let parent = LiveNamespace::new(Namespace::new());
+    pinned.mount(&parent);
+
+    // Reloading with a different configured default must not overwrite the pinned mount.
+    let mut reloaded = RolesFile::default();
+    reloaded
+        .set(
+            "default",
+            Some(RoleTarget::account_call("other", "gpt-5.2")),
+        )
+        .unwrap();
+    pinned.sync_root_after_reload(&parent, llmfs.clone(), &reloaded, 1);
+    assert_eq!(pinned.default_target(), Some("accounts/acc1/call/gpt-5.4"));
+
+    // Child with RW /mnt/llm/default inherits the pinned target.
+    let rw_child_ns = parent
+        .snapshot()
+        .project_mounts([("/mnt/llm/default", "/mnt/llm/default", Access::ReadWrite)])
+        .unwrap();
+    let rw_child = pinned.narrow(&rw_child_ns);
+    assert_eq!(
+        rw_child.default_target(),
+        Some("accounts/acc1/call/gpt-5.4")
+    );
+
+    // Child with ReadOnly /mnt/llm/default loses default generation authority fail-closed.
+    let ro_child_ns = parent
+        .snapshot()
+        .project_mounts([("/mnt/llm/default", "/mnt/llm/default", Access::ReadOnly)])
+        .unwrap();
+    let ro_child = pinned.narrow(&ro_child_ns);
+    assert_eq!(ro_child.default_target(), None);
+
+    // Child with omitted /mnt/llm/default also loses default generation authority fail-closed.
+    let omitted_child = pinned.narrow(&Namespace::new());
+    assert_eq!(omitted_child.default_target(), None);
+
+    // Unknown pinned profile withholds default rather than falling back to roles.toml [default].
+    let temp = tempfile::tempdir().unwrap();
+    let metadata = temp.path().join("connections.toml");
+    crate::ConnectionsFile::default()
+        .save_to_path(&metadata)
+        .unwrap();
+    let bindings = crate::ConnectionStoreBindings::new(metadata).unwrap();
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    bindings
+        .set_role("default", Some(RoleTarget::account_call("acc1", "gpt-5.4")))
+        .unwrap();
+    let missing_pinned = service.root_role_mounts(llmfs, Some("missing-profile"));
+    assert_eq!(missing_pinned.default_target(), None);
+}

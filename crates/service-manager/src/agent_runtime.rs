@@ -442,10 +442,8 @@ impl AgentRuntimeService {
                 ));
             } else if let Some(llmfs) = self.connection.shared_llmfs().await {
                 launch.template.llm_roles = Arc::new(std::sync::Mutex::new(
-                    crate::connection::roles::RoleMounts::root(
-                        llmfs,
-                        &self.connection.role_bindings(),
-                    ),
+                    self.connection
+                        .root_role_mounts(llmfs, launch.template.pinned_llm_connection()),
                 ));
             }
         }
