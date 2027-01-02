@@ -206,6 +206,14 @@ pub(crate) fn classify_control_error_for_target(
     message: &str,
     target: Option<&str>,
 ) -> StructuredError {
+    if message.contains("STALE_BINARY") {
+        return StructuredError {
+            error_code: "STALE_BINARY",
+            remediation: Some(Cow::Borrowed(
+                "Reconnect the MCP server so your client launches the updated `alan` binary.",
+            )),
+        };
+    }
     if message.contains("HOST_NOT_RUNNING") {
         return StructuredError {
             error_code: "HOST_NOT_RUNNING",

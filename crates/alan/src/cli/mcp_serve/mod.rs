@@ -1,5 +1,6 @@
 //! Pure-Rust JSON-RPC 2.0 stdio MCP server (`alan mcp-serve`).
 
+mod binary_freshness;
 pub(crate) mod protocol;
 pub(crate) mod tools;
 
@@ -8,11 +9,15 @@ mod canonical_tests;
 #[cfg(test)]
 mod delegation_tests;
 #[cfg(test)]
+mod freshness_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
 
 use alan_agent_protocol::InputClient;
 
@@ -32,6 +37,7 @@ use crate::cli::rpc::handler::validate_agent_target;
 use crate::cli::rpc::protocol::{encode_lf_jsonl_line, split_lf_frame};
 use crate::cli::rpc::{TransportFileServer, finish_line_writer, spawn_line_writer};
 
+use binary_freshness::{BinaryFreshness, DEFAULT_STALE_IDLE_CHECK_INTERVAL, FreshnessStatus};
 use protocol::{
     EventCollector, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION,
     JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND, PARSE_ERROR, initialize_result,
@@ -172,6 +178,8 @@ pub(crate) struct McpRegistry {
     instances: StdMutex<HashMap<String, Arc<McpInstance>>>,
     pub(crate) isolated: bool,
     pub(crate) default_runtime_dir: Option<PathBuf>,
+    binary_freshness: BinaryFreshness,
+    stale_exit_requested: AtomicBool,
 }
 
 impl McpRegistry {
@@ -186,7 +194,45 @@ impl McpRegistry {
             instances: StdMutex::new(HashMap::new()),
             isolated,
             default_runtime_dir,
+            binary_freshness: BinaryFreshness::from_current_exe(),
+            stale_exit_requested: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_binary_freshness(mut self, freshness: BinaryFreshness) -> Self {
+        self.binary_freshness = freshness;
+        self
+    }
+
+    pub(crate) fn check_binary_freshness(&self) -> FreshnessStatus {
+        self.binary_freshness.check()
+    }
+
+    pub(crate) fn request_stale_exit(&self) {
+        self.stale_exit_requested.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stale_exit_requested(&self) -> bool {
+        self.stale_exit_requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_active_owned_host(&self) -> bool {
+        let owned: Vec<Arc<McpInstance>> = self
+            .instances
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|inst| inst.owned)
+            .cloned()
+            .collect();
+        owned.iter().any(|inst| {
+            inst.host_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        })
     }
 
     pub(crate) fn resolve_target_paths(&self) -> Result<HostEndpointPaths> {
@@ -634,9 +680,30 @@ pub async fn run_mcp_serve(args: McpServeArgs) -> Result<()> {
 /// Core testable MCP JSON-RPC 2.0 loop over arbitrary async byte streams.
 pub(crate) async fn run_mcp_with_io<R, W>(
     registry: Arc<McpRegistry>,
+    reader: R,
+    writer: W,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    run_mcp_with_io_and_idle_check_interval(
+        registry,
+        reader,
+        writer,
+        shutdown_rx,
+        DEFAULT_STALE_IDLE_CHECK_INTERVAL,
+    )
+    .await
+}
+
+pub(crate) async fn run_mcp_with_io_and_idle_check_interval<R, W>(
+    registry: Arc<McpRegistry>,
     mut reader: R,
     writer: W,
     mut shutdown_rx: oneshot::Receiver<()>,
+    idle_check_interval: Duration,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
@@ -649,6 +716,15 @@ where
     let mut stdin_buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut signaled = false;
+    let mut freshness_tick = tokio::time::interval(idle_check_interval);
+    freshness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Wait one full interval before the first periodic idle check.
+    freshness_tick.tick().await;
+    let is_idle = |in_flight: &JoinSet<()>, stdin_buf: &[u8], registry: &McpRegistry| -> bool {
+        in_flight.is_empty()
+            && stdin_buf.iter().all(|b| b.is_ascii_whitespace())
+            && !registry.has_active_owned_host()
+    };
     let loop_result: Result<()> = loop {
         while let Some(frame) = split_lf_frame(&mut stdin_buf) {
             if frame.iter().all(|b| b.is_ascii_whitespace()) {
@@ -656,12 +732,32 @@ where
             }
             spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &frame, &cancel_rx);
         }
+        if registry.stale_exit_requested() && is_idle(&in_flight, &stdin_buf, &registry) {
+            tracing::info!("exiting idle alan mcp-serve process after stale-binary detection");
+            break Ok(());
+        }
         tokio::select! {
             _ = &mut shutdown_rx => {
                 signaled = true;
                 break Ok(());
             }
             Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+            _ = freshness_tick.tick() => {
+                if let FreshnessStatus::Stale { reason } = registry.check_binary_freshness() {
+                    registry.request_stale_exit();
+                    if is_idle(&in_flight, &stdin_buf, &registry) {
+                        tracing::info!(
+                            %reason,
+                            "alan mcp-serve detected stale executable while idle; exiting cleanly"
+                        );
+                        break Ok(());
+                    }
+                    tracing::debug!(
+                        %reason,
+                        "alan mcp-serve detected stale executable while busy; deferring exit until idle"
+                    );
+                }
+            }
             read_res = reader.read(&mut chunk) => match read_res {
                 Ok(0) => {
                     if !stdin_buf.is_empty() && !stdin_buf.iter().all(|b| b.is_ascii_whitespace()) {
