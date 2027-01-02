@@ -437,45 +437,16 @@ impl Sandbox {
         {
             return;
         }
-        let has_configured_target =
-            if let Some(raw) = cargo_target_dir.filter(|val| !val.is_empty()) {
-                let target_path = Path::new(raw);
-                let resolved = if target_path.is_absolute() {
-                    super::lexically_normalize_path(target_path)
-                } else {
-                    super::lexically_normalize_path(&cwd.join(target_path))
-                };
-                if self.is_writable(&resolved) {
-                    return;
-                }
-                true
-            } else {
-                if !self.is_in_mounted_cargo_workspace(cwd) {
-                    return;
-                }
-                false
-            };
-
-        if self.is_writable(cwd) {
-            command.env("CARGO_TARGET_DIR", cwd.join("target"));
-        } else if let Some(writable_root) = self.spec.writable_roots.first() {
-            command.env("CARGO_TARGET_DIR", writable_root.join("target"));
-        } else if has_configured_target {
-            command.env_remove("CARGO_TARGET_DIR");
-        }
-    }
-
-    fn is_in_mounted_cargo_workspace(&self, cwd: &Path) -> bool {
-        let normalized_cwd = super::lexically_normalize_path(cwd);
-        for ancestor in normalized_cwd.ancestors() {
-            if !self.is_readable(ancestor) && !self.is_writable(ancestor) {
-                break;
-            }
-            if ancestor.join("Cargo.toml").is_file() {
-                return true;
+        // Cargo owns workspace membership, target-dir config and explicit CLI
+        // overrides. Inheriting a Host-wide cache does not grant write access.
+        // Let Cargo select its normal target instead of guessing from the cwd
+        // or redirecting into an unrelated writable mount.
+        if let Some(raw) = cargo_target_dir.filter(|val| !val.is_empty()) {
+            let target = super::lexically_normalize_path(&cwd.join(raw));
+            if !self.is_writable(&target) {
+                command.env_remove("CARGO_TARGET_DIR");
             }
         }
-        false
     }
 
     pub(super) fn apply_package_script_env(&self, command: &mut tokio::process::Command) {

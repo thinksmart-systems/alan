@@ -178,8 +178,46 @@ fn is_shell_word_boundary(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n') || is_shell_separator(ch) || matches!(ch, '{' | '}')
 }
 
-pub(super) fn normalize_shell_line_continuations(command: &str) -> String {
+/// Join shell continuations outside single quotes and comments before classification.
+pub fn normalize_shell_line_continuations(command: &str) -> String {
     normalize_continuations_outside_ranges(command, &[])
+}
+
+/// Locate a Git subcommand after global options for policy and capability checks.
+pub fn git_subcommand<T: AsRef<str>>(tokens: &[T]) -> Option<(usize, &str)> {
+    if tokens.first()?.as_ref().rsplit('/').next()? != "git" {
+        return None;
+    }
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let token = tokens[idx].as_ref();
+        if token == "--" {
+            return tokens
+                .get(idx + 1)
+                .map(AsRef::as_ref)
+                .map(|subcommand| (idx + 1, subcommand));
+        }
+        if !token.starts_with('-') {
+            return Some((idx, token));
+        }
+
+        let takes_value = matches!(
+            token,
+            "-c" | "-C"
+                | "--exec-path"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+        );
+        idx += 1;
+        if takes_value && !token.contains('=') && idx < tokens.len() {
+            idx += 1;
+        }
+    }
+
+    None
 }
 
 fn normalize_continuations_outside_ranges(

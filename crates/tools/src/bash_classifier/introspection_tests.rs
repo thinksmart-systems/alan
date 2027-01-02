@@ -17,6 +17,8 @@ fn compound_readonly_introspection_commands_classify_as_read() {
         "git --version; git --help; git help; git commit -h; git status -h",
         "openspec init --help; openspec archive --help",
         "python -V; python3 -V; tox -V; nox -V",
+        "rustup update --help",
+        "rustup update -h",
         "rustup --help; rustup run --help; rustup target list --help",
         "rg -n \"end$\" src && grep 'done$' Cargo.toml",
     ];
@@ -69,7 +71,7 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("./cargo --version", ToolCapability::Unknown),
         ("/tmp/evil/rustc --version", ToolCapability::Unknown),
         ("python -v script.py", ToolCapability::Unknown),
-        ("rustup update", ToolCapability::Unknown),
+        ("rustup update", ToolCapability::Network),
         ("rustup target list", ToolCapability::Unknown),
         ("git commit --allow-empty -m --help", ToolCapability::Write),
         ("git commit -m -h", ToolCapability::Write),

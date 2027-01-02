@@ -217,176 +217,34 @@ fn configured_env_var(
 }
 
 #[test]
-fn sanitize_cargo_target_dir_pins_in_mount_targets_for_out_of_mount_or_cargo_workspaces() {
+fn sanitize_cargo_target_dir_preserves_cargo_workspace_selection_and_authorized_overrides() {
     let project = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    let in_mount_target = project.path().join("custom-target");
     let outside_target = outside.path().join("shared-target");
-
     let sandbox = Sandbox::from_spec(SandboxSpec {
         host_mounts: Vec::new(),
-        readable_roots: vec![project.path().to_path_buf()],
+        readable_roots: vec![project.path().to_path_buf(), outside.path().to_path_buf()],
         writable_roots: vec![project.path().to_path_buf()],
         read_denylist: Vec::new(),
         network: super::super::NetworkPosture::Deny,
     });
+    for backend in [SandboxBackendKind::Seatbelt, SandboxBackendKind::Landlock] {
+        for (cwd, target, expected) in [
+            (project.path(), None, None),
+            (project.path(), Some(OsStr::new("custom")), None),
+            (project.path(), Some(project.path().as_os_str()), None),
+            (project.path(), Some(outside_target.as_os_str()), Some(None)),
+            (project.path(), Some(OsStr::new("../other")), Some(None)),
+            (outside.path(), Some(OsStr::new("custom")), Some(None)),
+            (outside.path(), None, None),
+        ] {
+            let mut command = tokio::process::Command::new("cargo");
+            sandbox.sanitize_cargo_target_dir_with_env(&mut command, cwd, backend, target);
+            assert_eq!(configured_env_var(&command, "CARGO_TARGET_DIR"), expected);
+        }
+    }
 
-    // 1. Out-of-mount absolute CARGO_TARGET_DIR under Seatbelt with writable cwd -> pinned to cwd/target.
-    let mut cmd = tokio::process::Command::new("cargo");
-    sandbox.sanitize_cargo_target_dir_with_env(
-        &mut cmd,
-        project.path(),
-        SandboxBackendKind::Seatbelt,
-        Some(outside_target.as_os_str()),
-    );
-    assert_eq!(
-        configured_env_var(&cmd, "CARGO_TARGET_DIR"),
-        Some(Some(project.path().join("target").into_os_string())),
-        "expected CARGO_TARGET_DIR to be pinned to cwd/target when cwd is writable"
-    );
-
-    // 2. Out-of-mount relative CARGO_TARGET_DIR under Landlock -> pinned to cwd/target.
-    let mut rel_cmd = tokio::process::Command::new("cargo");
-    sandbox.sanitize_cargo_target_dir_with_env(
-        &mut rel_cmd,
-        project.path(),
-        SandboxBackendKind::Landlock,
-        Some(OsStr::new("../escaped-target")),
-    );
-    assert_eq!(
-        configured_env_var(&rel_cmd, "CARGO_TARGET_DIR"),
-        Some(Some(project.path().join("target").into_os_string())),
-        "expected relative out-of-mount CARGO_TARGET_DIR to be pinned to cwd/target"
-    );
-
-    // 3. In-mount writable CARGO_TARGET_DIR -> preserved (no override).
-    let mut inside_cmd = tokio::process::Command::new("cargo");
-    sandbox.sanitize_cargo_target_dir_with_env(
-        &mut inside_cmd,
-        project.path(),
-        SandboxBackendKind::Seatbelt,
-        Some(in_mount_target.as_os_str()),
-    );
-    assert_eq!(
-        configured_env_var(&inside_cmd, "CARGO_TARGET_DIR"),
-        None,
-        "in-mount writable CARGO_TARGET_DIR must be left untouched"
-    );
-
-    // 4. Out-of-mount CARGO_TARGET_DIR when cwd is read-only -> redirected to writable_root/target.
-    let ro_dir = tempfile::tempdir().unwrap();
-    let mut ro_cmd = tokio::process::Command::new("cargo");
-    sandbox.sanitize_cargo_target_dir_with_env(
-        &mut ro_cmd,
-        ro_dir.path(),
-        SandboxBackendKind::Seatbelt,
-        Some(outside_target.as_os_str()),
-    );
-    assert_eq!(
-        configured_env_var(&ro_cmd, "CARGO_TARGET_DIR"),
-        Some(Some(project.path().join("target").into_os_string())),
-        "expected fallback to writable_root/target when cwd is read-only"
-    );
-
-    // 5. Unset CARGO_TARGET_DIR outside a Cargo workspace -> untouched.
-    let mut non_cargo_cmd = tokio::process::Command::new("cargo");
-    sandbox.sanitize_cargo_target_dir_with_env(
-        &mut non_cargo_cmd,
-        project.path(),
-        SandboxBackendKind::Seatbelt,
-        None,
-    );
-    assert_eq!(
-        configured_env_var(&non_cargo_cmd, "CARGO_TARGET_DIR"),
-        None,
-        "unset CARGO_TARGET_DIR outside a Cargo workspace must be left untouched"
-    );
-
-    // 6. Unset CARGO_TARGET_DIR in a Cargo workspace (at cwd or ancestor in mounted roots)
-    //    -> explicitly pinned to cwd/target when cwd is writable.
-    std::fs::write(project.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-    let member_dir = project.path().join("crates/member");
-    std::fs::create_dir_all(&member_dir).unwrap();
-
-    let mut ws_root_cmd = tokio::process::Command::new("cargo");
-    sandbox.sanitize_cargo_target_dir_with_env(
-        &mut ws_root_cmd,
-        project.path(),
-        SandboxBackendKind::Seatbelt,
-        None,
-    );
-    assert_eq!(
-        configured_env_var(&ws_root_cmd, "CARGO_TARGET_DIR"),
-        Some(Some(project.path().join("target").into_os_string())),
-        "expected unset CARGO_TARGET_DIR at Cargo workspace root to pin cwd/target"
-    );
-
-    let mut ws_member_cmd = tokio::process::Command::new("cargo");
-    sandbox.sanitize_cargo_target_dir_with_env(
-        &mut ws_member_cmd,
-        &member_dir,
-        SandboxBackendKind::Landlock,
-        None,
-    );
-    assert_eq!(
-        configured_env_var(&ws_member_cmd, "CARGO_TARGET_DIR"),
-        Some(Some(member_dir.join("target").into_os_string())),
-        "expected unset CARGO_TARGET_DIR in Cargo workspace subdir to pin cwd/target"
-    );
-
-    // 7. Unset CARGO_TARGET_DIR in a read-only mounted Cargo workspace -> pinned to writable_root/target.
-    let ro_ws = tempfile::tempdir().unwrap();
-    std::fs::write(
-        ro_ws.path().join("Cargo.toml"),
-        "[package]\nname = \"ro\"\n",
-    )
-    .unwrap();
-    let ro_ws_sandbox = Sandbox::from_spec(SandboxSpec {
-        host_mounts: Vec::new(),
-        readable_roots: vec![ro_ws.path().to_path_buf(), project.path().to_path_buf()],
-        writable_roots: vec![project.path().to_path_buf()],
-        read_denylist: Vec::new(),
-        network: super::super::NetworkPosture::Deny,
-    });
-    let mut ro_ws_cmd = tokio::process::Command::new("cargo");
-    ro_ws_sandbox.sanitize_cargo_target_dir_with_env(
-        &mut ro_ws_cmd,
-        ro_ws.path(),
-        SandboxBackendKind::Seatbelt,
-        None,
-    );
-    assert_eq!(
-        configured_env_var(&ro_ws_cmd, "CARGO_TARGET_DIR"),
-        Some(Some(project.path().join("target").into_os_string())),
-        "expected unset CARGO_TARGET_DIR in read-only Cargo workspace to pin writable_root/target"
-    );
-
-    // 8. Cargo.toml only in an unmounted ancestor must not trigger workspace detection.
-    let unmounted_parent = tempfile::tempdir().unwrap();
-    std::fs::write(unmounted_parent.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-    let mounted_child = unmounted_parent.path().join("plain-subdir");
-    std::fs::create_dir_all(&mounted_child).unwrap();
-    let narrow_sandbox = Sandbox::from_spec(SandboxSpec {
-        host_mounts: Vec::new(),
-        readable_roots: vec![mounted_child.clone()],
-        writable_roots: vec![mounted_child.clone()],
-        read_denylist: Vec::new(),
-        network: super::super::NetworkPosture::Deny,
-    });
-    let mut narrow_cmd = tokio::process::Command::new("cargo");
-    narrow_sandbox.sanitize_cargo_target_dir_with_env(
-        &mut narrow_cmd,
-        &mounted_child,
-        SandboxBackendKind::Seatbelt,
-        None,
-    );
-    assert_eq!(
-        configured_env_var(&narrow_cmd, "CARGO_TARGET_DIR"),
-        None,
-        "ancestor Cargo.toml outside mounted roots must not trigger pinning"
-    );
-
-    // 9. Unsandboxed HostAccountTrusted or HostMountPathGuard -> preserved untouched.
+    // Unsandboxed HostAccountTrusted or HostMountPathGuard -> preserved untouched.
     let mut no_sb_cmd = tokio::process::Command::new("cargo");
     sandbox.sanitize_cargo_target_dir_with_env(
         &mut no_sb_cmd,
@@ -491,4 +349,166 @@ fn macos_xdg_config_home_redirects_away_from_denied_library_without_weakening_gu
         Some(&home),
     );
     assert_eq!(configured_env_var(&trusted_cmd, "XDG_CONFIG_HOME"), None);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_cargo_member_uses_workspace_target_and_respects_tool_selection() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let member = root.join("crates/member");
+    std::fs::create_dir_all(member.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['crates/member']\nresolver='3'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        member.join("src/lib.rs"),
+        "#[test] fn checked() { assert_eq!(2 + 2, 4); }",
+    )
+    .unwrap();
+    let sandbox = Sandbox::with_backend(root.clone(), SandboxBackendKind::Seatbelt);
+    let cargo = Path::new(env!("CARGO"));
+    let cargo_cmd = |action: &str| {
+        let mut command = sandbox
+            .build_confined_program_command(
+                cargo,
+                &[
+                    action.into(),
+                    "--offline".into(),
+                    "--message-format=json".into(),
+                ],
+                &member,
+                false,
+            )
+            .unwrap();
+        command
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", cargo.parent().unwrap().display()),
+            )
+            .env("HOME", &root)
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER");
+        command
+    };
+    let assert_artifact = |output: &std::process::Output, target: &Path| {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.lines().any(|line| {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+                    return false;
+                };
+                message["reason"] == "compiler-artifact"
+                    && message["filenames"][0].as_str().is_some_and(|name| {
+                        Path::new(name).starts_with(target) && Path::new(name).is_file()
+                    })
+            }),
+            "{stdout}"
+        );
+    };
+    for action in ["check", "test"] {
+        let output = cargo_cmd(action).output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if action == "test" {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+        assert_artifact(&output, &root.join("target"));
+        assert!(!member.join("target").exists());
+    }
+    let custom = root.join("authorized-output");
+    let mut command = cargo_cmd("check");
+    command.env("CARGO_TARGET_DIR", &custom);
+    sandbox.sanitize_cargo_target_dir_with_env(
+        &mut command,
+        &member,
+        SandboxBackendKind::Seatbelt,
+        Some(custom.as_os_str()),
+    );
+    let output = command.output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_artifact(&output, &custom);
+
+    // An explicitly selected missing wrapper must fail, never fall back to rustc.
+    let absent = cargo_cmd("check")
+        .env("RUSTC_WRAPPER", root.join("missing/sccache"))
+        .output()
+        .await
+        .unwrap();
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("sccache"));
+    let readonly = Sandbox::from_spec_with_backend(
+        SandboxSpec {
+            host_mounts: Vec::new(),
+            readable_roots: vec![root.clone()],
+            writable_roots: vec![],
+            read_denylist: Vec::new(),
+            network: super::super::NetworkPosture::Deny,
+        },
+        SandboxBackendKind::Seatbelt,
+    );
+    assert!(
+        readonly
+            .exec("cargo check --offline", &member)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("outside host_mount")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires explicit ALAN_TEST_PNPM and ALAN_TEST_SCCACHE tool paths"]
+async fn seatbelt_selected_helpers_use_explicit_offline_inputs() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let sandbox = Sandbox::with_backend(root.clone(), SandboxBackendKind::Seatbelt);
+    let store = root.join("store");
+    for (name, args) in [
+        (
+            "ALAN_TEST_PNPM",
+            vec![
+                "store".into(),
+                "path".into(),
+                "--store-dir".into(),
+                store.display().to_string(),
+            ],
+        ),
+        ("ALAN_TEST_SCCACHE", vec!["--version".into()]),
+    ] {
+        let tool = std::env::var_os(name).expect("qualification requires both tools");
+        let output = sandbox
+            .build_confined_program_command(Path::new(&tool), &args, &root, false)
+            .unwrap()
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result = String::from_utf8(output.stdout).unwrap();
+        if name == "ALAN_TEST_PNPM" {
+            assert!(Path::new(result.trim()).starts_with(&store), "{result}");
+        } else {
+            assert!(result.contains("sccache"), "{result}");
+        }
+        eprintln!("{name} {}", result.trim());
+    }
 }

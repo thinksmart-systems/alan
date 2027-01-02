@@ -113,7 +113,17 @@ pub(super) fn cargo_subcommand<'a>(tokens: &'a [&'a str]) -> Option<&'a str> {
             index += 1;
             continue;
         }
-        if matches!(token, "-C" | "--manifest-path" | "-p" | "--package") {
+        if matches!(
+            token,
+            "-C" | "-c"
+                | "--manifest-path"
+                | "-p"
+                | "--package"
+                | "--color"
+                | "--config"
+                | "-Z"
+                | "-z"
+        ) {
             index += 2;
             continue;
         }
@@ -126,32 +136,47 @@ pub(super) fn cargo_subcommand<'a>(tokens: &'a [&'a str]) -> Option<&'a str> {
     None
 }
 
-fn package_manager_local_script(tokens: &[&str]) -> bool {
-    let head = command_basename(tokens[0]);
+pub(super) fn package_command<'a>(tokens: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let head = command_basename(tokens.first().copied()?);
     if !matches!(head, "npm" | "pnpm" | "yarn" | "bun") {
-        return false;
+        return None;
     }
     let mut index = 1;
     while let Some(token) = tokens.get(index).copied() {
-        if matches!(token, "-C" | "--dir" | "--filter" | "--prefix" | "--cwd") {
+        // A version/help query with trailing words is ambiguous. Never
+        // reinterpret those words as a request for network authority.
+        if matches!(token, "-v" | "--version" | "-h" | "--help" | "--") {
+            return None;
+        }
+        if matches!(
+            token,
+            "-C" | "-c"
+                | "--dir"
+                | "--filter"
+                | "--prefix"
+                | "--cwd"
+                | "--store-dir"
+                | "--registry"
+        ) {
             index += 2;
-            continue;
-        }
-        if token.starts_with('-') {
+        } else if token.starts_with('-') {
             index += 1;
-            continue;
+        } else {
+            return Some(&tokens[index..]);
         }
-        if matches!(token, "test" | "check" | "build" | "lint" | "dev") {
-            return true;
-        }
-        if token == "run" {
-            return tokens.get(index + 1).copied().is_some_and(|script| {
-                matches!(script, "test" | "check" | "build" | "lint" | "dev")
-            });
-        }
-        return false;
     }
-    false
+    None
+}
+
+fn package_manager_local_script(tokens: &[&str]) -> bool {
+    let Some(args) = package_command(tokens) else {
+        return false;
+    };
+    let script = args.strip_prefix(&["run"]).unwrap_or(args);
+    matches!(
+        script.first().copied(),
+        Some("test" | "check" | "build" | "lint" | "dev")
+    )
 }
 
 fn python_module_command<'a>(tokens: &'a [&'a str]) -> Option<&'a str> {
