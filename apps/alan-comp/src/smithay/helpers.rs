@@ -396,30 +396,31 @@ impl SmithayCompState {
         toplevels: &[(WlSurface, WindowRect, Option<String>)],
     ) {
         for (parent_surface, parent_rect, owner_output) in toplevels {
-            let parent_geom_loc = with_states(parent_surface, |states| {
-                states
-                    .cached_state
-                    .get::<SurfaceCachedState>()
-                    .current()
-                    .geometry
-                    .map(|g| g.loc)
-                    .unwrap_or_default()
-            });
+            let (base_x, base_y) = match self.tile_geometry_for_surface(parent_surface) {
+                Some(tile) => (tile.screen_x, tile.screen_y),
+                None => {
+                    let parent_geom_loc = with_states(parent_surface, |states| {
+                        states
+                            .cached_state
+                            .get::<SurfaceCachedState>()
+                            .current()
+                            .geometry
+                            .map(|g| g.loc)
+                            .unwrap_or_default()
+                    });
+                    (
+                        parent_rect.x.saturating_add(parent_geom_loc.x),
+                        parent_rect.y.saturating_add(parent_geom_loc.y),
+                    )
+                }
+            };
             for (popup, rel_loc) in PopupManager::popups_for_surface(parent_surface) {
                 let geom = popup.geometry();
                 out.push((
                     popup.wl_surface().clone(),
                     WindowRect {
-                        x: parent_rect
-                            .x
-                            .saturating_add(parent_geom_loc.x)
-                            .saturating_add(rel_loc.x)
-                            .saturating_sub(geom.loc.x),
-                        y: parent_rect
-                            .y
-                            .saturating_add(parent_geom_loc.y)
-                            .saturating_add(rel_loc.y)
-                            .saturating_sub(geom.loc.y),
+                        x: base_x.saturating_add(rel_loc.x).saturating_sub(geom.loc.x),
+                        y: base_y.saturating_add(rel_loc.y).saturating_sub(geom.loc.y),
                         width: geom.size.w.max(1) as u32,
                         height: geom.size.h.max(1) as u32,
                     },

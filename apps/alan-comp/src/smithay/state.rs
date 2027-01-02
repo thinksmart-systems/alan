@@ -45,7 +45,7 @@ use smithay::wayland::shell::wlr_layer::{
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
-use smithay::wayland::text_input::TextInputManagerState;
+use smithay::wayland::text_input::{TextInputManagerState, TextInputSeat};
 use tokio::runtime::Handle;
 
 use crate::command::{CompositorCommand, CompositorCommandReceiver};
@@ -53,9 +53,9 @@ use crate::config::{InputConfig, lookup_builtin_keybinding};
 use crate::layout::{OutputConfig, WindowInput};
 use crate::smithay::helpers::{
     clamp_point_to_output_rects, hit_test_surface_tree, key_combo_from_smithay,
-    read_toplevel_identity, resolve_layer_axis, send_frames_surface_tree, surface_has_buffer,
-    vt_switch_target,
+    read_toplevel_identity, resolve_layer_axis, surface_has_buffer, vt_switch_target,
 };
+use crate::smithay::surface_bridge::SurfaceBridgeState;
 use crate::state::AlanCompBackend;
 
 /// Per-client Wayland state attached when inserting an accepted Unix stream.
@@ -141,9 +141,11 @@ pub struct SmithayCompState {
     /// Tracked `wlr-layer-shell-v1` surfaces with their assigned layer ordering.
     pub layer_surfaces: Vec<TrackedLayerSurface>,
     /// Last configured `(width, height, activated)` per window ID to avoid redundant configures.
-    last_configured: HashMap<String, (u32, u32, bool)>,
+    pub(crate) last_configured: HashMap<String, (u32, u32, bool)>,
     /// Last observed `/mnt/sys/win` generation counter.
-    last_win_gen: u64,
+    pub(crate) last_win_gen: u64,
+    /// Texture-in-Tile `SCM_RIGHTS` surface bridge session and per-window state.
+    pub(crate) surface_bridge: SurfaceBridgeState,
     /// Monotonic window ID counter (`w-1`, `w-2`, ...).
     next_window_serial: u64,
     /// Current pointer location in logical coordinates.
@@ -233,6 +235,7 @@ impl SmithayCompState {
             layer_surfaces: Vec::new(),
             last_configured: HashMap::new(),
             last_win_gen: 0,
+            surface_bridge: SurfaceBridgeState::default(),
             next_window_serial: 1,
             pointer_location: (0.0, 0.0).into(),
             cursor_status: CursorImageStatus::default_named(),
@@ -462,6 +465,10 @@ impl SmithayCompState {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, target_surface.clone(), serial);
         }
+        let text_input = self.seat.text_input();
+        text_input.leave();
+        text_input.set_focus(target_surface.clone());
+        text_input.enter();
         let target_client = target_surface
             .as_ref()
             .and_then(|surf| self.display_handle.get_client(surf.id()).ok());
@@ -516,13 +523,17 @@ impl SmithayCompState {
 
         let geometries = self.runtime.block_on(self.backend.window_geometries());
         for (window_id, rect, focused) in geometries {
-            let desired = (rect.width, rect.height, focused);
+            let (target_w, target_h) = match self.surface_bridge.tile_geometry(&window_id) {
+                Some(tile) => (tile.width, tile.height),
+                None => (rect.width, rect.height),
+            };
+            let desired = (target_w, target_h, focused);
             if self.last_configured.get(&window_id) == Some(&desired) {
                 continue;
             }
             if let Some(toplevel) = self.mapped_toplevels.get(&window_id) {
                 toplevel.with_pending_state(|st| {
-                    st.size = Some(Size::from((rect.width as i32, rect.height as i32)));
+                    st.size = Some(Size::from((target_w as i32, target_h as i32)));
                     if focused {
                         st.states.set(xdg_toplevel::State::Activated);
                     } else {
@@ -589,45 +600,6 @@ impl SmithayCompState {
     pub fn record_physical_activity(&mut self) {
         self.idle_notifier_state.notify_activity(&self.seat);
         self.runtime.block_on(self.backend.record_physical_input());
-    }
-
-    /// Send Wayland frame-done callbacks to all mapped toplevel, layer, and popup surfaces.
-    pub fn send_frame_callbacks(&self) {
-        let time = self.elapsed_ms();
-        for toplevel in self.mapped_toplevels.values() {
-            let parent = toplevel.wl_surface();
-            send_frames_surface_tree(parent, time);
-            for (popup, _) in PopupManager::popups_for_surface(parent) {
-                send_frames_surface_tree(popup.wl_surface(), time);
-            }
-        }
-        for layer in &self.layer_surfaces {
-            let parent = layer.surface.wl_surface();
-            send_frames_surface_tree(parent, time);
-            for (popup, _) in PopupManager::popups_for_surface(parent) {
-                send_frames_surface_tree(popup.wl_surface(), time);
-            }
-        }
-        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
-            send_frames_surface_tree(cursor_surface, time);
-        }
-    }
-
-    /// Send Wayland frame-done callbacks only for mapped surfaces belonging to `output_name`
-    /// (plus global layer/cursor surfaces), paced by that output's vblank/render completion.
-    pub fn send_frame_callbacks_for_output(&self, output_name: &str) {
-        let time = self.elapsed_ms();
-        for (surface, _, owner_output) in self.stacked_render_targets() {
-            if owner_output
-                .as_deref()
-                .is_none_or(|owner| owner == output_name)
-            {
-                send_frames_surface_tree(&surface, time);
-            }
-        }
-        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
-            send_frames_surface_tree(cursor_surface, time);
-        }
     }
 
     /// Return mapped `wlr-layer-shell-v1` `(WlSurface, WindowRect, Layer)` tuples.
@@ -904,6 +876,7 @@ impl SmithayCompState {
             ) {
                 tracing::debug!(window_id, %code, "failed to update window identity on commit");
             }
+            self.on_toplevel_surface_commit_bridge(&window_id, surface);
             return;
         }
 
@@ -949,6 +922,7 @@ impl SmithayCompState {
                 } else {
                     self.apply_focus_window(&window_id);
                 }
+                self.on_toplevel_surface_commit_bridge(&window_id, surface);
             }
             Err(code) => {
                 tracing::warn!(window_id, %code, "failed to register Wayland toplevel in AlanCompBackend");
@@ -962,6 +936,7 @@ impl SmithayCompState {
             self.surface_to_window.remove(&toplevel.wl_surface().id());
         }
         self.last_configured.remove(window_id);
+        self.on_toplevel_unmapped_bridge(window_id);
         if let Err(code) = self.runtime.block_on(self.backend.remove_window(window_id)) {
             tracing::debug!(window_id, %code, "window already removed from AlanCompBackend");
         }

@@ -30,7 +30,7 @@ use crate::layout::OutputConfig;
 use crate::smithay::state::{ClientState, SmithayCompState};
 use crate::smithay::{
     SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
-    start_sysfs_service,
+    start_surface_bridge, start_sysfs_service,
 };
 use crate::state::{
     DEFAULT_HEADLESS_HEIGHT, DEFAULT_HEADLESS_OUTPUT, DEFAULT_HEADLESS_REFRESH_MHZ,
@@ -112,6 +112,8 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         .create_buffer(Fourcc::Argb8888, (target_size.w, target_size.h).into())
         .context("allocate Pixman offscreen image")?;
 
+    let mut bridge = start_surface_bridge(&opts, &runtime, loop_signal.clone())?;
+
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
     let signal_loop = loop_signal.clone();
@@ -142,6 +144,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .dispatch_clients(&mut state)
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
+            state.drain_surface_bridge(&mut bridge);
             state.pending_dpms_changes.clear();
             for (output_name, width, height, _refresh_mhz) in
                 std::mem::take(&mut state.pending_mode_changes)
@@ -182,6 +185,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     })();
 
     tracing::info!("shutting down alan-comp headless Wayland compositor");
+    bridge.shutdown(&runtime);
     shutdown_sysfs_service(&runtime, watcher_task, service);
     result
 }

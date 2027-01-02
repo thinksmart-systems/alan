@@ -52,7 +52,7 @@ use crate::smithay::helpers::{
 use crate::smithay::state::{ClientState, SmithayCompState};
 use crate::smithay::{
     SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
-    start_sysfs_service,
+    start_surface_bridge, start_sysfs_service,
 };
 
 type GbmDrmOutputManager = DrmOutputManager<
@@ -253,6 +253,8 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         })
         .map_err(|err| anyhow::anyhow!("register DRM notifier source: {err}"))?;
 
+    let mut bridge = start_surface_bridge(&opts, &runtime, loop_signal.clone())?;
+
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
     let signal_loop = loop_signal.clone();
@@ -324,6 +326,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .dispatch_clients(&mut state)
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
+            state.drain_surface_bridge(&mut bridge);
             apply_pending_dpms_changes(&mut gpu, &mut state);
             apply_pending_mode_changes(&mut gpu, &mut state);
             apply_pending_brightness_changes(&gpu, &mut state);
@@ -342,6 +345,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     })();
 
     tracing::info!("shutting down alan-comp DRM/KMS Wayland compositor");
+    bridge.shutdown(&runtime);
     shutdown_sysfs_service(&runtime, watcher_task, service);
     result
 }

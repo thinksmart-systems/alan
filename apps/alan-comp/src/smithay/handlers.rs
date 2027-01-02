@@ -14,7 +14,8 @@ use alan_sysfs::{DisplayOutputMeta, SysCompositorBackend};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{
-    PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, find_popup_root_surface,
+    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
+    find_popup_root_surface,
 };
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -55,7 +56,8 @@ use smithay::{
 };
 
 use crate::smithay::helpers::{
-    clipboard_mimes_indicate_sensitive, read_toplevel_identity, write_fd_with_timeout,
+    clipboard_mimes_indicate_sensitive, read_toplevel_identity, send_frames_surface_tree,
+    write_fd_with_timeout,
 };
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
@@ -86,6 +88,7 @@ impl CompositorHandler for SmithayCompState {
         self.sync_layer_exclusive_zones();
         self.configure_layer_surface_if_needed(surface);
         self.register_or_update_toplevel_on_commit(surface);
+        self.sync_popup_anchors_to_bridge();
         self.reconcile_layer_keyboard_focus();
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
@@ -135,6 +138,7 @@ impl XdgShellHandler for SmithayCompState {
             tracing::debug!(error = ?err, "failed to track xdg_popup");
         }
         let _ = surface.send_configure();
+        self.sync_popup_anchors_to_bridge();
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
@@ -182,14 +186,17 @@ impl XdgShellHandler for SmithayCompState {
             st.positioner = positioner;
         });
         surface.send_repositioned(token);
+        self.sync_popup_anchors_to_bridge();
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
         self.sync_toplevel_identity(&surface);
+        self.on_toplevel_identity_changed_bridge(&surface);
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         self.sync_toplevel_identity(&surface);
+        self.on_toplevel_identity_changed_bridge(&surface);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -202,6 +209,7 @@ impl XdgShellHandler for SmithayCompState {
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
         self.popups.cleanup();
+        self.sync_popup_anchors_to_bridge();
     }
 }
 
@@ -388,18 +396,25 @@ impl SmithayCompState {
         let stacked = self.stacked_render_targets();
         let parent_target = stacked.iter().find(|(surf, _, _)| surf == &parent);
         let (parent_x, parent_y, owner_output) = match parent_target {
-            Some((_, rect, owner)) => (rect.x, rect.y, owner.as_deref()),
+            Some((_, rect, owner)) => match self.tile_geometry_for_surface(&parent) {
+                Some(tile) => (tile.screen_x, tile.screen_y, owner.as_deref()),
+                None => (rect.x, rect.y, owner.as_deref()),
+            },
             None => return positioner.get_geometry(),
         };
-        let parent_geom_loc = with_states(&parent, |states| {
-            states
-                .cached_state
-                .get::<SurfaceCachedState>()
-                .current()
-                .geometry
-                .map(|g| g.loc)
-                .unwrap_or_default()
-        });
+        let parent_geom_loc = if self.tile_geometry_for_surface(&parent).is_some() {
+            smithay::utils::Point::from((0, 0))
+        } else {
+            with_states(&parent, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceCachedState>()
+                    .current()
+                    .geometry
+                    .map(|g| g.loc)
+                    .unwrap_or_default()
+            })
+        };
         let parent_origin_x = parent_x.saturating_add(parent_geom_loc.x);
         let parent_origin_y = parent_y.saturating_add(parent_geom_loc.y);
         let output = owner_output
@@ -437,6 +452,45 @@ impl SmithayCompState {
             self.backend
                 .update_window_identity(&window_id, app_id, title),
         );
+    }
+
+    /// Send Wayland frame-done callbacks to all mapped toplevel, layer, and popup surfaces.
+    pub fn send_frame_callbacks(&self) {
+        let time = self.elapsed_ms();
+        for toplevel in self.mapped_toplevels.values() {
+            let parent = toplevel.wl_surface();
+            send_frames_surface_tree(parent, time);
+            for (popup, _) in PopupManager::popups_for_surface(parent) {
+                send_frames_surface_tree(popup.wl_surface(), time);
+            }
+        }
+        for layer in &self.layer_surfaces {
+            let parent = layer.surface.wl_surface();
+            send_frames_surface_tree(parent, time);
+            for (popup, _) in PopupManager::popups_for_surface(parent) {
+                send_frames_surface_tree(popup.wl_surface(), time);
+            }
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            send_frames_surface_tree(cursor_surface, time);
+        }
+    }
+
+    /// Send Wayland frame-done callbacks only for mapped surfaces belonging to `output_name`
+    /// (plus global layer/cursor surfaces), paced by that output's vblank/render completion.
+    pub fn send_frame_callbacks_for_output(&self, output_name: &str) {
+        let time = self.elapsed_ms();
+        for (surface, _, owner_output) in self.stacked_render_targets() {
+            if owner_output
+                .as_deref()
+                .is_none_or(|owner| owner == output_name)
+            {
+                send_frames_surface_tree(&surface, time);
+            }
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            send_frames_surface_tree(cursor_surface, time);
+        }
     }
 
     /// Recompute non-overlapping horizontal `logical_x` origins across all connected outputs in
