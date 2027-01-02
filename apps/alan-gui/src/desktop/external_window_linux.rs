@@ -100,7 +100,13 @@ impl ExternalWindowNativeComponent {
             let target_wid = incoming_wid.to_string();
             let pic_ref = weak_pic.clone();
             let banner_ref = weak_banner.clone();
+            let wid_in_main = Arc::clone(&wid_for_hook);
             glib::MainContext::default().invoke(move || {
+                // Re-verify `window_id` on the GTK main thread in case `set_prop("windowId", ...)`
+                // rebound this widget while the invoke callback was queued.
+                if wid_in_main.get().as_deref() != Some(target_wid.as_str()) {
+                    return;
+                }
                 if let (Some(pic), Some(banner)) = (pic_ref.upgrade(), banner_ref.upgrade())
                     && let Some(frame) = hub().take_pending_frame(&target_wid)
                 {

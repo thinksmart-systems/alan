@@ -263,9 +263,19 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
     let redacted = hub.take_pending_frame("w-1").expect("redacted frame");
     assert!(redacted.fds.is_empty());
 
-    // 5. Disconnect server1 + listener1, bind listener2, and verify clean auto-reconnect.
+    // 5. Disconnect server1 + listener1: stale windows clear immediately; bind listener2 and
+    // verify clean auto-reconnect re-attaches re-exported windows and handles WindowRemoved.
     drop(server1);
     drop(listener1);
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.is_connected() || hub.window_entry("w-1").is_some() {
+        assert!(
+            tokio::time::Instant::now() < clear_deadline,
+            "disconnect must clear stale window entries"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
+
     let listener2 = SurfaceBridgeListener::bind(&sock_dir).expect("bind listener 2");
     let (server2, _) = tokio::time::timeout(Duration::from_secs(3), listener2.accept())
         .await
@@ -285,6 +295,35 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
         )
         .await
         .expect("send hello_ack 2");
+    // Compositor re-exports surviving window w-1 on reconnect.
+    server2
+        .send_compositor_message(
+            &CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+                window_id: "w-1".to_string(),
+                seq: 3,
+                width: 2,
+                height: 2,
+                scale: 1.0,
+                format: SurfacePixelFormat::Argb8888,
+                buffer: SurfaceBufferKind::Shm {
+                    stride: 8,
+                    offset: 0,
+                    size: 16,
+                },
+                privacy_redacted: false,
+            }),
+            &[backing.as_fd()],
+        )
+        .await
+        .expect("re-export w-1 on reconnect");
+    let reattach_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.window_entry("w-1").is_none() {
+        assert!(
+            tokio::time::Instant::now() < reattach_deadline,
+            "timed out waiting for w-1 re-attachment on reconnect"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
     server2
         .send_compositor_message(
             &CompositorToShellMessage::WindowRemoved {
@@ -300,7 +339,7 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
             tokio::time::Instant::now() < deadline2,
             "timed out waiting for w-1 removal"
         );
-        let _ = tokio::time::timeout(Duration::from_millis(100), sync_rx.changed()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
     }
 
     let _ = shutdown_tx.send(true);

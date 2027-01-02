@@ -309,8 +309,12 @@ impl ExternalWindowHub {
         {
             let mut st = self.lock_state();
             st.connected = false;
+            st.compositor = None;
             st.outbound_tx = None;
+            st.windows.clear();
+            st.popups.clear();
             st.pending_frames.clear();
+            st.frame_versions.clear();
         }
         self.bump_sync();
     }
@@ -477,55 +481,67 @@ impl ExternalWindowClient {
             mpsc::channel::<ShellToCompositorMessage>(OUTBOUND_QUEUE_CAPACITY);
         hub.set_connected(compositor, outbound_tx);
 
-        let result = loop {
-            tokio::select! {
-                biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break Ok(());
-                    }
-                }
-                inbound = stream.recv_compositor_message() => {
-                    match inbound {
-                        Ok((msg, fds)) => {
-                            let new_wid = match &msg {
-                                CompositorToShellMessage::FrameReady(desc)
-                                    if hub.window_entry(&desc.window_id).is_none() =>
-                                {
-                                    Some(desc.window_id.clone())
-                                }
-                                _ => None,
-                            };
-                            hub.handle_compositor_message(msg, fds);
-                            if let Some(wid) = new_wid
-                                && let Some(win_sock) = bridge_path
-                                    .parent()
-                                    .map(|dir| dir.join(SysDomain::Win.socket_filename()))
-                                    .filter(|p| p.exists())
+        // Run inbound receive and outbound send as two independent full-duplex loops sharing
+        // `Arc<SurfaceBridgeStream>` so outbound commands never cancel an in-flight mid-frame
+        // `recv_compositor_message()` (which would poison the receive direction fail-closed).
+        let stream = Arc::new(stream);
+        let inbound_stream = Arc::clone(&stream);
+        let inbound_hub = Arc::clone(&hub);
+        let inbound_bridge_path = bridge_path.to_path_buf();
+        let inbound_loop = async move {
+            loop {
+                match inbound_stream.recv_compositor_message().await {
+                    Ok((msg, fds)) => {
+                        let new_wid = match &msg {
+                            CompositorToShellMessage::FrameReady(desc)
+                                if inbound_hub.window_entry(&desc.window_id).is_none() =>
                             {
-                                let hub_clone = Arc::clone(&hub);
-                                tokio::spawn(async move {
-                                    if let Some(meta) = fetch_sys_win_meta(&win_sock, &wid).await {
-                                        hub_clone.apply_window_metadata(&[meta]);
-                                    }
-                                });
+                                Some(desc.window_id.clone())
                             }
+                            _ => None,
+                        };
+                        inbound_hub.handle_compositor_message(msg, fds);
+                        if let Some(wid) = new_wid
+                            && let Some(win_sock) = inbound_bridge_path
+                                .parent()
+                                .map(|dir| dir.join(SysDomain::Win.socket_filename()))
+                                .filter(|p| p.exists())
+                        {
+                            let hub_clone = Arc::clone(&inbound_hub);
+                            tokio::spawn(async move {
+                                if let Some(meta) = fetch_sys_win_meta(&win_sock, &wid).await {
+                                    hub_clone.apply_window_metadata(&[meta]);
+                                }
+                            });
                         }
-                        Err(SurfaceBridgeError::Closed) => break Ok(()),
-                        Err(err) => break Err(err),
                     }
-                }
-                outbound = outbound_rx.recv() => {
-                    match outbound {
-                        Some(msg) => {
-                            if let Err(err) = stream.send_shell_message(&msg).await {
-                                break Err(err);
-                            }
-                        }
-                        None => break Ok(()),
-                    }
+                    Err(SurfaceBridgeError::Closed) => return Ok(()),
+                    Err(err) => return Err(err),
                 }
             }
+        };
+
+        let outbound_stream = Arc::clone(&stream);
+        let outbound_loop = async move {
+            while let Some(msg) = outbound_rx.recv().await {
+                outbound_stream.send_shell_message(&msg).await?;
+            }
+            Ok(())
+        };
+
+        let shutdown_wait = async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        let result = tokio::select! {
+            biased;
+            () = shutdown_wait => Ok(()),
+            res = inbound_loop => res,
+            res = outbound_loop => res,
         };
 
         hub.set_disconnected();
