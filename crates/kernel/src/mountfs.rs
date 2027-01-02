@@ -95,6 +95,39 @@ struct State {
     fids: HashMap<Fid, Entry>,
 }
 
+impl State {
+    // Taking the table cancels pending bindings before any backing await.
+    fn take_backings(&mut self) -> Vec<(Backing, Option<LeaseGuard>)> {
+        std::mem::take(&mut self.fids)
+            .into_values()
+            .filter_map(|entry| Some((entry.backing?, entry.lease)))
+            .collect()
+    }
+
+    async fn discard(backings: Vec<(Backing, Option<LeaseGuard>)>) {
+        for (backing, _lease) in backings {
+            let fid = backing.backing_fid;
+            let _ = backing.resolved.call(Request::Discard { fid }).await;
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A dropped view must release kernel leases synchronously. Backing
+        // servers can outlive the view and still own staged documents.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mut backings = self.take_backings();
+            for (_, lease) in &mut backings {
+                *lease = None;
+            }
+            if !backings.is_empty() {
+                runtime.spawn(Self::discard(backings));
+            }
+        }
+    }
+}
+
 /// The namespace-as-`FileServer`.
 pub struct MountFs {
     ns: LiveNamespace,
@@ -290,19 +323,11 @@ impl MountFs {
 
     /// Tear down this entire view without committing staged documents.
     pub async fn discard_all(&self) {
-        let backings = {
-            let mut state = self.state.lock().await;
-            std::mem::take(&mut state.fids)
-                .into_values()
-                .filter_map(|entry| {
-                    entry
-                        .backing
-                        .map(|backing| (backing.resolved, backing.backing_fid, entry.lease))
-                })
-                .collect::<Vec<_>>()
-        };
-        for (resolved, fid, _lease) in backings {
-            let _ = resolved.call(Request::Discard { fid }).await;
+        let backings = self.state.lock().await.take_backings();
+        // Once detached, the task owns the leases and finishes even if
+        // the caller stops waiting halfway through teardown.
+        if !backings.is_empty() {
+            let _ = tokio::spawn(State::discard(backings)).await;
         }
     }
 
