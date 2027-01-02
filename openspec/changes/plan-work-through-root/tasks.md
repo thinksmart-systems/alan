@@ -6,7 +6,7 @@ remaining gaps for each implemented slice before marking it complete.
 ## P9 · One goal
 
 - [x] 9.1 Freeze the labeled corpus and thresholds in [qualification](design.md#qualification-and-rollback). Run the current rules offline and report the baseline, including refusals and incorrect proposals. Evidence: [p9-freeze.v1.json](p9-freeze.v1.json), [p9-corpus.v1.json](p9-corpus.v1.json), [p9-thresholds.v1.json](p9-thresholds.v1.json), and [p9-baseline.md](p9-baseline.md) (`16/52` positive single-goal accuracy, `5` wrong proposals, `33` missed dispatches, `1` unnecessary clarification, `0` side effects); candidate comparison and runtime wiring remain in 9.2–9.4.
-- [ ] 9.2 Compare bounded candidate proposals in shadow mode. Prove no effects and preserve exact addresses, manual control, attachments, explicit overrides and steering. Review qualification before enabling any new route.
+- [x] 9.2 Compare bounded candidate proposals in shadow mode. Prove no effects and preserve exact addresses, manual control, attachments, explicit overrides and steering. Review qualification before enabling any new route. Evidence: [p9-shadow-qualification.md](p9-shadow-qualification.md) (`52/52` positive single-goal accuracy, `12/12` clarification recall, `0` misroutes, `0` authority violations, `0` shadow side effects); live autonomous dispatch remains disabled pending 9.3.
 - [ ] 9.3 Wire one approved goal to existing owner, checkpoint or fresh-project flows. Verify true read-only execution, stale review, grant revocation, duplicate delivery and cancellation.
 - [ ] 9.4 Qualify isolated writes, handoff and reclamation on real repositories with dirty files, aliased paths, contention, a changed destination, disk exhaustion and live users.
 

@@ -71,6 +71,10 @@ pub(crate) fn submit_composer_or_slash(store: Store, steer: bool) {
             store.dismiss_memory_brief(domain);
         }
     }
+    // Record a read-only shadow comparison before routing. Shadow evaluation
+    // never dispatches work, mutates projects, asks for grants, or alters the
+    // shipped P8 execution path.
+    let _ = crate::desktop::delegation::plan::observe_shadow(store, &draft, steer);
     if run_local_slash_command(store, &draft) {
         return;
     }
