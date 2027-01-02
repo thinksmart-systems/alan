@@ -74,7 +74,7 @@ pub struct Cli {
 /// Supported top-level subcommands.
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Inspect or explicitly adopt historical installation data
+    /// Inspect or adopt historical installation data
     LegacyState {
         #[command(subcommand)]
         action: LegacyStateAction,
@@ -130,7 +130,7 @@ pub enum Commands {
     },
     /// Display the Alan card and Standard Namespace overview
     About,
-    /// Run fast, read-only local diagnostics for stores, sandbox, and connections
+    /// Run read-only local diagnostics for stores, sandbox, and connections
     Doctor(doctor::DoctorArgs),
     /// Read alan9 UNIX manual pages (/man)
     Man {
@@ -141,7 +141,7 @@ pub enum Commands {
     Q(q::QArgs),
     /// Inspect, search, edit, and revert domain-scoped Memory Stores
     Memory(memory::MemoryArgs),
-    /// Manage explicit project bindings, workstream ledger status, and workflow inbox
+    /// Manage project bindings, workstream ledger, and workflow inbox
     Project(project::ProjectArgs),
     /// Create, inspect, revise or check a saved project goal
     Goal(goal::Args),
@@ -151,19 +151,19 @@ pub enum Commands {
     Update(update::UpdateArgs),
     /// Reset Alan connections, settings, or factory state
     Reset(reset::ResetArgs),
-    /// Attach a non-owning client TUI to a live Alan instance
+    /// Attach a client TUI to a live Alan instance
     Attach(attach::AttachArgs),
     /// Manage remote pairing, peers, and revocation
     Remote(remote::RemoteArgs),
     /// Local VM workstation
     Workstation(workstation::WorkstationArgs),
-    /// Execute file-native `aP` namespace operations on a live Alan instance
+    /// Run file-native `aP` namespace ops on a live Alan instance
     Ns(ns::NsArgs),
-    /// Inspect `codemode` evaluation manifests, capture sanitized examples, and diff revisions offline
+    /// Inspect, capture, replay, and diff `codemode` runs
     Codemode(codemode::CodemodeArgs),
-    /// Run the strict LF-only JSONL external control protocol over stdio
+    /// Run the LF-only JSONL external control protocol over stdio
     Rpc(rpc::RpcArgs),
-    /// Run the pure-Rust JSON-RPC 2.0 MCP server over stdio
+    /// Run the JSON-RPC 2.0 MCP server over stdio
     #[command(name = "mcp-serve")]
     McpServe(mcp_serve::McpServeArgs),
     /// Serve the reference GitHub aP file server over stdio
