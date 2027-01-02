@@ -633,12 +633,8 @@ async fn handle_list_processes(ctx: &RpcContext) -> Result<Value> {
 
 async fn handle_memory_recall(ctx: &RpcContext, payload: Value) -> Result<Value> {
     let params: MemoryRecallParams = serde_json::from_value(payload)?;
-    let query = params.query.trim();
-    ensure!(!query.is_empty(), "`query` must not be empty");
-    ensure!(
-        !query.contains(['/', '\n', '\r', '\0']),
-        "`query` must not contain `/`, CR, LF, or NUL"
-    );
+    let query =
+        alan_agent_protocol::memory_recall_query(&params.query).map_err(anyhow::Error::msg)?;
     let path = format!("/mnt/mem/recall/{query}");
     let bytes = ctx
         .shell

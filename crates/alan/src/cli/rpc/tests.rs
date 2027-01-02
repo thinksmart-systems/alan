@@ -791,10 +791,12 @@ async fn rpc_memory_recall_preserves_literal_non_ascii_and_spaces() {
     assert_eq!(ok["data"]["path"], "/mnt/mem/recall/项目 架构");
     assert_eq!(ok["data"]["result"]["hits"], json!(["项目 架构"]));
 
-    let bad = h
-        .req("mem-2", "memory_recall", json!({ "query": "a/b" }))
-        .await;
-    assert_eq!(bad["success"], false);
+    let invalid = ["a/b", " ", " . ", "..", "x\n", &"字".repeat(342)];
+    for (index, query) in invalid.iter().enumerate() {
+        let id = format!("bad-{index}");
+        let bad = h.req(&id, "memory_recall", json!({ "query": query })).await;
+        assert_eq!(bad["success"], false, "{bad}");
+    }
 
     h.finish().await;
     app.shutdown().await.unwrap();
