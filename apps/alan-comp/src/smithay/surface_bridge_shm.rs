@@ -67,12 +67,12 @@ pub(crate) const fn untransform_pixel(
         ),
         SurfaceTransform::Rotate270 => (raw_w.saturating_sub(1).saturating_sub(ty), tx),
         SurfaceTransform::Flipped => (raw_w.saturating_sub(1).saturating_sub(tx), ty),
-        SurfaceTransform::Flipped90 => (ty, tx),
-        SurfaceTransform::Flipped180 => (tx, raw_h.saturating_sub(1).saturating_sub(ty)),
-        SurfaceTransform::Flipped270 => (
+        SurfaceTransform::Flipped90 => (
             raw_w.saturating_sub(1).saturating_sub(ty),
             raw_h.saturating_sub(1).saturating_sub(tx),
         ),
+        SurfaceTransform::Flipped180 => (tx, raw_h.saturating_sub(1).saturating_sub(ty)),
+        SurfaceTransform::Flipped270 => (ty, tx),
     }
 }
 

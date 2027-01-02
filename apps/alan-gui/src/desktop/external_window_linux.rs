@@ -514,12 +514,12 @@ mod cropped_paintable {
                     (post_w * 0.5) as f32,
                     (post_h * 0.5) as f32,
                 ));
-                if transform.is_flipped() {
-                    gtk_snapshot.scale(-1.0, 1.0);
-                }
                 let angle = transform.clockwise_degrees();
                 if angle != 0.0 {
                     gtk_snapshot.rotate(angle);
+                }
+                if transform.is_flipped() {
+                    gtk_snapshot.scale(-1.0, 1.0);
                 }
                 gtk_snapshot.translate(&graphene::Point::new(
                     -(raw_w * 0.5) as f32,
