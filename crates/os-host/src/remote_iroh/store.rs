@@ -6,6 +6,7 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use alan_service_manager::PeerRole;
@@ -197,7 +198,24 @@ struct PeersFile {
 pub struct RemoteHostStore {
     root: PathBuf,
     // Coalesce concurrent reconnects without holding a filesystem lock over HTTP.
-    pub(super) wake_registration: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(super) wake_registration: Arc<tokio::sync::Mutex<()>>,
+    revoking: Arc<Mutex<Vec<String>>>,
+}
+
+// The local worker owns the first lease transition and its report. An early
+// exit returns any persisted removal to the periodic reconciler.
+pub(super) struct PeerRemoval {
+    pub(super) peer_id: String,
+    revoking: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for PeerRemoval {
+    fn drop(&mut self) {
+        let mut pending = self.revoking.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = pending.iter().position(|id| id == &self.peer_id) {
+            pending.swap_remove(index);
+        }
+    }
 }
 
 impl RemoteHostStore {
@@ -211,6 +229,7 @@ impl RemoteHostStore {
         Ok(Self {
             root,
             wake_registration: Default::default(),
+            revoking: Default::default(),
         })
     }
 
@@ -399,6 +418,14 @@ impl RemoteHostStore {
 
     /// Remove a peer by `peer_id` or unique `device_label`, returning the removed record.
     pub fn remove_peer(&self, selector: &str) -> Result<Option<PairedPeerRecord>> {
+        self.remove_peer_with(selector, std::convert::identity)
+    }
+
+    fn remove_peer_with<T>(
+        &self,
+        selector: &str,
+        claim: impl FnOnce(PairedPeerRecord) -> T,
+    ) -> Result<Option<T>> {
         let _lock = self.lock_store()?;
         let trimmed = selector.trim();
         if trimmed.is_empty() {
@@ -422,7 +449,8 @@ impl RemoteHostStore {
                 ),
             }
         };
-        let removed = file.peers.remove(&peer_id);
+        // Claim the exact resolved ID before publishing the changed allowlist.
+        let removed = file.peers.remove(&peer_id).map(claim);
         self.write_peers_file(&file)?;
         Ok(removed)
     }
@@ -452,6 +480,14 @@ impl RemoteHostStore {
         tokio::task::spawn_blocking(move || store.is_allowed(&peer_id))
             .await
             .context("join blocking is_allowed task")?
+    }
+
+    pub(super) fn removal_pending(&self, peer_id: &str) -> bool {
+        self.revoking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|id| id == peer_id)
     }
 
     /// Offload a batched allowlist check onto Tokio's blocking pool (single file read).
@@ -490,15 +526,23 @@ impl RemoteHostStore {
             .context("join blocking touch_peer task")?
     }
 
-    /// Offload [`Self::remove_peer`] onto Tokio's blocking pool.
-    pub(crate) async fn remove_peer_async(
-        &self,
-        selector: String,
-    ) -> Result<Option<PairedPeerRecord>> {
+    pub(super) async fn remove_peer_async(&self, selector: String) -> Result<Option<PeerRemoval>> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.remove_peer(&selector))
-            .await
-            .context("join blocking remove_peer task")?
+        tokio::task::spawn_blocking(move || {
+            store.remove_peer_with(&selector, |peer| {
+                let revoking = store.revoking.clone();
+                revoking
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(peer.peer_id.clone());
+                PeerRemoval {
+                    peer_id: peer.peer_id,
+                    revoking,
+                }
+            })
+        })
+        .await
+        .context("join blocking remove_peer task")?
     }
 
     /// Offload [`Self::owner_mobile_wake_peers`] onto Tokio's blocking pool.

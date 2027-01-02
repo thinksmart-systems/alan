@@ -216,22 +216,25 @@ impl IrohRemoteServer {
     /// Revoke a paired peer: remove from allowlist, drop active QUIC connections,
     /// and terminate its remote Process lineage immediately.
     pub async fn revoke_peer(&self, selector: &str) -> Result<Option<RevocationReport>> {
-        let removed = self.store.remove_peer_async(selector.to_string()).await?;
-        let peer_id = match removed {
-            Some(record) => record.peer_id,
-            None => {
-                // Even if already removed from allowlist, allow direct NodeId revocation
-                // to terminate any lingering session/connection.
-                if selector.trim().parse::<EndpointId>().is_ok() {
-                    selector.trim().to_string()
-                } else {
-                    return Ok(None);
-                }
-            }
-        };
-        let report = self.service.revoke_peer(&peer_id).await;
-        self.active.close_peer(&peer_id, b"peer revoked");
-        Ok(Some(report))
+        // The caller may stop polling or drop its future after the allowlist
+        // changes. One task drives the entire operation independently.
+        let selector = selector.trim().to_owned();
+        let store = self.store.clone();
+        let service = self.service.clone();
+        let active = self.active.clone();
+        tokio::spawn(async move {
+            let removed = store.remove_peer_async(selector.clone()).await?;
+            let peer_id = match &removed {
+                Some(record) => record.peer_id.as_str(),
+                // A direct NodeId can still have sessions after a prior removal.
+                None if selector.parse::<EndpointId>().is_ok() => selector.as_str(),
+                None => return Ok(None),
+            };
+            let report = service.revoke_peer(peer_id).await;
+            active.close_peer(peer_id, b"peer revoked");
+            Ok(Some(report))
+        })
+        .await?
     }
 
     /// Register a listener notified whenever a peer is revoked via any revocation path.
@@ -456,7 +459,11 @@ async fn reconcile_revoked_peers(
         return;
     };
     for peer_id in revoked_peers {
-        let _ = service.revoke_peer(&peer_id).await;
+        // Leave the first lease transition to a local worker, but always
+        // close connections as soon as the persisted removal is observed.
+        if !store.removal_pending(&peer_id) {
+            let _ = service.revoke_peer(&peer_id).await;
+        }
         active.close_peer(&peer_id, b"peer revoked");
     }
 }
