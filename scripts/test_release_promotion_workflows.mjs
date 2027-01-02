@@ -225,6 +225,11 @@ test('release-beta runs product E2E (or exact-SHA reuse) in parallel with builds
   assert.match(publishBlock, /needs:\s*\[release\]/);
   assert.match(publishBlock, /if:\s*\$\{\{\s*inputs\.should_publish\s*\}\}/);
   assert.match(publishBlock, /^    environment:\s*release\s*$/m);
+  assert.match(
+    publishBlock,
+    /GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/,
+    'publish job skips checkout and must set GH_REPO for all gh release commands',
+  );
 
   // promote-stable.yml keeps read-only dry-run promote outside `environment: release` and guards live publish.
   const promoteJobBlock = promote.match(/^  promote:\n([\s\S]*?)\n  publish:/m)?.[1];

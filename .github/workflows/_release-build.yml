@@ -737,6 +737,7 @@ jobs:
           # installation token (`MERGE_QUEUE_APP_ID`) or optional `RELEASE_PUBLISH_TOKEN`
           # (`Contents: write` + `Workflows: write`) only on `workflows`-permission rejection.
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_PUBLISH_TOKEN: ${{ steps.release_app_token.outputs.token || secrets.RELEASE_PUBLISH_TOKEN }}
           TAG: ${{ inputs.tag }}
           VERSION: ${{ inputs.version }}
