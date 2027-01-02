@@ -299,6 +299,8 @@ pub enum RoutedInputEvent {
     KeyboardFocus {
         window_id: Option<String>,
     },
+    /// Key press/release using a Linux evdev keycode (`input-event-codes.h`, e.g. `KEY_A = 30`,
+    /// matching `PointerButton` evdev codes; Wayland/XKB compositors add the `+8` offset).
     Key {
         window_id: String,
         keycode: u32,

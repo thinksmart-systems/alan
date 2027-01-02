@@ -285,12 +285,14 @@ fn attach_input_controllers(
     let wid_key_down = Arc::clone(&window_id);
     key.connect_key_pressed(move |_, _, keycode, _| {
         if let Some(wid) = wid_key_down.get() {
-            let _ = hub().send_input(RoutedInputEvent::Key {
-                window_id: wid,
-                keycode: keycode.saturating_sub(8),
-                pressed: true,
-                time_ms: elapsed_ms(started),
-            });
+            if let Some(evdev_keycode) = keycode.checked_sub(8) {
+                let _ = hub().send_input(RoutedInputEvent::Key {
+                    window_id: wid,
+                    keycode: evdev_keycode,
+                    pressed: true,
+                    time_ms: elapsed_ms(started),
+                });
+            }
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
@@ -298,10 +300,12 @@ fn attach_input_controllers(
     });
     let wid_key_up = Arc::clone(&window_id);
     key.connect_key_released(move |_, _, keycode, _| {
-        if let Some(wid) = wid_key_up.get() {
+        if let Some(evdev_keycode) = keycode.checked_sub(8)
+            && let Some(wid) = wid_key_up.get()
+        {
             let _ = hub().send_input(RoutedInputEvent::Key {
                 window_id: wid,
-                keycode: keycode.saturating_sub(8),
+                keycode: evdev_keycode,
                 pressed: false,
                 time_ms: elapsed_ms(started),
             });
