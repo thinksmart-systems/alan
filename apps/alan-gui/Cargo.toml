@@ -4,6 +4,15 @@ version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+default-run = "alan-gui"
+
+[[bin]]
+name = "alan-gui"
+path = "src/main.rs"
+
+[[bin]]
+name = "alan-greeter"
+path = "src/bin/alan_greeter.rs"
 
 # Deliberately outside Alan's CLI workspace. The only Alan crates linked are the
 # dependency-light aP protocol (with opt-in Texture-in-Tile surface bridge), the
