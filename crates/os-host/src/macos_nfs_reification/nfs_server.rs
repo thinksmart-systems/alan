@@ -680,9 +680,9 @@ impl NfsService {
 
     fn make_fattr(&self, fileid: u64, stat: &Stat, size: u64) -> Fattr3 {
         let (ftype, mode, nlink) = match stat.qid.kind {
-            FileKind::Dir => (NF3DIR, 0o555, 2),
-            FileKind::File if stat.executable => (NF3REG, 0o555, 1),
-            FileKind::File | FileKind::Stream => (NF3REG, 0o444, 1),
+            FileKind::Dir => (NF3DIR, 0o500, 2),
+            FileKind::File if stat.executable => (NF3REG, 0o500, 1),
+            FileKind::File | FileKind::Stream => (NF3REG, 0o400, 1),
             FileKind::Clone => (NF3REG, 0o000, 1),
         };
         let version = stat.qid.version;
