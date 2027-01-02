@@ -69,7 +69,15 @@ pub struct EnvironmentDiagnostics {
     pub managed_auth_path: String,
     pub managed_auth_exists: bool,
     pub sandbox_backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_reification: Option<LinuxReificationDiagnostics>,
     pub config_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LinuxReificationDiagnostics {
+    pub kernel_status: &'static str,
+    pub unavailable_requirements: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -126,14 +134,22 @@ pub fn collect_diagnostics() -> Result<DoctorReport> {
         .filter(|v| !v.is_empty());
     let adc_present = alan_auth::google::resolve_adc_credentials_path().is_some();
 
-    Ok(collect_diagnostics_at(
+    let mut report = collect_diagnostics_at(
         exe_path.as_deref(),
         &system_store,
         &host_store,
         sandbox_backend,
         config_override,
         adc_present,
-    ))
+    );
+    if cfg!(target_os = "linux") {
+        let readiness = alan_agent_engine::tools::linux_reified_namespace_backend_readiness();
+        report.environment.linux_reification = Some(LinuxReificationDiagnostics {
+            kernel_status: readiness.capability_report.status().as_str(),
+            unavailable_requirements: readiness.unavailable_requirements(),
+        });
+    }
+    Ok(report)
 }
 
 /// Deterministic, strictly read-only diagnostic collector for runtime and tests.
@@ -240,6 +256,7 @@ fn inspect_environment(
         managed_auth_path: host_store.managed_auth.display().to_string(),
         managed_auth_exists: host_store.managed_auth.is_file(),
         sandbox_backend,
+        linux_reification: None,
         config_override,
     }
 }
@@ -509,6 +526,18 @@ pub fn format_human_report(report: &DoctorReport) -> String {
         "  sandbox:      {}\n",
         report.environment.sandbox_backend
     ));
+    if let Some(probe) = &report.environment.linux_reification {
+        out.push_str(&format!(
+            "  Linux namespace support: {}\n",
+            probe.kernel_status
+        ));
+        if !probe.unavailable_requirements.is_empty() {
+            out.push_str(&format!(
+                "  Unavailable requirements: {}\n",
+                probe.unavailable_requirements.join(", ")
+            ));
+        }
+    }
     if let Some(config_path) = report.environment.config_override.as_deref() {
         out.push_str(&format!(
             "  config:       {config_path} (ALAN_CONFIG_PATH)\n"
@@ -764,11 +793,11 @@ mod tests {
         let rollout_file = rollouts_dir.join("rollout-latest.jsonl");
         std::fs::write(&rollout_file, "{}\n").unwrap();
 
-        let report = collect_diagnostics_at(
+        let mut report = collect_diagnostics_at(
             Some(&fake_exe),
             &system,
             &host,
-            "seatbelt".to_string(),
+            "landlock".to_string(),
             None,
             false,
         );
@@ -779,7 +808,11 @@ mod tests {
         );
         assert_eq!(report.version.install_ownership, "managed");
         assert!(report.version.manifest_path.is_some());
-        assert_eq!(report.environment.sandbox_backend, "seatbelt");
+        assert_eq!(report.environment.sandbox_backend, "landlock");
+        report.environment.linux_reification = Some(LinuxReificationDiagnostics {
+            kernel_status: "available",
+            unavailable_requirements: vec!["toolchain_smoke"],
+        });
         assert!(report.environment.system_store.exists);
         assert!(report.environment.system_store.writable);
         assert_eq!(
@@ -807,6 +840,8 @@ mod tests {
         );
         assert!(!json.contains(secret_sentinel), "json output leaked secret");
         assert!(human.contains("Alan Doctor"));
+        assert!(human.contains("Unavailable requirements: toolchain_smoke"));
+        assert!(json.contains("linux_reification"));
         assert!(human.contains("credentials:  host_toml (host_private_plaintext)"));
         assert!(human.contains("Lower-trust"));
         assert!(

@@ -170,6 +170,13 @@ impl VmSubstrate for SimulatedVmSubstrate {
                 stderr: String::new(),
             });
         }
+        if trimmed == "false" {
+            return Ok(VmExecOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
         if trimmed == "pwd" {
             return Ok(VmExecOutput {
                 exit_code: 0,

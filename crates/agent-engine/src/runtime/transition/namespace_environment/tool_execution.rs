@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use alan_agent_protocol::ToolResultPresentation;
+use alan_agent_protocol::{CommandIsolation, ToolResultPresentation};
 use anyhow::{Context, Result, bail};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -496,6 +496,22 @@ impl NamespaceToolExecution {
         let mut result_doc = serde_json::json!({
             "exit_code": action_exit_code,
         });
+        // Snapshot this command's Process evidence before persisting the Action.
+        // The caller's latest observation can already belong to another command.
+        if tool_name == "bash"
+            && executable == "/bin/bash"
+            && let Ok(bytes) = self
+                .client()
+                .read_file(&format!("/proc/{pid}/isolation"))
+                .await
+            && let Ok(observed) = serde_json::from_slice::<CommandIsolation>(&bytes)
+        {
+            result_doc["isolation"] = serde_json::to_value(&observed)?;
+            self.agent_files
+                .observe(crate::runtime::metrics::Observation::CommandBackend(
+                    observed.actual,
+                ));
+        }
         let mut taint_provenance = None;
         if let Some(evidence) = evidence {
             result_doc["call_id"] = serde_json::json!(evidence.call_id);

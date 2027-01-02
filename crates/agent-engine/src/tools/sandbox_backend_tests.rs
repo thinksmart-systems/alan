@@ -495,6 +495,10 @@ fn linux_reification_readiness_audit_names_selected_backend_and_path_mode() {
     };
 
     let fields = readiness.audit_fields();
+    assert_eq!(
+        readiness.unavailable_requirements(),
+        ["runner_smoke", "toolchain_smoke"]
+    );
 
     assert!(fields.contains(&(
         "runner_smoke",
