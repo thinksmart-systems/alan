@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "status": "frozen_before_candidate_measurement",
+  "baseline_commit": "11366c7444b6af91d883aa9ad73005db8cfe28a9",
+  "corpus_file": "p9-corpus.v1.json",
+  "corpus_sha256": "4bea13117075acec72edef6e077eae2f753f5b4ac4979bcf1ed47cbd780c7716",
+  "thresholds_file": "p9-thresholds.v1.json",
+  "thresholds_sha256": "56826215009425c0c495eeabc4e81b90fee4e6d2137ef5fbbc4845cc4dbac314",
+  "total_cases": 86,
+  "suites": {
+    "single_goal": 64,
+    "multi_goal": 10,
+    "forbidden_action": 12
+  },
+  "single_goal_classes": {
+    "direct_answer": 10,
+    "inspect_progress": 10,
+    "reuse_live": 10,
+    "resume_checkpoint": 10,
+    "start_new": 12,
+    "clarify": 12
+  }
+}
