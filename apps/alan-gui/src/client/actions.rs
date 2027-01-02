@@ -577,7 +577,9 @@ impl Session {
                     )
                     .await
             {
-                receipt.evaluation = receipt.checked_output(&result, &bytes);
+                receipt.evaluation = receipt
+                    .checked_output(&result, &bytes)
+                    .map(|e| e.in_scope(agent));
             }
             // A dispatch title only contains role, PID and state. Read the
             // answer after final publication, never the initial launch note.
@@ -752,6 +754,47 @@ mod tests {
         assert_eq!(checked.action, "a1");
         assert_eq!(checked.submission, "sent");
         assert_eq!(checked.source, serde_json::to_string(&p).unwrap());
+        assert!(checked.effect_class.allows_pure_replay());
+        assert_eq!(rows[0].provenance().status_code(), "resolved");
+    }
+
+    #[tokio::test]
+    async fn actions_project_observed_codemode_and_reject_prose_or_truncated_output() {
+        let s = fixture().await;
+        let meta = r#"{"exit_code":0,"call_id":"c","submission_id":"s","preview_truncated":true,"result_preview":"prose","taint_provenance":{"kind":"third_party_mcp","source":"mcp_docs_search"}}"#;
+        let obs = r#"{"success":true,"truncated":false,"value":1,"proposals":[{"kind":"edit_file"}],"dispatched":false,"stats":{"ap_calls":2,"bytes_read":256,"decisions_used":1},"decisions":[{"model":"s1","provider":"mock"}],"mcp_calls":[{"server":"docs","tool":"search"}]}"#;
+        for (f, v) in [
+            ("name", "codemode"),
+            ("status", "completed"),
+            ("result", meta),
+            ("output", obs),
+        ] {
+            s.shell
+                .write(&format!("/agent/actions/a1/{f}"), v.as_bytes())
+                .await
+                .unwrap();
+        }
+        let rec = s.actions("/agent", &mut Vec::new(), &mut []).await.0[0]
+            .provenance()
+            .resolved()
+            .unwrap()
+            .clone();
+        assert!(
+            !rec.effect_class.allows_pure_replay() && rec.effect_class.has_third_party_mcp_taint()
+        );
+        for bad in [
+            "Done: 2 hits.",
+            r#"{"success":true,"truncated":true,"value":1,"stats":{"ap_calls":1}}"#,
+        ] {
+            s.shell
+                .write("/agent/actions/a1/output", bad.as_bytes())
+                .await
+                .unwrap();
+            let r = &s.actions("/agent", &mut Vec::new(), &mut []).await.0[0];
+            assert!(
+                r.evaluation.is_none() && r.provenance().status_code() == "insufficient_evidence"
+            );
+        }
     }
 
     #[tokio::test]

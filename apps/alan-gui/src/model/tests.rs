@@ -555,4 +555,108 @@ fn checked_output_requires_complete_evidence_and_the_exact_source() {
         let other = ActionReceipt::from_files("a1", name, status, receipt);
         assert!(other.checked_output(receipt, bytes.as_bytes()).is_none());
     }
+    assert!(
+        observed.effect_class.allows_pure_replay()
+            && observed.revision.as_deref() == Some(revision)
+    );
+    assert!(
+        observed
+            .input_digest
+            .as_deref()
+            .is_some_and(|d| d.starts_with("sha256:"))
+    );
+}
+
+#[test]
+fn effect_class_preserves_observed_facets_and_rejects_unverified_output() {
+    let meta = r#"{"call_id":"c","submission_id":"s","exit_code":0,"taint_provenance":{"kind":"third_party_mcp","source":"mcp_docs_search"}}"#;
+    let action = ActionReceipt::from_files("a9", "codemode", "completed", meta);
+    let mix = br#"{"success":true,"truncated":false,"value":{"k":1},"proposals":[{"kind":"edit_file"}],"dispatched":false,"stats":{"elapsed_ms":9,"ap_calls":3,"bytes_read":512,"decisions_used":2},"decisions":[{"model":"s1","provider":"vertex"}],"mcp_calls":[{"server":"docs","tool":"search"}]}"#;
+    let eval = action.checked_output(meta, mix).unwrap();
+    assert!(
+        !eval.effect_class.allows_pure_replay() && eval.effect_class.has_third_party_mcp_taint()
+    );
+    assert!(matches!(&eval.effect_class, EffectClass::Observed {
+        namespace_reads: Some(ns), budgeted_decisions: Some(d), read_only_mcp: Some(m), proposals: Some(p)
+    } if ns.ap_calls == 3 && d.decisions_used == 2 && d.models.contains("s1") && m.calls.contains("docs/search") && p.count == 1));
+    let plain = r#"{"call_id":"c","submission_id":"s","exit_code":0}"#;
+    let ns_only = br#"{"success":true,"truncated":false,"value":7,"proposals":[],"dispatched":false,"stats":{"ap_calls":2,"bytes_read":120,"decisions_used":0}}"#;
+    let ns_eval = action.checked_output(plain, ns_only).unwrap();
+    assert!(
+        !ns_eval.effect_class.allows_pure_replay()
+            && matches!(&ns_eval.effect_class, EffectClass::Observed { namespace_reads: Some(r), budgeted_decisions: None, read_only_mcp: None, proposals: None } if r.ap_calls == 2)
+    );
+    for bad in [b"Done: 4 hits.".as_slice(), br#"{"success":true,"truncated":false,"value":4}"#, br#"{"success":true,"truncated":true,"value":4,"stats":{"ap_calls":1}}"#, br#"{"success":true,"truncated":false,"value":4,"effect_status":"unknown","stats":{"ap_calls":1}}"#] {
+        assert!(action.checked_output(plain, bad).is_none());
+    }
+    assert!(
+        action
+            .checked_output(
+                r#"{"call_id":"c","submission_id":"s","exit_code":0,"effect_status":"unknown"}"#,
+                ns_only
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn object_identity_and_provenance_resolution_fail_closed() {
+    for k in [
+        "",
+        "0",
+        "row:2",
+        "tile:3",
+        "120,45",
+        "100x200",
+        "Review command · a1",
+    ] {
+        assert!(ObjectIdentity::new("/agent/root", k, IdentitySourceKind::ProviderItem).is_none());
+    }
+    assert!(
+        ObjectIdentity::new("tile:1", "action:a1", IdentitySourceKind::ActionReceipt).is_none()
+    );
+    let mk = |k, rev: &str| {
+        let id =
+            ObjectIdentity::new("desktop/running", k, IdentitySourceKind::BindingSite).unwrap();
+        let r = ProvenanceRecord::from_binding(
+            id.clone(),
+            "desktop/running",
+            Some(rev.into()),
+            json_sha256(&serde_json::json!([k])),
+            EffectClass::Pure,
+        )
+        .unwrap();
+        (id, r)
+    };
+    let ((id_a, a), (_, a2), (id_b, b)) = (
+        mk("proc:42", "r1"),
+        mk("proc:42", "r2"),
+        mk("proc:43", "r1"),
+    );
+    assert_eq!(
+        ProvenanceResolution::from_candidates(vec![a.clone()]).resolved(),
+        Some(&a)
+    );
+    assert_eq!(
+        ProvenanceResolution::from_candidates(vec![]).status_code(),
+        "insufficient_evidence"
+    );
+    let mut forged = a.clone();
+    forged.identity.stable_item_key = "row:0".into();
+    assert_eq!(
+        ProvenanceResolution::from_candidates(vec![forged]).status_code(),
+        "insufficient_evidence"
+    );
+    assert_eq!(
+        ProvenanceResolution::from_candidates(vec![a.clone(), b.clone()]),
+        ProvenanceResolution::MultiSource(vec![id_a.clone(), id_b])
+    );
+    assert_eq!(
+        ProvenanceResolution::from_candidates(vec![a, a2]).status_code(),
+        "ambiguous"
+    );
+    assert_eq!(
+        ProvenanceResolution::resolve_identity(&id_a, &[b]).status_code(),
+        "hidden_or_removed"
+    );
 }

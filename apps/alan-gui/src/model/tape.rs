@@ -4,6 +4,11 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+pub use super::evaluation::{
+    BudgetedDecisionReceipt, EffectClass, IdentitySourceKind, NamespaceReadReceipt, ObjectIdentity,
+    ProposalReceipt, ProvenanceRecord, ProvenanceResolution, ReadOnlyMcpReceipt, json_sha256,
+};
+
 /// Live viewport budgets. Retained history is paged from the same AgentFS files.
 pub const LIVE_RECORDS: usize = 200;
 pub const LIVE_RECEIPTS: usize = 40;
@@ -169,6 +174,38 @@ impl ActionReceipt {
             "✓"
         } else {
             "–"
+        }
+    }
+
+    pub fn provenance(&self) -> ProvenanceResolution {
+        match self
+            .evaluation
+            .as_ref()
+            .and_then(|e| e.owner_scope.as_deref())
+        {
+            Some(scope) => self.provenance_in_scope(scope),
+            None => ProvenanceResolution::InsufficientEvidence("Action has no scoped evaluation"),
+        }
+    }
+
+    pub fn provenance_in_scope(&self, owner_scope: &str) -> ProvenanceResolution {
+        let Some(eval) = self.evaluation.as_ref() else {
+            return ProvenanceResolution::InsufficientEvidence("Action has no verified evaluation");
+        };
+        match ObjectIdentity::new(
+            owner_scope,
+            &format!("action:{}", self.id),
+            IdentitySourceKind::ActionReceipt,
+        ) {
+            Some(identity) => ProvenanceResolution::Resolved(Box::new(ProvenanceRecord {
+                identity,
+                binding_site: None,
+                revision: eval.revision.clone(),
+                input_digest: eval.input_digest.clone(),
+                effect_class: eval.effect_class.clone(),
+                evaluation: Some(eval.clone()),
+            })),
+            None => ProvenanceResolution::InsufficientEvidence("Invalid action identity"),
         }
     }
 }
