@@ -35,7 +35,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -43,14 +43,22 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 type UnixApClient = ImportedFileServer<BufReader<OwnedReadHalf>, OwnedWriteHalf>;
 
 const SENTINEL_PIXEL: [u8; 4] = 0xFF11_2233_u32.to_le_bytes();
+const SUBSURFACE_PIXEL: [u8; 4] = 0xFF44_5566_u32.to_le_bytes();
 const BUF_W: u32 = 64;
 const BUF_H: u32 = 64;
 const BUF_STRIDE: u32 = BUF_W * 4;
 const BUF_SIZE: u32 = BUF_STRIDE * BUF_H;
+const SUB_X: i32 = 8;
+const SUB_Y: i32 = 8;
+const SUB_W: u32 = 16;
+const SUB_H: u32 = 16;
+const SUB_STRIDE: u32 = SUB_W * 4;
+const SUB_SIZE: u32 = SUB_STRIDE * SUB_H;
 
 const ENV_CLIENT_ROLE: &str = "ALAN_E2E_TEXTURE_CLIENT_ROLE";
 const ENV_EVENTS_FILE: &str = "ALAN_E2E_TEXTURE_EVENTS_FILE";
 const ENV_STOP_FILE: &str = "ALAN_E2E_TEXTURE_STOP_FILE";
+const ENV_SUBSURFACE_FILE: &str = "ALAN_E2E_TEXTURE_SUBSURFACE_FILE";
 
 fn must<T, E: std::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
     res.unwrap_or_else(|err| panic!("{ctx}: {err:?}"))
@@ -76,6 +84,7 @@ fn append_event(path: &Path, line: &str) {
 struct ExternalClientState {
     events_path: std::path::PathBuf,
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
@@ -103,6 +112,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ExternalClientState {
             match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, 1, qh, ()));
@@ -172,6 +184,30 @@ impl Dispatch<wl_surface::WlSurface, ()> for ExternalClientState {
         _: &mut Self,
         _: &wl_surface::WlSurface,
         _: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for ExternalClientState {
+    fn event(
+        _: &mut Self,
+        _: &wl_subcompositor::WlSubcompositor,
+        _: wl_subcompositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_subsurface::WlSubsurface, ()> for ExternalClientState {
+    fn event(
+        _: &mut Self,
+        _: &wl_subsurface::WlSubsurface,
+        _: wl_subsurface::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -346,6 +382,10 @@ fn external_wayland_client_helper() {
     let events_path =
         std::path::PathBuf::from(must(std::env::var(ENV_EVENTS_FILE), ENV_EVENTS_FILE));
     let stop_path = std::path::PathBuf::from(must(std::env::var(ENV_STOP_FILE), ENV_STOP_FILE));
+    let subsurface_path = std::path::PathBuf::from(must(
+        std::env::var(ENV_SUBSURFACE_FILE),
+        ENV_SUBSURFACE_FILE,
+    ));
 
     let sock_path = Path::new(&runtime_dir).join(&wayland_display);
     let stream = must(StdUnixStream::connect(&sock_path), "connect wayland socket");
@@ -364,6 +404,10 @@ fn external_wayland_client_helper() {
         .compositor
         .clone()
         .unwrap_or_else(|| panic!("missing wl_compositor"));
+    let subcompositor = app
+        .subcompositor
+        .clone()
+        .unwrap_or_else(|| panic!("missing wl_subcompositor"));
     let shm = app.shm.clone().unwrap_or_else(|| panic!("missing wl_shm"));
     let wm_base = app
         .wm_base
@@ -388,8 +432,33 @@ fn external_wayland_client_helper() {
         (),
     );
 
-    // 1. External app window ("org.alan.foot").
+    let mut sub_shm_file = must(tempfile::tempfile(), "create child subsurface wl_shm file");
+    let mut sub_pixels = Vec::with_capacity(SUB_SIZE as usize);
+    for _ in 0..(SUB_W * SUB_H) {
+        sub_pixels.extend_from_slice(&SUBSURFACE_PIXEL);
+    }
+    must(
+        sub_shm_file.write_all(&sub_pixels),
+        "write child subsurface pixels",
+    );
+    must(sub_shm_file.flush(), "flush child subsurface shm file");
+    let sub_pool = shm.create_pool(sub_shm_file.as_fd(), SUB_SIZE as i32, &qh, ());
+    let sub_buffer = sub_pool.create_buffer(
+        0,
+        SUB_W as i32,
+        SUB_H as i32,
+        SUB_STRIDE as i32,
+        wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
+
+    // 1. External app window ("org.alan.foot") with a desync child wl_subsurface at (8, 8).
     let foot_surface = compositor.create_surface(&qh, ());
+    let child_surface = compositor.create_surface(&qh, ());
+    let child_subsurface = subcompositor.get_subsurface(&child_surface, &foot_surface, &qh, ());
+    child_subsurface.set_position(SUB_X, SUB_Y);
+    child_subsurface.set_desync();
     let foot_xdg = wm_base.get_xdg_surface(&foot_surface, &qh, "foot");
     let foot_toplevel = foot_xdg.get_toplevel(&qh, "foot");
     foot_toplevel.set_app_id("org.alan.foot".to_string());
@@ -417,18 +486,30 @@ fn external_wayland_client_helper() {
     shell_surface.commit();
     let _ = queue.roundtrip(&mut app);
 
+    let mut subsurface_committed = false;
     let max_life = Instant::now() + Duration::from_secs(30);
     while !stop_path.exists() && Instant::now() < max_life {
+        if !subsurface_committed && subsurface_path.exists() {
+            // Commit ONLY the desync child subsurface (NOT foot_surface) to verify child-only
+            // wl_subsurface commits refresh the bridged tile frame.
+            child_surface.attach(Some(&sub_buffer), 0, 0);
+            child_surface.commit();
+            subsurface_committed = true;
+        }
         let _ = queue.roundtrip(&mut app);
         std::thread::sleep(Duration::from_millis(15));
     }
 
+    child_subsurface.destroy();
+    child_surface.destroy();
     foot_toplevel.destroy();
     foot_xdg.destroy();
     foot_surface.destroy();
     shell_toplevel.destroy();
     shell_xdg.destroy();
     shell_surface.destroy();
+    sub_buffer.destroy();
+    sub_pool.destroy();
     buffer.destroy();
     pool.destroy();
     let _ = queue.roundtrip(&mut app);
@@ -494,16 +575,26 @@ async fn wait_for_event_substr(events_path: &Path, needle: &str, timeout: Durati
     false
 }
 
-fn verify_sentinel_shm_fd(fd: std::os::fd::OwnedFd, expected_size: usize) {
+fn verify_sentinel_shm_fd(fd: std::os::fd::OwnedFd, expected_size: usize, with_subsurface: bool) {
     let mut file = std::fs::File::from(fd);
     must(file.seek(SeekFrom::Start(0)), "seek memfd to 0");
     let mut bytes = Vec::new();
     must(file.read_to_end(&mut bytes), "read memfd bytes");
     assert_eq!(bytes.len(), expected_size, "memfd size mismatch");
     for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let x = (idx as u32) % BUF_W;
+        let y = (idx as u32) / BUF_W;
+        let in_sub = with_subsurface
+            && (SUB_X as u32..(SUB_X as u32 + SUB_W)).contains(&x)
+            && (SUB_Y as u32..(SUB_Y as u32 + SUB_H)).contains(&y);
+        let expected = if in_sub {
+            &SUBSURFACE_PIXEL
+        } else {
+            &SENTINEL_PIXEL
+        };
         assert_eq!(
-            chunk, &SENTINEL_PIXEL,
-            "pixel {idx} mismatch: expected {SENTINEL_PIXEL:?}, got {chunk:?}"
+            chunk, expected,
+            "pixel ({x},{y}) mismatch: expected {expected:?}, got {chunk:?}"
         );
     }
 }
@@ -545,6 +636,7 @@ async fn texture_in_tile_frame_export_input_routing_and_shell_restart_survival()
     let socket_dir = tmp.path().join("sys");
     let events_path = tmp.path().join("client_events.log");
     let stop_path = tmp.path().join("stop");
+    let subsurface_path = tmp.path().join("commit_subsurface");
     must(std::fs::create_dir_all(&runtime_dir), "mkdir runtime_dir");
     must(std::fs::create_dir_all(&socket_dir), "mkdir socket_dir");
 
@@ -602,6 +694,7 @@ async fn texture_in_tile_frame_export_input_routing_and_shell_restart_survival()
             .env(ENV_CLIENT_ROLE, "1")
             .env(ENV_EVENTS_FILE, &events_path)
             .env(ENV_STOP_FILE, &stop_path)
+            .env(ENV_SUBSURFACE_FILE, &subsurface_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -667,7 +760,7 @@ async fn texture_in_tile_frame_export_input_routing_and_shell_restart_survival()
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("missing SHM fd"));
-    verify_sentinel_shm_fd(fd1, BUF_SIZE as usize);
+    verify_sentinel_shm_fd(fd1, BUF_SIZE as usize, false);
 
     must(
         shell1
@@ -770,8 +863,46 @@ async fn texture_in_tile_frame_export_input_routing_and_shell_restart_survival()
         );
     }
 
+    // 3b. Child-only desync wl_subsurface commit refreshes the composited tile frame with
+    //     SUBSURFACE_PIXEL inside [8..24, 8..24] while preserving SENTINEL_PIXEL outside.
+    must(
+        std::fs::write(&subsurface_path, b"go"),
+        "trigger child-only wl_subsurface commit",
+    );
+    let (msg_sub, fds_sub) = must(
+        must(
+            tokio::time::timeout(Duration::from_secs(5), shell1.recv_compositor_message()).await,
+            "timeout waiting for child subsurface FrameReady",
+        ),
+        "recv child subsurface FrameReady",
+    );
+    let desc_sub = match msg_sub {
+        CompositorToShellMessage::FrameReady(d) => d,
+        other => panic!("expected FrameReady after child subsurface commit, got {other:?}"),
+    };
+    assert_eq!(desc_sub.window_id, foot_window_id);
+    assert!(desc_sub.seq > desc1.seq);
+    assert_eq!(desc_sub.width, BUF_W);
+    assert_eq!(desc_sub.height, BUF_H);
+    assert_eq!(desc_sub.format, SurfacePixelFormat::Argb8888);
+    assert_eq!(fds_sub.len(), 1);
+    let fd_sub = fds_sub
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("missing composited SHM fd"));
+    verify_sentinel_shm_fd(fd_sub, BUF_SIZE as usize, true);
+    must(
+        shell1
+            .send_shell_message(&ShellToCompositorMessage::ReleaseFrame {
+                window_id: foot_window_id.clone(),
+                seq: desc_sub.seq,
+            })
+            .await,
+        "send ReleaseFrame for child subsurface frame",
+    );
+
     // 4. Shell Restart Survival (Task 3.2): drop Shell #1 -> client stays alive -> Shell #2
-    //    connects and immediately receives surviving window FrameReady + exact 0xFF112233 bytes.
+    //    connects and immediately receives surviving composited FrameReady (root + subsurface).
     drop(shell1);
     tokio::time::sleep(Duration::from_millis(150)).await;
     let status_after_drop: WinStatus = must(
@@ -801,7 +932,7 @@ async fn texture_in_tile_frame_export_input_routing_and_shell_restart_survival()
     assert_eq!(desc2.window_id, foot_window_id);
     assert!(!desc2.privacy_redacted);
     assert!(
-        desc2.seq > desc1.seq,
+        desc2.seq > desc_sub.seq,
         "expected monotonic frame seq across Shell reconnect"
     );
     assert_eq!(fds2.len(), 1);
@@ -809,7 +940,7 @@ async fn texture_in_tile_frame_export_input_routing_and_shell_restart_survival()
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("missing SHM fd on Shell #2 reconnect"));
-    verify_sentinel_shm_fd(fd2, BUF_SIZE as usize);
+    verify_sentinel_shm_fd(fd2, BUF_SIZE as usize, true);
 
     must(
         shell2

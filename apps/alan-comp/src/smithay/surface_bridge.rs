@@ -30,6 +30,7 @@ use alan_sysfs::surface_bridge::{
 };
 use alan_sysfs::{LockState, SysCompositorBackend, WindowRect};
 use anyhow::{Context, Result};
+use smithay::backend::renderer::utils::Buffer as RendererBuffer;
 use smithay::desktop::PopupManager;
 use smithay::reexports::calloop::LoopSignal;
 use smithay::reexports::wayland_server::Resource;
@@ -50,7 +51,8 @@ use crate::smithay::surface_bridge_io::{
 pub const SHELL_APP_ID: &str = "systems.thinksmart.alan";
 
 /// Maximum unacknowledged in-flight frames per external window before dropping stale intermediates.
-const MAX_IN_FLIGHT_FRAMES: usize = 2;
+/// Triple-buffered so the Shell can retain the currently displayed DMA-BUF while importing the next.
+const MAX_IN_FLIGHT_FRAMES: usize = 3;
 
 /// Handshake read/write timeout for newly accepted Shell connections.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -104,7 +106,10 @@ pub struct TileGeometry {
 #[derive(Debug, Default)]
 struct BridgeWindowState {
     next_seq: u64,
-    in_flight_seqs: VecDeque<u64>,
+    /// In-flight `(seq, Option<RendererBuffer>)` entries; retaining a cloned Smithay `Buffer`
+    /// keeps `wl_buffer.release` deferred for zero-copy `DMA-BUF` frames until the Shell sends
+    /// `ReleaseFrame` (or disconnects / unmaps / locks).
+    in_flight_frames: VecDeque<(u64, Option<RendererBuffer>)>,
     pending_export: bool,
     tile: Option<TileGeometry>,
     exported: bool,
@@ -418,7 +423,7 @@ impl SmithayCompState {
                     self.surface_bridge.emitted_popups.clear();
                     self.surface_bridge.last_lock_state = Some(self.current_lock_state());
                     for win_state in self.surface_bridge.windows.values_mut() {
-                        win_state.in_flight_seqs.clear();
+                        win_state.in_flight_frames.clear();
                         win_state.pending_export = false;
                         win_state.tile = None;
                         win_state.exported = false;
@@ -443,7 +448,7 @@ impl SmithayCompState {
                     self.surface_bridge.emitted_popups.clear();
                     self.surface_bridge.last_lock_state = None;
                     for win_state in self.surface_bridge.windows.values_mut() {
-                        win_state.in_flight_seqs.clear();
+                        win_state.in_flight_frames.clear();
                         win_state.pending_export = false;
                         win_state.tile = None;
                         win_state.exported = false;
@@ -470,7 +475,7 @@ impl SmithayCompState {
             if self.surface_bridge.last_lock_state != Some(lock_state) {
                 self.surface_bridge.last_lock_state = Some(lock_state);
                 for win_state in self.surface_bridge.windows.values_mut() {
-                    win_state.in_flight_seqs.clear();
+                    win_state.in_flight_frames.clear();
                     win_state.pending_export = false;
                 }
                 self.snapshot_all_external_windows_to_bridge();
@@ -566,6 +571,12 @@ impl SmithayCompState {
             },
             Some(name),
         ))
+    }
+
+    /// Return `true` when the session is not `Unlocked` according to the bridge's latest observed
+    /// lock posture, used to suppress external GPU child subsurface overlays while locked.
+    pub(crate) fn is_locked_for_bridge(&self) -> bool {
+        self.surface_bridge.last_lock_state != Some(LockState::Unlocked)
     }
 
     /// Return the Shell-assigned [`TileGeometry`] for `parent_surface`, if it is a mapped
@@ -750,7 +761,7 @@ impl SmithayCompState {
             .windows
             .entry(window_id.to_string())
             .or_default();
-        if win_state.in_flight_seqs.len() >= MAX_IN_FLIGHT_FRAMES {
+        if win_state.in_flight_frames.len() >= MAX_IN_FLIGHT_FRAMES {
             win_state.pending_export = true;
             return;
         }
@@ -759,11 +770,11 @@ impl SmithayCompState {
         let scale = surface_buffer_scale(surface);
 
         let exported = if is_locked {
-            build_redacted_descriptor(window_id, seq, surface, scale).map(|d| (d, Vec::new()))
+            build_redacted_descriptor(window_id, seq, surface, scale).map(|d| (d, Vec::new(), None))
         } else {
             extract_surface_frame_for_export(window_id, seq, surface, scale)
         };
-        let Some((desc, fds)) = exported else {
+        let Some((desc, fds, held_buffer)) = exported else {
             return;
         };
 
@@ -771,7 +782,7 @@ impl SmithayCompState {
         match out_tx.try_send(OutboundBridgeMsg { msg, fds }) {
             Ok(()) => {
                 win_state.next_seq = seq;
-                win_state.in_flight_seqs.push_back(seq);
+                win_state.in_flight_frames.push_back((seq, held_buffer));
                 win_state.pending_export = false;
                 win_state.exported = true;
             }
@@ -871,9 +882,9 @@ impl SmithayCompState {
             self.surface_bridge.windows.get_mut(window_id)
         {
             win_state
-                .in_flight_seqs
-                .retain(|&in_flight| in_flight > seq);
-            if win_state.pending_export && win_state.in_flight_seqs.len() < MAX_IN_FLIGHT_FRAMES {
+                .in_flight_frames
+                .retain(|(in_flight, _)| *in_flight != seq);
+            if win_state.pending_export && win_state.in_flight_frames.len() < MAX_IN_FLIGHT_FRAMES {
                 win_state.pending_export = false;
                 true
             } else {

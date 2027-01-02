@@ -29,7 +29,7 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Logical, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, with_states,
+    CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface, with_states,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
@@ -55,7 +55,7 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::{read_toplevel_identity, send_frames_surface_tree};
+use crate::smithay::helpers::{read_toplevel_identity, root_surface_of, send_frames_surface_tree};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -85,6 +85,13 @@ impl CompositorHandler for SmithayCompState {
         self.sync_layer_exclusive_zones();
         self.configure_layer_surface_if_needed(surface);
         self.register_or_update_toplevel_on_commit(surface);
+        let root = root_surface_of(surface);
+        if root != *surface
+            && !is_sync_subsurface(surface)
+            && let Some(window_id) = self.surface_to_window.get(&root.id()).cloned()
+        {
+            self.on_toplevel_surface_commit_bridge(&window_id, &root);
+        }
         self.sync_popup_anchors_to_bridge();
         self.reconcile_layer_keyboard_focus();
         self.sync_surface_outputs();

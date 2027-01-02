@@ -383,6 +383,7 @@ impl SmithayCompState {
         }
         self.push_toplevel_popups(&mut out, &toplevels);
         if self.has_mapped_shell_window() {
+            out.extend(self.bridged_gpu_child_subsurfaces(&toplevels));
             out.extend(
                 toplevels
                     .into_iter()
