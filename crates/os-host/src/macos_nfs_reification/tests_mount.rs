@@ -1,27 +1,33 @@
-//! Check read-only projection lifecycle and RPC.
-#[cfg(target_os = "macos")]
+//! Verify local-only transport and isolated macOS mount lifecycle.
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use alan_ap::reference::MemFs;
-use tokio::net::TcpStream;
+use tokio::net::UnixStream;
 
-use super::nfs_server::NfsLoopbackServer;
+use super::nfs_server::{LocalServer, authorized_peer};
 use super::rpc::{
-    NFS_PROGRAM, NFS_VERSION, NfsProc, RpcAuth, encode_rpc_call, read_rpc_record, write_rpc_record,
+    AuthUnix, MSG_DENIED, NFS_PROGRAM, NFS_VERSION, NfsProc, REJECT_AUTH_ERROR, RpcAuth,
+    encode_rpc_call, read_rpc_record, write_rpc_record,
 };
 use super::tests::parse_accepted_reply;
 
 #[tokio::test]
-async fn loopback_tcp_server_binds_strictly_to_127_0_0_1_and_serves_rpc() {
-    let server = NfsLoopbackServer::start(Arc::new(MemFs::with_read_only_file("hi.txt", b"ok")))
-        .await
-        .unwrap();
-    assert_eq!(server.local_addr().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-    assert_ne!(server.port(), 0);
-
-    let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
+async fn local_rpc_requires_verified_peer_and_owner_credentials() {
+    let server = LocalServer::start(Arc::new(MemFs::empty()), Default::default()).unwrap();
+    let socket = server.socket.clone();
+    assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(socket.parent().unwrap()).unwrap().mode() & 0o777,
+        0o700
+    );
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
+    let owner = crate::local::endpoint::current_uid();
+    assert!(authorized_peer(&stream, owner));
+    assert!(!authorized_peer(&stream, owner.wrapping_add(1)));
     let call = encode_rpc_call(
         55,
         NFS_PROGRAM,
@@ -34,8 +40,68 @@ async fn loopback_tcp_server_binds_strictly_to_127_0_0_1_and_serves_rpc() {
     write_rpc_record(&mut stream, &call).await.unwrap();
     let reply = read_rpc_record(&mut stream).await.unwrap().unwrap();
     assert_eq!(parse_accepted_reply(&reply, 55).remaining(), 0);
-
+    for auth in [
+        RpcAuth::None,
+        RpcAuth::Unix(AuthUnix {
+            stamp: 0,
+            machine_name: "local".into(),
+            uid: owner.wrapping_add(1),
+            gid: 0,
+            aux_gids: vec![],
+        }),
+    ] {
+        let call = encode_rpc_call(
+            56,
+            NFS_PROGRAM,
+            NFS_VERSION,
+            NfsProc::Read as u32,
+            &auth,
+            &[],
+        )
+        .unwrap();
+        write_rpc_record(&mut stream, &call).await.unwrap();
+        let reply = read_rpc_record(&mut stream).await.unwrap().unwrap();
+        let mut header = super::xdr::XdrReader::new(&reply).unwrap();
+        assert_eq!(header.read_u32().unwrap(), 56);
+        let _ = header.read_u32().unwrap();
+        assert_eq!(header.read_u32().unwrap(), MSG_DENIED);
+        assert_eq!(header.read_u32().unwrap(), REJECT_AUTH_ERROR);
+    }
     server.shutdown().await;
+    assert!(!socket.exists());
+    assert!(read_rpc_record(&mut stream).await.unwrap().is_none());
+}
+
+#[cfg(target_os = "macos")]
+fn private_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("alan-projection-test-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn rejects_shared_parents_links_and_preexisting_content_before_mount() {
+    use super::mount::ReifiedMountHandle;
+    let tmp = private_dir().unwrap();
+    let shared = tmp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    let foreign = tmp.path().join("old");
+    fs::create_dir(&foreign).unwrap();
+    let marker = foreign.join("instance.json");
+    fs::write(&marker, br#"{"pid":0}"#).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&foreign, &link).unwrap();
+    for target in [shared.join("mount"), link, foreign] {
+        let err = ReifiedMountHandle::mount_at(target, Arc::new(MemFs::empty()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unavailable"));
+    }
+    assert!(!shared.join("mount").exists());
+    assert_eq!(fs::read(marker).unwrap(), br#"{"pid":0}"#);
 }
 
 #[cfg(target_os = "macos")]
@@ -43,19 +109,31 @@ async fn loopback_tcp_server_binds_strictly_to_127_0_0_1_and_serves_rpc() {
 async fn macos_live_zero_root_nfs_mount_read_sandbox_exec_and_rofs() {
     use std::process::Command;
 
-    use alan_ap::FileServer;
+    use alan_ap::{ImportedFileServer, export_file_server};
+    use tokio::io::BufReader;
 
     use super::mount::ReifiedMountHandle;
     use super::tests::DynamicTestFs;
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = private_dir().unwrap();
+    assert_ne!(crate::local::endpoint::current_uid(), 0);
     let mount_point = tmp.path().join("reified-ap");
-    let fs_server: Arc<dyn FileServer> = Arc::new(DynamicTestFs::new().await);
+    // As in LocalAttachment, project an imported aP endpoint rather than
+    // granting the NFS reader a direct reference to the backend.
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(server);
+    let export = tokio::spawn(export_file_server(
+        Arc::new(DynamicTestFs::new().await),
+        BufReader::new(reader),
+        writer,
+    ));
+    let (reader, writer) = tokio::io::split(client);
+    let fs_server = Arc::new(ImportedFileServer::new(BufReader::new(reader), writer));
 
     let handle = ReifiedMountHandle::mount_at(mount_point.clone(), fs_server)
         .await
-        .expect("zero-root /sbin/mount_nfs should mount loopback NFSv3");
-    assert!(handle.is_mounted());
+        .expect("private AF_LOCAL mount_nfs should mount the disposable fixture");
+    assert_eq!(handle.mount_point(), mount_point.canonicalize().unwrap());
 
     // 1. Standard POSIX utilities: ls, cat, grep.
     let ls_out = Command::new("/bin/ls")
@@ -166,4 +244,9 @@ async fn macos_live_zero_root_nfs_mount_read_sandbox_exec_and_rofs() {
         .await
         .expect("clean unmount should succeed");
     assert!(!mount_point.exists());
+    tokio::time::timeout(std::time::Duration::from_secs(2), export)
+        .await
+        .expect("NFS released its imported aP endpoint")
+        .unwrap()
+        .unwrap();
 }

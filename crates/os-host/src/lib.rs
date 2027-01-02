@@ -67,9 +67,7 @@ pub use local::{
     ResumeSessionRequest, SessionMountSpec, UnsupportedProcesslessAttachment, request_host_stop,
     run_host_process,
 };
-pub use macos_nfs_reification::{
-    NfsLoopbackServer, NfsServerConfig, NfsService, ReifiedMountHandle, mount_nfs_options,
-};
+pub use macos_nfs_reification::{NfsServerConfig, NfsService, ReifiedMountHandle};
 pub use one_shot::{account_models, complete_one_shot_prompt};
 pub use paths::{AgentRuntimeStorePaths, HostStorePaths, SystemStorePaths};
 pub use remote_fetcher::{ConfinedFetchLimits, ConfinedRemoteFetcher};
