@@ -7,6 +7,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alan_ap::ErrorCode;
+use rustix::fs::{Mode, OFlags};
 
 use super::{
     HostFileIdentity, HostHandle, create_child_file_with_mode, ensure_same_file_identity,
@@ -49,8 +50,8 @@ impl StagedFile {
 
     pub(super) fn publish(mut self, root: &File) -> Result<(), ErrorCode> {
         let (parent, name) = open_parent_for_entry(root, &self.rel)?;
-        if parent.metadata.dev() != self.parent.metadata.dev()
-            || parent.metadata.ino() != self.parent.metadata.ino()
+        if (parent.metadata.dev(), parent.metadata.ino())
+            != (self.parent.metadata.dev(), self.parent.metadata.ino())
             || target_mode(&parent, &name, self.expected)? != self.mode
         {
             return Err(ErrorCode::NoAccess);
@@ -75,19 +76,14 @@ fn target_mode(
     name: &str,
     expected: HostFileIdentity,
 ) -> Result<u32, ErrorCode> {
-    let existing = openat_file(
-        parent.file.as_raw_fd(),
-        name,
-        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        0,
-    )?;
+    let existing = openat_file(&parent.file, name, OFlags::WRONLY.union(OFlags::NONBLOCK))?;
     let metadata = existing.metadata().map_err(|_| ErrorCode::Io)?;
     if !metadata.is_file() {
         return Err(ErrorCode::Unsupported);
     }
     reject_multiply_linked_file(&metadata)?;
     ensure_same_file_identity(&metadata, expected)?;
-    Ok(metadata.mode() & 0o7777)
+    Ok(Mode::from_raw_mode(metadata.mode() as _).as_raw_mode() as _)
 }
 
 fn create_replacement_temp_file(

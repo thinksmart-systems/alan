@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 use policy::directory_listing;
+use rustix::fs::{Mode, OFlags};
 use secret_guard::{
     ActiveSecretRead, SingleUseSecretReads, authorize_open_read_layer2, authorize_read_layer2,
     map_create_error, map_open_error, map_remove_error, slice, validate_name, validate_rel,
@@ -183,11 +184,11 @@ impl HostDirFs {
     }
 
     pub(crate) fn existing_handle(&self, rel: &[String]) -> Result<HostHandle, ErrorCode> {
-        open_existing_handle(&self.root_dir, rel, libc::O_RDONLY)
+        open_existing_handle(&self.root_dir, rel, OFlags::RDONLY)
     }
 
     fn existing_write_handle(&self, rel: &[String]) -> Result<HostHandle, ErrorCode> {
-        open_existing_handle(&self.root_dir, rel, libc::O_WRONLY)
+        open_existing_handle(&self.root_dir, rel, OFlags::WRONLY)
     }
 
     fn parent_handle(&self, rel: &[String], name: &str) -> Result<HostHandle, ErrorCode> {
@@ -397,7 +398,7 @@ impl HostDirFs {
             let bytes = listing
                 .get_or_try_init(|| async move {
                     tokio::task::spawn_blocking(move || {
-                        directory_listing(handle.file, &rel, &policy)
+                        directory_listing(handle.file, &rel, &policy, MAX_BUFFERED_FILE_BYTES)
                     })
                     .await
                     .map_err(|_| ErrorCode::Io)?
@@ -654,7 +655,7 @@ impl HostHandle {
 fn open_existing_handle(
     root_dir: &std::fs::File,
     rel: &[String],
-    final_access: libc::c_int,
+    final_access: OFlags,
 ) -> Result<HostHandle, ErrorCode> {
     validate_rel(rel)?;
     // `try_clone`/`dup` shares the directory cursor with `root_dir`. A listing
@@ -678,20 +679,18 @@ fn open_existing_handle(
         let flags = if is_last {
             match entry_kind_at(current.as_raw_fd(), name)? {
                 HostEntryKind::Dir => {
-                    if final_access != libc::O_RDONLY {
+                    if final_access != OFlags::RDONLY {
                         return Err(ErrorCode::IsDirectory);
                     }
-                    final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY
+                    OFlags::DIRECTORY
                 }
-                HostEntryKind::File => {
-                    final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
-                }
+                HostEntryKind::File => final_access.union(OFlags::NONBLOCK),
                 HostEntryKind::Symlink => return Err(ErrorCode::NoAccess),
             }
         } else {
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY
+            OFlags::DIRECTORY
         };
-        let child = openat_file(current.as_raw_fd(), name, flags, 0)?;
+        let child = openat_file(&current, name, flags)?;
         metadata = child.metadata().map_err(|_| ErrorCode::Io)?;
         if is_last {
             file_kind(&metadata)?;
@@ -711,7 +710,7 @@ fn open_parent_for_entry(
 ) -> Result<(HostHandle, String), ErrorCode> {
     let (name, parent_rel) = rel.split_last().ok_or(ErrorCode::Unsupported)?;
     validate_name(name)?;
-    let parent = open_existing_handle(root_dir, parent_rel, libc::O_RDONLY)?;
+    let parent = open_existing_handle(root_dir, parent_rel, OFlags::RDONLY)?;
     if !parent.metadata.is_dir() {
         return Err(ErrorCode::NotDirectory);
     }
@@ -844,20 +843,14 @@ fn entry_kind_from_stat(stat: &libc::stat) -> Result<HostEntryKind, ErrorCode> {
 }
 
 fn openat_file(
-    parent_fd: RawFd,
+    parent: &std::fs::File,
     name: &str,
-    flags: libc::c_int,
-    mode: libc::mode_t,
+    flags: OFlags,
 ) -> Result<std::fs::File, ErrorCode> {
-    let name = c_name(name)?;
-    // SAFETY: parent_fd is an open directory descriptor, name is a valid C string, and the returned
-    // descriptor is checked before ownership is transferred.
-    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags, mode as libc::c_uint) };
-    if fd < 0 {
-        return Err(map_open_error(std::io::Error::last_os_error()));
-    }
-    // SAFETY: openat returned a new non-negative descriptor whose ownership transfers to File.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    let flags = flags.union(OFlags::CLOEXEC).union(OFlags::NOFOLLOW);
+    rustix::fs::openat(parent, name, flags, Mode::empty())
+        .map(std::fs::File::from)
+        .map_err(|err| map_open_error(err.into()))
 }
 
 fn open_root_dir(path: &Path) -> Result<std::fs::File, ErrorCode> {

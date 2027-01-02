@@ -1,3 +1,5 @@
+mod identity;
+
 use super::*;
 use alan_ap::FileServer;
 use std::time::Duration;
@@ -185,7 +187,12 @@ async fn directory_pages_belong_to_one_open_and_stop_at_revocation() {
 fn invalid_directory_descriptor_does_not_become_an_empty_listing() {
     let file = tempfile::tempfile().unwrap();
     assert_eq!(
-        directory_listing(file, &[], &HostDirPolicy::default()),
+        directory_listing(
+            file,
+            &[],
+            &HostDirPolicy::default(),
+            MAX_BUFFERED_FILE_BYTES
+        ),
         Err(ErrorCode::Io)
     );
 }

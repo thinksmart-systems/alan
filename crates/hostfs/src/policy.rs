@@ -327,11 +327,11 @@ pub(crate) fn directory_listing(
     file: std::fs::File,
     parent_rel: &[String],
     policy: &HostDirPolicy,
+    mut remaining: usize,
 ) -> Result<Vec<u8>, ErrorCode> {
     // Dir owns the descriptor and distinguishes readdir errors from EOF.
     let dir = rustix::fs::Dir::new(file).map_err(|_| ErrorCode::Io)?;
     let mut names = Vec::new();
-    let mut remaining = super::MAX_BUFFERED_FILE_BYTES;
     for entry in dir {
         let entry = entry.map_err(|_| ErrorCode::Io)?;
         let name = entry.file_name();
