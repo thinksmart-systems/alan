@@ -68,8 +68,7 @@ pub use local::{
     run_host_process,
 };
 pub use macos_nfs_reification::{
-    NfsLoopbackServer, NfsServerConfig, NfsService, ReifiedMountGcReport, ReifiedMountHandle,
-    ReifiedMountManager, gc_stale_reified_mounts, mount_nfs_options,
+    NfsLoopbackServer, NfsServerConfig, NfsService, ReifiedMountHandle, mount_nfs_options,
 };
 pub use one_shot::{account_models, complete_one_shot_prompt};
 pub use paths::{AgentRuntimeStorePaths, HostStorePaths, SystemStorePaths};

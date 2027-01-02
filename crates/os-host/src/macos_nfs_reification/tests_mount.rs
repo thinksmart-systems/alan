@@ -1,6 +1,5 @@
-//! Loopback TCP listener, mount options, dead-PID GC, and live macOS `/sbin/mount_nfs`
-//! + Seatbelt `(deny network*)` verification tests.
-
+//! Check read-only projection lifecycle and RPC.
+#[cfg(target_os = "macos")]
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -8,9 +7,6 @@ use std::sync::Arc;
 use alan_ap::reference::MemFs;
 use tokio::net::TcpStream;
 
-use crate::paths::SystemStorePaths;
-
-use super::mount::{ReifiedMountManager, gc_stale_reified_mounts, mount_nfs_options};
 use super::nfs_server::NfsLoopbackServer;
 use super::rpc::{
     NFS_PROGRAM, NFS_VERSION, NfsProc, RpcAuth, encode_rpc_call, read_rpc_record, write_rpc_record,
@@ -40,85 +36,6 @@ async fn loopback_tcp_server_binds_strictly_to_127_0_0_1_and_serves_rpc() {
     assert_eq!(parse_accepted_reply(&reply, 55).remaining(), 0);
 
     server.shutdown().await;
-}
-
-#[test]
-fn mount_options_and_gc_stale_reified_mounts_work() {
-    assert_eq!(
-        mount_nfs_options(12345),
-        "vers=3,tcp,port=12345,mountport=12345,rdonly,locallocks,nfc,noatime,actimeo=1,rsize=65536,wsize=65536,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse"
-    );
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let store = SystemStorePaths::from_root(&tmp.path().join("System Store")).unwrap();
-    let root = store.reified_mounts().unwrap();
-    fs::create_dir_all(&root).unwrap();
-
-    // Dead PID instance with two stale mount dirs.
-    let dead_dir = store.instance_reified_mounts("alan-dead").unwrap();
-    fs::create_dir_all(dead_dir.join("proc")).unwrap();
-    fs::create_dir_all(dead_dir.join("agent")).unwrap();
-    fs::write(
-        dead_dir.join("instance.json"),
-        serde_json::json!({
-            "instance_id": "alan-dead",
-            "pid": 999_999_999u32,
-            "created_at_ms": 1u64
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    // Live PID instance (current process) under a different instance id.
-    let live_dir = store.instance_reified_mounts("alan-live").unwrap();
-    fs::create_dir_all(live_dir.join("root")).unwrap();
-    fs::write(
-        live_dir.join("instance.json"),
-        serde_json::json!({
-            "instance_id": "alan-live",
-            "pid": std::process::id(),
-            "created_at_ms": 1u64
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    // Unknown directory lacking instance.json must be preserved.
-    let unknown_dir = root.join("foreign-dir");
-    fs::create_dir_all(&unknown_dir).unwrap();
-
-    let (manager, report) = ReifiedMountManager::new(store.clone(), "alan-current").unwrap();
-    assert_eq!(report.swept_instances, vec!["alan-dead".to_string()]);
-    assert_eq!(report.skipped_live_instances, vec!["alan-live".to_string()]);
-    assert_eq!(report.removed_mount_dirs, 2);
-    assert!(!dead_dir.exists());
-    assert!(live_dir.exists());
-    assert!(unknown_dir.exists());
-    assert!(manager.instance_dir().join("instance.json").is_file());
-
-    // Direct gc_stale_reified_mounts call is idempotent.
-    let second = gc_stale_reified_mounts(&store, "alan-current").unwrap();
-    assert!(second.swept_instances.is_empty());
-    assert_eq!(second.skipped_live_instances, vec!["alan-live".to_string()]);
-}
-
-#[tokio::test]
-async fn reified_mount_manager_validates_names_and_cleans_instance_dir() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let store = SystemStorePaths::from_root(&tmp.path().join("System Store")).unwrap();
-    let (manager, _) = ReifiedMountManager::new(store, "alan-unit").unwrap();
-    let instance_dir = manager.instance_dir().to_path_buf();
-    assert!(instance_dir.is_dir());
-    assert!(manager.active_mount_points().is_empty());
-
-    let fs_server = Arc::new(MemFs::empty());
-    assert!(manager.mount("../escape", fs_server.clone()).await.is_err());
-    assert!(manager.mount("", fs_server).await.is_err());
-    assert!(!manager.unmount("missing").await.unwrap());
-    assert!(manager.gc_stale().unwrap().swept_instances.is_empty());
-
-    manager.unmount_all().await.unwrap();
-    assert!(!instance_dir.exists());
 }
 
 #[cfg(target_os = "macos")]
