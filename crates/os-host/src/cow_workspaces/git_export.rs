@@ -72,6 +72,7 @@ pub(crate) fn export_workspace_to_git_branch(
     if branch_name.is_empty()
         || branch_name.starts_with('-')
         || branch_name == "@"
+        || branch_name == "HEAD"
         || branch_name.starts_with("refs/")
     {
         return Err(CowWorkspaceError::InvalidInput(format!(

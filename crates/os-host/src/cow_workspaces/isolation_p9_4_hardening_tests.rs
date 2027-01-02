@@ -715,7 +715,7 @@ fn round3_hardening_covers_rename_reclaim_branch_refs_dir_to_file_whitespace_rev
     fs::remove_dir_all(tree.join("dir_swap")).unwrap();
     fs::write(tree.join("dir_swap"), "now a file\n").unwrap();
 
-    for bad_branch in ["refs/heads/main", "refs/tags/v1", "@", "@{-1}"] {
+    for bad_branch in ["refs/heads/main", "refs/tags/v1", "@", "@{-1}", "HEAD"] {
         let err = manager
             .export_to_git_branch(&ws.workspace_ref, bad_branch, &prov("bad-ref"))
             .unwrap_err();
@@ -743,4 +743,37 @@ fn round3_hardening_covers_rename_reclaim_branch_refs_dir_to_file_whitespace_rev
         )
         .unwrap();
     assert!(manager.workspace_tree_path(&ws.workspace_ref).is_none());
+
+    // [P2-1 R4] `CowHostRuntime::flush_on_exit(None)` must revoke active projected grants
+    // when `HostMountService` was attached via `attach_host_mount` (branch/arena path).
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let host_mount = HostMountService::new(Arc::new(NativeHostMountExportAdapter));
+        host_mount.register_process(Pid::new(42), LiveNamespace::new(Namespace::new()));
+        let runtime = CowHostRuntime::new(manager);
+        runtime.attach_host_mount(host_mount.clone());
+        let ws2 = runtime
+            .manager()
+            .create_workspace(&host_repo, CreateWorkspaceOptions::default())
+            .unwrap();
+        let grant = runtime
+            .manager()
+            .project_into_process(
+                &ws2.workspace_ref,
+                &host_mount,
+                Pid::new(42),
+                "/mnt/cow-exit-r4",
+                HostMountAccess::ReadWrite,
+            )
+            .unwrap();
+        assert!(host_mount.grant_record(&grant.id).unwrap().active);
+        runtime.flush_on_exit(None).await.unwrap();
+        assert!(!host_mount.grant_record(&grant.id).unwrap().active);
+        assert!(
+            runtime
+                .manager()
+                .workspace_tree_path(&ws2.workspace_ref)
+                .is_none()
+        );
+    });
 }

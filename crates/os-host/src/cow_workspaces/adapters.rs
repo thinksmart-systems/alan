@@ -831,14 +831,18 @@ impl CowHostRuntime {
     ) -> Result<ExitFlushReport> {
         let arena = self.arena_exit_registry.flush_all_on_exit().await;
         let branches = self.branch_fs.flush_on_exit().await;
+        let attached_mount = self
+            .isolation_adapter
+            .host_mount
+            .get()
+            .or_else(|| self.branch_adapter.host_mount.get());
+        let effective_mount = host_mount.or(attached_mount.map(Arc::as_ref));
         let (mut report, retained) = self
             .isolation_adapter
-            .flush_managed_workspaces_on_exit(host_mount)
+            .flush_managed_workspaces_on_exit(effective_mount)
             .await;
         let manager = self.manager.clone();
         // Revoke all projections for non-retained clones before sweeping remaining arenas/branches.
-        let attached_mount = self.isolation_adapter.host_mount.get();
-        let effective_mount = host_mount.or(attached_mount.map(Arc::as_ref));
         if let Some(svc) = effective_mount {
             for ws in manager.list_workspaces() {
                 if retained.contains(&ws.workspace_ref) {

@@ -23,7 +23,12 @@ pub(in crate::cow_workspaces) fn sanitize_port_error(err: CowWorkspaceError) -> 
         }
         _ => {
             let msg = err.to_string();
+            let has_abs_unix = msg.starts_with('/')
+                || msg.contains(" /")
+                || msg.contains("`/ ")
+                || msg.contains("`/");
             if validate_no_raw_host_path(&msg).is_ok()
+                && !has_abs_unix
                 && !msg.contains("/mnt/")
                 && !msg.contains("/srv/")
             {
