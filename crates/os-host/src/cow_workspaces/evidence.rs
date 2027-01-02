@@ -47,7 +47,7 @@ impl CowWorkspaceManager {
                 .workspaces
                 .get_mut(id)
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(id.to_string()))?;
-            if record.delivering || record.syncing || record.reclaiming {
+            if record.delivering || record.syncing || record.exporting || record.reclaiming {
                 return Err(CowWorkspaceError::InvalidInput(
                     "delivery already active or workspace reclaiming".into(),
                 ));
@@ -70,7 +70,8 @@ impl CowWorkspaceManager {
             }
             if let Ok(captured) = &outcome {
                 if let Some((evidence, manifest)) = captured {
-                    record.verified_flushed_manifest = Some(manifest.clone());
+                    record.verified_flushed_manifest =
+                        Some((evidence.patch_file_name.clone(), manifest.clone()));
                     if !exiting {
                         record.handoff = Some(evidence.clone());
                         record.delivery = Some(super::DeliveryStatus::Prepared);

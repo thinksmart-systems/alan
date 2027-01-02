@@ -69,6 +69,7 @@ impl CowWorkspaceManager {
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
             if record.delivering
                 || record.syncing
+                || record.exporting
                 || record.reclaiming
                 || record.workspace_dir.join(evidence::PENDING).try_exists()?
             {
@@ -151,19 +152,22 @@ impl CowWorkspaceManager {
                 "workspace `{workspace_ref}` has an unresolved conflict outcome"
             )));
         }
-        if let Ok(jpath) = journal::path(&system_store, workspace_ref) {
-            let unapplied = journal::read(&jpath)
-                .map_err(|_| {
-                    CowWorkspaceError::UnsafeReclamation(format!(
-                        "workspace `{workspace_ref}` sync journal is unreadable"
-                    ))
-                })?
-                .is_some_and(|intent| !intent.applied);
-            if unapplied {
-                return Err(CowWorkspaceError::UnsafeReclamation(format!(
-                    "workspace `{workspace_ref}` has an unconfirmed sync journal requiring inspection"
-                )));
-            }
+        let jpath = journal::path(&system_store, workspace_ref).map_err(|_| {
+            CowWorkspaceError::UnsafeReclamation(format!(
+                "workspace `{workspace_ref}` sync journal path is unavailable"
+            ))
+        })?;
+        let unapplied = journal::read(&jpath)
+            .map_err(|_| {
+                CowWorkspaceError::UnsafeReclamation(format!(
+                    "workspace `{workspace_ref}` sync journal is unreadable"
+                ))
+            })?
+            .is_some_and(|intent| !intent.applied);
+        if unapplied {
+            return Err(CowWorkspaceError::UnsafeReclamation(format!(
+                "workspace `{workspace_ref}` has an unconfirmed sync journal requiring inspection"
+            )));
         }
 
         // Freshly inspect the working tree before reclaiming.
@@ -187,18 +191,12 @@ impl CowWorkspaceManager {
             && record
                 .verified_flushed_manifest
                 .as_ref()
-                .is_some_and(|flushed| compute_diff_summary(flushed, &current).is_empty())
-            && system_store
-                .cow_workspace_evidence()
-                .ok()
-                .is_some_and(|dir| {
-                    record
-                        .handoff
-                        .as_ref()
-                        .is_some_and(|h| dir.join(&h.patch_file_name).is_file())
-                        || self
-                            .existing_flushed_patch_name(workspace_ref.as_str())
-                            .is_some_and(|name| dir.join(name).is_file())
+                .is_some_and(|(patch_name, flushed)| {
+                    compute_diff_summary(flushed, &current).is_empty()
+                        && system_store
+                            .cow_workspace_evidence()
+                            .ok()
+                            .is_some_and(|dir| dir.join(patch_name).is_file())
                 });
 
         if record.delivery == Some(DeliveryStatus::Conflict) && !has_flushed_patch {
@@ -216,5 +214,30 @@ impl CowWorkspaceManager {
         }
 
         self.discard_workspace_inner(workspace_ref, service, actor, true)
+    }
+
+    /// Exit cleanup helper excluding any workspaces intentionally retained by
+    /// fail-closed workstream safety checks.
+    pub(super) fn flush_remaining_excluding(
+        &self,
+        service: Option<&HostMountService>,
+        retained: &std::collections::BTreeSet<WorkspaceRef>,
+        actor: &str,
+    ) -> std::result::Result<super::ExitFlushReport, CowWorkspaceError> {
+        let mut report = super::ExitFlushReport::default();
+        let remaining: Vec<WorkspaceRef> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .workspaces
+                .keys()
+                .filter(|ws| !retained.contains(*ws))
+                .cloned()
+                .collect()
+        };
+        for ws_ref in remaining {
+            self.discard_workspace(&ws_ref, service, actor)?;
+            report.discarded_workspaces.push(ws_ref);
+        }
+        Ok(report)
     }
 }

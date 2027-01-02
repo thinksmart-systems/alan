@@ -472,3 +472,144 @@ async fn production_port_and_host_exit_enforce_clean_base_no_commit_and_safe_rec
         "pub fn v() -> u32 { 88 }\n"
     );
 }
+
+#[test]
+fn round2_hardening_covers_flushed_patch_binding_gitignore_branch_nested_dirty_and_sibling_gc() {
+    let temp = tempfile::tempdir().unwrap();
+    let host_repo = temp.path().join("repo");
+    fs::create_dir_all(&host_repo).unwrap();
+    fs::write(host_repo.join(".gitignore"), "*.local\n").unwrap();
+    fs::write(host_repo.join("main.rs"), "v0\n").unwrap();
+    init_git_repo(&host_repo);
+    git_commit_all(&host_repo, "base");
+
+    let (mgr, _) = manager_with_config(temp.path(), "inst-r2", |_| {});
+    let evidence_dir = temp
+        .path()
+        .join("System Store/services/agent-runtime/rollouts/cow-evidence");
+
+    // 1. [P2-2] Flushed manifest is bound to its exact patch_file_name; deleting v2 patch blocks reclaim.
+    let ws1 = mgr
+        .create_workspace(&host_repo, CreateWorkspaceOptions::default())
+        .unwrap();
+    let tree1 = mgr.workspace_tree_path(&ws1.workspace_ref).unwrap();
+    fs::write(tree1.join("main.rs"), "v1\n").unwrap();
+    let prov = IntentProvenance::new("ws-r2", "r1", "Patch binding").unwrap();
+    let _p1 = mgr.prepare_handoff(&ws1.workspace_ref, &prov).unwrap();
+    fs::write(tree1.join("main.rs"), "v2\n").unwrap();
+    let p2 = mgr
+        .deliver(&ws1.workspace_ref, &prov, None, true)
+        .unwrap()
+        .unwrap();
+    fs::remove_file(evidence_dir.join(&p2.patch_file_name)).unwrap();
+    assert!(matches!(
+        mgr.reclaim_workspace_if_safe(
+            &ws1.workspace_ref,
+            None,
+            "gc",
+            ReclaimPolicy {
+                allow_flushed_evidence: true,
+                ..Default::default()
+            }
+        ),
+        Err(CowWorkspaceError::UnsafeReclamation(_))
+    ));
+
+    // 2. [P2-3] Gitignored-only edit cannot create an empty branch commit, and mixed edit retains gitignored file.
+    let ws2 = mgr
+        .create_workspace(
+            &host_repo,
+            CreateWorkspaceOptions {
+                source_mode: SourceIsolationMode::CleanGitBase {
+                    expected_rev: None,
+                    require_clean_host_tree: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tree2 = mgr.workspace_tree_path(&ws2.workspace_ref).unwrap();
+    fs::write(tree2.join("notes.local"), "secret scratch\n").unwrap();
+    assert!(matches!(
+        mgr.export_to_git_branch(&ws2.workspace_ref, "feat/empty-ignored", &prov),
+        Err(CowWorkspaceError::NoChangesToExport)
+    ));
+    // Add a tracked change alongside the gitignored file -> branch exports tracked change,
+    // but reclaim MUST still withhold deletion so `notes.local` is not silently destroyed!
+    fs::write(tree2.join("main.rs"), "v-tracked\n").unwrap();
+    let exported = mgr
+        .export_to_git_branch(&ws2.workspace_ref, "feat/mixed-ignored", &prov)
+        .unwrap();
+    assert_eq!(exported.diff_summary.files_modified, 1);
+    assert_eq!(exported.diff_summary.files_added, 0);
+    assert!(matches!(
+        mgr.reclaim_workspace_if_safe(&ws2.workspace_ref, None, "gc", ReclaimPolicy::default()),
+        Err(CowWorkspaceError::UnsafeReclamation(_))
+    ));
+    assert!(tree2.join("notes.local").exists());
+
+    // 3. [P2-6] Nested fork inherits parent's `source_was_dirty` and `source_git_head` even after Host cleans/advances.
+    fs::write(host_repo.join("main.rs"), "dirty-host\n").unwrap();
+    let parent_rec = mgr
+        .prepare_workspace(&host_repo, CreateWorkspaceOptions::default(), None)
+        .unwrap();
+    assert!(parent_rec.source_was_dirty);
+    // Clean Host back to committed state before creating nested child from dirty parent.
+    fs::write(host_repo.join("main.rs"), "v0\n").unwrap();
+    let child_summary = mgr
+        .create_from(
+            &host_repo,
+            CreateWorkspaceOptions::default(),
+            Some(&parent_rec),
+        )
+        .unwrap();
+    assert!(child_summary.source_was_dirty);
+    assert_eq!(child_summary.source_git_head, parent_rec.source_git_head);
+    let _ = fs::remove_dir_all(&parent_rec.workspace_dir);
+
+    // 4. [P2-4] Startup GC retains SiblingVolumeCow metadata when external sibling tree_path is unmounted/absent.
+    let dead_inst = temp
+        .path()
+        .join("System Store/workspaces/inst-dead-sibling");
+    let dead_ws_dir = dead_inst.join("cow-ws-sibling");
+    fs::create_dir_all(&dead_ws_dir).unwrap();
+    fs::write(
+        dead_inst.join("instance.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "instance_id": "inst-dead-sibling",
+            "pid": 999_999_996u32,
+            "created_at_ms": 1u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dead_ws_dir.join(BASE_MANIFEST_FILE),
+        serde_json::to_vec(&super::manifest::TreeManifest::default()).unwrap(),
+    )
+    .unwrap();
+    let missing_sibling = temp.path().join("unmounted-volume/ws/tree");
+    fs::write(
+        dead_ws_dir.join(WORKSPACE_META_FILE),
+        serde_json::to_vec(&super::gc::WorkspaceMetadata {
+            workspace_ref: "cow-ws-sibling".into(),
+            backing_kind: WorkspaceBacking::SiblingVolumeCow,
+            host_root: host_repo,
+            tree_path: missing_sibling,
+            sibling_root: Some(temp.path().join("unmounted-volume/ws")),
+            source_is_git: false,
+            source_git_head: None,
+            source_was_dirty: false,
+            created_at_ms: 1,
+            applied_to_host: false,
+            projected_grant_id: None,
+            projected_namespace_path: None,
+            excludes: vec![],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let (_fresh, gc) = manager_with_config(temp.path(), "inst-after-sibling", |_| {});
+    assert_eq!(gc.retained_unsafe_workspaces, 1);
+    assert!(dead_ws_dir.join(WORKSPACE_META_FILE).is_file());
+}

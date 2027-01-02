@@ -238,8 +238,13 @@ fn should_retain_orphan_workspace(
     else {
         return true;
     };
-    if !ws_meta.tree_path.is_dir() {
-        return false;
+    match fs::symlink_metadata(&ws_meta.tree_path) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return ws_meta.sibling_root.is_some()
+                || ws_meta.backing_kind == WorkspaceBacking::SiblingVolumeCow;
+        }
+        Ok(_) | Err(_) => return true,
     }
     match super::manifest::TreeManifest::scan(&ws_meta.tree_path, &ws_meta.excludes) {
         Ok(current) => {

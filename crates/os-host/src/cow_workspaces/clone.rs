@@ -194,10 +194,10 @@ pub(crate) fn remove_cloned_tree(
     backing_kind: WorkspaceBacking,
     sibling_root: Option<&Path>,
 ) -> Result<()> {
-    if backing_kind == WorkspaceBacking::GitWorktree
+    let is_linked_worktree = backing_kind == WorkspaceBacking::GitWorktree
         && host_root.exists()
-        && !tree_path.join(".git").is_dir()
-    {
+        && !tree_path.join(".git").is_dir();
+    if is_linked_worktree {
         let _ = Command::new("git")
             .env("LC_ALL", "C")
             .arg("-C")
@@ -205,16 +205,18 @@ pub(crate) fn remove_cloned_tree(
             .args(["worktree", "remove", "--force"])
             .arg(tree_path)
             .output();
+    }
+    if tree_path.exists() {
+        fs::remove_dir_all(tree_path)
+            .with_context(|| format!("remove cloned workspace tree {}", tree_path.display()))?;
+    }
+    if is_linked_worktree {
         let _ = Command::new("git")
             .env("LC_ALL", "C")
             .arg("-C")
             .arg(host_root)
             .args(["worktree", "prune"])
             .output();
-    }
-    if tree_path.exists() {
-        fs::remove_dir_all(tree_path)
-            .with_context(|| format!("remove cloned workspace tree {}", tree_path.display()))?;
     }
     if let Some(sibling_dir) = sibling_root
         && sibling_dir.exists()

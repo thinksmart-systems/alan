@@ -3,19 +3,47 @@
 //! Uses a temporary detached worktree so the Host repository's checked-out branch
 //! and working tree are never modified or clobbered.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 
-use super::WorkspaceRecord;
 use super::clone::is_git_repo_root;
 use super::hash::sha256_hex;
 use super::manifest::{ManifestEntry, TreeManifest, compute_diff_summary};
-use super::types::{CowWorkspaceError, FileChangeKind, GitBranchExportReport, IntentProvenance};
+use super::types::{
+    CowWorkspaceError, FileChangeKind, GitBranchExportReport, IntentProvenance, WorkspaceRef,
+};
+use super::{ManagerState, WorkspaceRecord};
+
+/// RAII guard clearing `record.exporting` on early return or panic.
+pub(super) struct ExportGuard {
+    state: Arc<Mutex<ManagerState>>,
+    workspace_ref: WorkspaceRef,
+}
+
+impl ExportGuard {
+    pub(super) fn new(state: Arc<Mutex<ManagerState>>, workspace_ref: &WorkspaceRef) -> Self {
+        Self {
+            state,
+            workspace_ref: workspace_ref.clone(),
+        }
+    }
+}
+
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = guard.workspaces.get_mut(&self.workspace_ref) {
+            record.exporting = false;
+        }
+    }
+}
 
 fn git_cmd(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -50,7 +78,9 @@ pub(crate) fn export_workspace_to_git_branch(
     let ref_check = git_cmd(host_root)
         .args(["check-ref-format", "--branch", branch_name])
         .output()?;
-    if !ref_check.status.success() {
+    if !ref_check.status.success()
+        || String::from_utf8_lossy(&ref_check.stdout).trim() != branch_name
+    {
         return Err(CowWorkspaceError::InvalidInput(format!(
             "invalid Git branch name `{branch_name}`"
         )));
@@ -122,16 +152,25 @@ pub(crate) fn export_workspace_to_git_branch(
         .output();
     let _ = git_cmd(host_root).args(["worktree", "prune"]).output();
 
-    let commit_oid = result?;
+    let (commit_oid, staged_paths) = result?;
+    let mut exported_manifest = base.clone();
+    for rel in &staged_paths {
+        if let Some(entry) = workspace_now.entries.get(rel) {
+            exported_manifest.entries.insert(rel.clone(), entry.clone());
+        } else {
+            exported_manifest.entries.remove(rel);
+        }
+    }
+    let committed_diff = compute_diff_summary(base, &exported_manifest);
     Ok((
         GitBranchExportReport {
             workspace_ref: workspace_ref.clone(),
             branch_name: branch_name.to_string(),
             commit_oid,
-            diff_summary,
+            diff_summary: committed_diff,
             provenance: provenance.clone(),
         },
-        workspace_now,
+        exported_manifest,
     ))
 }
 
@@ -143,7 +182,7 @@ fn apply_commit_and_branch(
     diff_summary: &super::types::DiffSummary,
     branch_name: &str,
     provenance: &IntentProvenance,
-) -> std::result::Result<String, CowWorkspaceError> {
+) -> std::result::Result<(String, BTreeSet<String>), CowWorkspaceError> {
     for changed in &diff_summary.changed_paths {
         let rel = &changed.path;
         let dst = temp_wt.join(rel);
@@ -170,6 +209,24 @@ fn apply_commit_and_branch(
             stage_out.status
         )));
     }
+    let cached_out = git_cmd(temp_wt)
+        .args(["diff", "--cached", "--name-only", "-z"])
+        .output()?;
+    if !cached_out.status.success() {
+        return Err(CowWorkspaceError::Other(anyhow::anyhow!(
+            "git diff --cached failed with status {}",
+            cached_out.status
+        )));
+    }
+    let staged_paths: BTreeSet<String> = cached_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect();
+    if staged_paths.is_empty() {
+        return Err(CowWorkspaceError::NoChangesToExport);
+    }
 
     let commit_msg = format!(
         "{}\n\nAlan-Workstream: {}\nAlan-Rollout: {}\n",
@@ -185,9 +242,7 @@ fn apply_commit_and_branch(
         commit_cmd.env("GIT_AUTHOR_EMAIL", "alan@local");
         commit_cmd.env("GIT_COMMITTER_EMAIL", "alan@local");
     }
-    let commit_out = commit_cmd
-        .args(["commit", "--allow-empty", "-m", &commit_msg])
-        .output()?;
+    let commit_out = commit_cmd.args(["commit", "-m", &commit_msg]).output()?;
     if !commit_out.status.success() {
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
             "git commit failed with status {}",
@@ -225,7 +280,7 @@ fn apply_commit_and_branch(
         )));
     }
 
-    Ok(commit_oid)
+    Ok((commit_oid, staged_paths))
 }
 
 fn copy_entry_into_worktree(

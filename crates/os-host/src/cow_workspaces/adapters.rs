@@ -638,7 +638,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
                     manager.discard_workspace(&ws_ref, Some(&host_mount), "workstream-rollback")
                 })
                 .await;
-                return Err(err);
+                return Err(handoff::sanitize_port_error(CowWorkspaceError::Other(err)));
             }
         };
 
@@ -722,7 +722,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
                 );
                 Ok(handoff)
             }
-            Err(err) => Err(err.into()),
+            Err(err) => Err(handoff::sanitize_port_error(err)),
         }
     }
 
@@ -833,13 +833,13 @@ impl CowHostRuntime {
             .flush_managed_workspaces_on_exit(host_mount)
             .await;
         let manager = self.manager.clone();
-        // Revoke projections for non-retained clones before sweeping remaining arenas/branches.
+        // Revoke all projections for non-retained clones before sweeping remaining arenas/branches.
         if let Some(svc) = host_mount {
             for ws in manager.list_workspaces() {
                 if retained.contains(&ws.workspace_ref) {
                     continue;
                 }
-                if let Some(grant_id) = ws.projected_grant_id {
+                for grant_id in manager.projected_grant_ids(&ws.workspace_ref) {
                     let _ = svc.revoke(&grant_id, "host-exit");
                 }
             }
