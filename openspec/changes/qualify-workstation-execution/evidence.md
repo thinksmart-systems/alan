@@ -176,7 +176,7 @@ All three Clippy steps and execution-count checks passed. These counts exclude s
 
 ## Follow-up checks through `3fbc2c38c`
 
-The delivery PR retains the original `17ee94d10` base. Three later commits change the Linux fixture, test workflow and recovery diagnostics only.
+The evidence PR retains the original `17ee94d10` base. Three later commits change the Linux fixture, test workflow and recovery diagnostics only.
 
 - [The first Linux job](https://github.com/thinksmart-systems/alan/actions/runs/53211373447/job/164781210502) submitted a private Git program and inspected Rust tools in one request. The existing policy correctly rejected the sequence. At `97a39f852`, [independent read requests](https://github.com/thinksmart-systems/alan/actions/runs/53214473663/job/164791011360) identified Git, rustc 1.97.0 and Cargo 1.97.0 on the selected backend. The test thread then exhausted its stack. The next fixture separates the asynchronous stages and runs native and Guest qualification in independent jobs with the same verified inputs.
 - [Linux J3](https://github.com/thinksmart-systems/alan/actions/runs/53211373565/job/164780937509) reported a change to the B receipt during cleanup. A regression test demonstrated that this assertion could hide a prior error. The harness now preserves all errors and still checks final writes. [The rerun](https://github.com/thinksmart-systems/alan/actions/runs/53214473661/job/164790999979) passed all ten Linux checks. Only the Mac GUI was outside scope. The first failure remains unexplained.
@@ -187,3 +187,55 @@ The delivery PR retains the original `17ee94d10` base. Three later commits chang
 Current CI status and outstanding platform evidence are tracked in [#1847](https://github.com/thinksmart-systems/alan/issues/1847).
 
 Operated runtime: macOS arm64 with temporary filesystems, local Seatbelt processes, a real temporary NFS mount, scoped CLI, GUI and TUI fixtures, local loopback services, and isolated Linux containers. No paid provider, release, installed runtime replacement or automatic merge.
+
+## Integration on `9f7bd686d`
+
+[Candidate](https://github.com/thinksmart-systems/alan/commit/9f7bd686ddec0e5a12ec519a6392c633922730b1) and [CI merge](https://github.com/thinksmart-systems/alan/commit/eb564317b6d52c9d6497301bc31e6ccf3a895e35) have the same Git tree `ab7f2b4684faf96ab03c095bfa0ac13570bebcef`. [#1852](https://github.com/thinksmart-systems/alan/pull/1852) compares against an integration branch with the earlier implementation already present. Passing those checks cannot substitute for review of the underlying branches.
+
+### Local repeat
+
+A shared target previously included one test unique to main. We discarded that run. We reran the terminal command above with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`. All 5,960 root names, suites and ignore flags matched the earlier isolated selection. Nextest passed 5,933 root tests, 649 GUI tests and 133 iOS client tests with 27, 13 and 0 default skips. This includes the 14 macOS NFS tests and the Seatbelt controls. Quality, 51 harness cases, 12 deployment checks, Linux arm64 cross-Clippy, 5 Quint models, 106 OpenSpec items and 35 strict change validations passed. The two J6 transfer cases now observe the Store before rendering progress. Both size modes passed three alternating repetitions.
+
+All 11 Golden checks executed on macOS. J1–J6 counts were 3/6/3/9/4/2. The CLI SHA-256 was `48abb3fd87d9d299cbcda506dc24a9a36e71eb108df180959aa42f2994e21d15`. [Linux](https://github.com/thinksmart-systems/alan/actions/runs/53227863575/job/164833897155) ran 3/6/3/9/4/1 with only the macOS GUI out of scope. The first J3 failure remains unexplained. Local combination `2fe5e2d94` includes main `feeeca9aa`, this candidate and documentation `88e599e33`. It passed the changed GUI suite (652 runs, 13 skipped), both J6 checks, the fast suite and strict OpenSpec. The full run above belongs to the candidate.
+
+Eight CLI/RPC comparisons over 52 documents, 12 client checks and eight supplemental invocations of five ignored tests passed. Manual lookup and automatic recall are different paths. Automatic candidate recall was 18/18, final recall at four was 11/18 and correct abstention was 2/6. [Search](search-evidence.md) reports the paired rerun. Two APFS ABBA rounds measured median clone and time to first usable build as follows.
+
+| Files | Fallback clone / usable (ms) | Native clone / usable (ms) |
+| ---: | ---: | ---: |
+| 1 | 102.44 / 120.86 | 139.32 / 165.16 |
+| 2,048 | 522.74 / 549.11 | 176.94 / 200.43 |
+
+Hash and pack counters each reported 1,048,827 bytes per sample. Fallback copied about 33 MiB per file tree through file APIs. Native copied zero through those APIs. The process write counter stayed at 1,060,864 bytes in all 16 samples. It excludes child processes and does not measure device writes. A single cached file took longer on Native.
+
+The diff mutation gate for #1852 selected two test modules at `137082b37` and reported `failed_zero_work`. Only the AlanOS workflow changed between that revision and `9f7bd686d`. A separate run caught all 25 mutations in Document and FidBuffer. This covers a small subset of the stack. The Eval dry run matched the CLI digest and ran zero paid tasks. There is no live comparison with `58bdf34b9`.
+
+### Linux and AlanOS at `9f7bd686d`
+
+[Native Linux](https://github.com/thinksmart-systems/alan/actions/runs/53227862911/job/164834162508) executed the official Rust and Git fixtures, isolated the read-only dependency, checked actual Git changes, revocation, cancellation and timeout. The normal scenario used one kernel probe batch and the reified namespace. A restricted PATH selected Landlock. Unavailable kernel features are tested with fixtures only.
+
+[Linux Guest](https://github.com/thinksmart-systems/alan/actions/runs/53227862911/job/164834162602) exercised a real FUSE mount, rootless OCI and KVM. The mounted test checked 1,300 names, ownership and mode, parallel reads, revocation, failure during an in-flight read and teardown. The earlier helper checks exercise forget directly. The OCI and KVM runs verified missing, corrupted and valid Rust inputs and checked that private build output did not change the source. Each ran one offline Rust test. Cargo originally failed to lock a file in OCI. Commit `27e35ff77` added flock for open descriptors. An isolated arm64 check confirmed exclusive acquisition, refusal under contention, unlock and reacquisition.
+
+[AlanOS](https://github.com/thinksmart-systems/alan/actions/runs/53227862886/job/164838288532) built both images and booted the installed Workstation under QEMU/KVM. The earlier probe after rollback had produced zero results and failed the guard. This run showed that UID 65534 initially had access to nested KVM. Only the transient test unit hid KVM. A real rootless OCI run on the rolled-back image saw FUSE, crun and Btrfs. It ran one offline Rust test using the same archive digest as the two Linux backends, `c6b59c31487d4ef451b9238806e226b5dee6abbd3db182ef9815eb95655e9ba4`. This exercises the temporary in-process Host with a matching integration executable. Apple Container, a released CLI and physical workstation remain unqualified.
+
+### Abandoned MountFs views
+
+At `9f7bd686d` two new checks timed out with private fids remaining in a shared backing server. One dropped the view. The other interrupted the caller after the first Discard reached the backend. [The fix](https://github.com/thinksmart-systems/alan/commit/af53794346ddfd918f945792350374938bccbcaf) transfers the detached handles to a cleanup task. Dropping the last state synchronously releases kernel leases and schedules Discard within an active Tokio runtime. Explicit teardown waits for the cleanup task and transfers the leases to it. The two cases now observe zero live fids and zero Clunks. All 36 MountFs contracts passed. The incremental mutation gate for this commit caught six mutations, with two unviable and none missed or timed out. An unavailable backend or stopped runtime cannot acknowledge cleanup.
+
+### Qualification for `af5379434`
+
+[Candidate](https://github.com/thinksmart-systems/alan/commit/af53794346ddfd918f945792350374938bccbcaf) and [CI merge](https://github.com/thinksmart-systems/alan/commit/1e6eaae10444d26e72174d556bbf5c560cca3ea4) share tree `11ffa696567ffb6d0e300c410b0bb9301d8090a5`. All previous root test names, suites and skip flags matched. Only the two new cleanup tests were added. Local Nextest passed 5,935 root, 649 GUI and 133 iOS client tests, with 27, 13 and 0 skipped. Quality, fast checks, strict OpenSpec, five Quint models, Linux arm64 Clippy, 12 deployment and 51 harness checks passed. All 11 Golden checks ran, with the same 27 executions on macOS. The CLI SHA-256 was `c870d61f73b20b23bcc34ba48f7fd396ac51f036fe7cf24b981638a777d931d0`. The CLI/RPC comparison, client suite and eight supplemental executions passed again. Recall counts were unchanged.
+
+The [paired search measurements](search-evidence.md) include this revision. Two more APFS ABBA rounds under high build load gave the following medians. Copy, digest, pack and process write counts remained unchanged.
+
+| Files | Fallback clone / usable (ms) | Native clone / usable (ms) |
+| ---: | ---: | ---: |
+| 1 | 235.45 / 261.53 | 258.03 / 295.86 |
+| 2,048 | 3442.95 / 3476.78 | 411.35 / 444.83 |
+
+[Linux Golden](https://github.com/thinksmart-systems/alan/actions/runs/53231459175/job/164845515428) repeated all ten applicable checks with the macOS-only GUI skipped. [Desktop and scripted-provider checks](https://github.com/thinksmart-systems/alan/actions/runs/53231459175/job/164845515790) passed separately. [Native Linux](https://github.com/thinksmart-systems/alan/actions/runs/53231459021/job/164845682363) again selected the reified namespace and the Landlock fallback in the respective scenarios. The [Guest job](https://github.com/thinksmart-systems/alan/actions/runs/53231459021/job/164845682376) repeated the real FUSE mount, OCI, KVM and five workstation cases. Both isolated workloads ran one Rust test with the same digest recorded above.
+
+The [installed AlanOS Workstation](https://github.com/thinksmart-systems/alan/actions/runs/53231459023/job/164849436688) switched to v2 and rolled back to v1. UID 65534 ran the OCI integration case and the embedded Rust test on kernel 6.19.14-101.fc42.x86_64. Both passed. The Rust archive digest matched both Linux jobs. This check uses the integration executable and the same scope as the previous boot.
+
+The [Linux workspace](https://github.com/thinksmart-systems/alan/actions/runs/53231459175/job/164845515456) passed 5,938 tests. [Hosted macOS](https://github.com/thinksmart-systems/alan/actions/runs/53231459175/job/164845515452) passed 5,946. Each skipped 27 and executed both new cleanup tests. There were 18 successful PR checks and three skips (Alan Comp, APNs Wake Bridge and coverage). After all three workflows passed, Eval dry-run verified the candidate and CLI digest again. The receipt has `ci_green=true`, `passed=false` and only `zero_tasks_executed` remaining. Zero model tasks cost $0. There is no authorized live score or regression delta.
+
+Operated runtime: macOS arm64 with temporary Hosts, local mock services, Seatbelt, APFS and a temporary read-only NFS mount. Hosted Linux and macOS, real FUSE, rootless OCI, KVM and a disposable AlanOS workstation were also exercised. No Apple Container, iOS device, physical desktop qualification, paid turn, release or merge.

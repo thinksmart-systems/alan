@@ -32,3 +32,35 @@ The selected search suite passed 29 tests plus the separately executed measureme
 The implementation at `213035967` and its integration at `e0e556a2d` have the same stable patch ID, `6f2f6181b8fe055f7677c57bf2a7bd3694622d99`. The comparison base contains #1825. This evidence covers search, leaving the full development trial and successor comparison in their existing tasks.
 
 A separate shared-tree check used six files and the Native and Namespace implementations. Both found a three-byte CJK match starting at byte 65,535, produced no prefix result for invalid UTF-8 and failed an explicit grep of that file. Both also respected exclusions, explicit re-inclusion, empty results and limit-one truncation. The Native path omitted the opened file from observations on decoding failure. The regression failed before `24b8bf132` and passed after recording the observation on successful open. A direct build of the affected tool modules passed 33 tests, with one measurement skipped.
+
+## Integrated repeat on `9f7bd686d`
+
+Two further ABBA rounds used the saved `241446052` baseline test executable with the measurement fixture and the exact `alan-tools` test executable from `9f7bd686d`. Their SHA-256 digests start with `23e8c5bc93f6bb35` and `7945158e35e7635b`. The fixture body is byte-identical. The new meter also implements Discard. All eight invocations passed, with 256 queries in total. Each cell shows medians of four first calls and twelve repeats in milliseconds. Each process created its own input and used it across its cases. System caches remained warm. The binaries came from separate debug builds. Concurrent build load and profile differences limit the timing comparison.
+
+|Backend|Case|A ms first / repeat|B ms first / repeat|A requests / stats|B requests / stats|Read bytes A and B|
+|---|---|---:|---:|---:|---:|---:|
+| native | first | 275.23 / 262.64 | 19.32 / 17.44 | – | – | – |
+| native | late | 257.32 / 286.50 | 364.89 / 329.01 | – | – | – |
+| native | absent | 568.87 / 662.93 | 996.73 / 678.24 | – | – | – |
+| native | all | 875.96 / 875.95 | 664.49 / 720.00 | – | – | – |
+| namespace | first | 4.58 / 2.87 | 3.78 / 3.35 | 18 / 4 | 18 / 4 | 1813 |
+| namespace | late | 26.22 / 24.29 | 26.96 / 27.86 | 612 / 202 | 413 / 3 | 1815 |
+| namespace | absent | 152.06 / 110.04 | 100.04 / 94.85 | 1209 / 202 | 1209 / 202 | 4889 |
+| namespace | all | 96.34 / 73.60 | 194.77 / 90.22 | 1209 / 202 | 1209 / 202 | 4889 |
+
+The most reliable saving for the selective glob is 199 fewer metadata requests with identical reply data. Its elapsed time increased slightly here. The median time to the first Native match decreased in both measurement sets. Exhaustive and absent timings varied in both directions across measurement sets. No general speedup is established.
+
+## Cleanup follow-up on `af5379434`
+
+The same two ABBA rounds used the previous baseline binary and the candidate binary with SHA-256 prefix `ad955f1bfcf48333`. The same assertions passed for 256 queries. The first Native hit again improved. Namespace filtering retained the request reduction and the same read payload. Repeated selective calls took longer. Host load was high. Use the operation counts when assessing the change in work.
+
+|Backend|Case|A ms first / repeat|B ms first / repeat|A requests / stats|B requests / stats|Read bytes A and B|
+|---|---|---:|---:|---:|---:|---:|
+| native | first | 475.94 / 592.47 | 44.61 / 36.24 | – | – | – |
+| native | late | 657.91 / 651.60 | 787.76 / 843.28 | – | – | – |
+| native | absent | 1624.36 / 1571.51 | 1994.55 / 2300.72 | – | – | – |
+| native | all | 1417.65 / 1601.20 | 2441.43 / 1909.23 | – | – | – |
+| namespace | first | 25.96 / 12.16 | 9.09 / 4.39 | 18 / 4 | 18 / 4 | 1813 |
+| namespace | late | 56.70 / 37.84 | 52.64 / 185.03 | 612 / 202 | 413 / 3 | 1815 |
+| namespace | absent | 472.66 / 223.76 | 594.64 / 422.43 | 1209 / 202 | 1209 / 202 | 4889 |
+| namespace | all | 435.98 / 319.07 | 367.43 / 566.81 | 1209 / 202 | 1209 / 202 | 4889 |
