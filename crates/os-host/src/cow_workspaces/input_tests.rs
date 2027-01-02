@@ -347,6 +347,61 @@ fn linked_checkout_preserves_full_input_with_an_independent_head_and_index() {
 }
 
 #[test]
+fn nested_fallback_keeps_private_commits_after_the_parent_retires() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, host) = linked_project(temp.path());
+    let registry = || git(&host, &["worktree", "list", "--porcelain"]);
+    let before = registry();
+    let tip = git(&host, &["rev-parse", "HEAD"]);
+    let parent = manager.create_workspace(&host, Default::default()).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(parent.backing_kind, WorkspaceBacking::NativeCow);
+    let parent = manager.parent_input(parent.workspace_ref.as_str()).unwrap();
+    git(&parent.tree_path, &["add", "file"]);
+    git(
+        &parent.tree_path,
+        &["commit", "--no-gpg-sign", "-m", "parent"],
+    );
+    let commit = git(&parent.tree_path, &["rev-parse", "HEAD"]);
+    assert_ne!(commit, tip);
+    fs::write(parent.tree_path.join("file"), "unstaged").unwrap();
+    let child = manager
+        .create_from(
+            &host,
+            CreateWorkspaceOptions {
+                fallback_policy: CloneFallbackPolicy::ForceCrossVolumeFallback,
+                ..Default::default()
+            },
+            Some(&parent),
+        )
+        .unwrap();
+    manager
+        .discard_workspace(&parent.workspace_ref, None, "test")
+        .unwrap();
+    let tree = manager.workspace_tree_path(&child.workspace_ref).unwrap();
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(git(&tree, &["show", "HEAD:file"]), "dirty");
+    assert_eq!(git(&tree, &["show", ":file"]), "dirty");
+    assert_eq!(fs::read(tree.join("file")).unwrap(), b"unstaged");
+    assert_eq!(fs::read(tree.join("new")).unwrap(), b"untracked");
+    assert!(!tree.join("removed").exists());
+    assert_eq!(git(&host, &["rev-parse", "HEAD"]), tip);
+    let prov = IntentProvenance::new("work", "rollout", "apply").unwrap();
+    let preview = manager
+        .prepare_handoff(&child.workspace_ref, &prov)
+        .unwrap();
+    manager
+        .sync_expected(&child.workspace_ref, &prov, &preview.patch_file_name)
+        .unwrap();
+    assert_eq!(fs::read(host.join("file")).unwrap(), b"unstaged");
+    assert_eq!(git(&host, &["rev-parse", "HEAD"]), tip);
+    manager
+        .discard_workspace(&child.workspace_ref, None, "test")
+        .unwrap();
+    assert_eq!(registry(), before);
+}
+
+#[test]
 fn matching_size_and_mtime_do_not_establish_content_identity() {
     let temp = tempfile::tempdir().unwrap();
     let (manager, host) = project(temp.path());
