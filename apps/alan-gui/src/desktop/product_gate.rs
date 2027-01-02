@@ -37,20 +37,18 @@ fn observe_update_transfer() -> anyhow::Result<()> {
     let mut seen = Vec::new();
     loop {
         h.flush_tasks();
-        let text = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-        let output = text.clone();
-        h.with_agent(move |_| {
-            let content = panel.text_content();
-            drop(spawn(async move {
-                output.replace(content.await);
-            }));
-        });
-        h.flush_tasks();
-        let text = text.borrow();
+        // Reading the panel pumps tasks and can finish the transfer. Only
+        // require terminal text if the store was already terminal before it.
         let st = h.with_agent(move |_| store.update.get_untracked());
+        let text = panel_text(&mut h, panel);
         assert!(st.applied_version.is_none());
         if !st.applying {
             assert!(st.progress_percent.is_none() && st.progress_stage.is_none());
+            assert!(
+                st.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("SHA-256"))
+            );
             assert!(
                 text.contains("SHA-256"),
                 "unexpected terminal state: {text}"

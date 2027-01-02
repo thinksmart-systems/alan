@@ -24,7 +24,7 @@
       "defaultAction":"SCMP_ACT_ERRNO",
       "syscalls":[
         {"action":"SCMP_ACT_ALLOW","names":[
-          "read","write","readv","writev","pread64","pwrite64","close","close_range","fcntl","ioctl",
+          "read","write","readv","writev","pread64","pwrite64","close","close_range","fcntl","flock","ioctl",
           "open","openat","creat","lseek","getdents","getdents64","stat","statx","lstat","fstat","newfstatat",
           "statfs","fstatfs","readlink","readlinkat","symlink","symlinkat","link","linkat","rename","renameat",
           "renameat2","unlink","unlinkat","mkdir","mkdirat","rmdir","access","faccessat","faccessat2","getcwd",

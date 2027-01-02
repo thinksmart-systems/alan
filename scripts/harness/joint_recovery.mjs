@@ -278,6 +278,7 @@ export async function observe(obs, defer, call, cli) {
     );
     if (phase === "release") assert(a.slice(a.indexOf(edits[0]) + 1).some(ok));
   }
+  const errors = [];
   try {
     await boot();
     for (const step of ["goal", "hold", "trace"]) {
@@ -315,19 +316,29 @@ export async function observe(obs, defer, call, cli) {
       await revoke();
       await denied("denyAgain");
     }
-  } finally {
-    try {
-      if (owner && !owner.isError) {
-        const s = await call("stop", { instance_id: owner.instance_id });
-        if (s.isError || !s.stopped) {
-          obs.log("stop_failed");
-          if (!obs.error) throw Error("stop");
-        }
-      }
-    } finally {
-      check();
-    }
+  } catch (error) {
+    // An interrupted edit may have written its receipt before turn() failed.
+    // Retain that error even if shutdown or the final boundary check also fails.
+    errors.push(error);
   }
+  try {
+    if (owner && !owner.isError) {
+      const s = await call("stop", { instance_id: owner.instance_id });
+      if (s.isError || !s.stopped) {
+        obs.log("stop_failed");
+        if (!obs.error) throw Error("stop");
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+  try {
+    check();
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, `joint recovery during ${obs.phase}`);
 }
 export const sources = (...extra) =>
   Object.fromEntries(

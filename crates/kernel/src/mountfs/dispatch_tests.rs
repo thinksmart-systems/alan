@@ -12,6 +12,8 @@ struct ProbeFs {
     released: Notify,
     live: std::sync::Mutex<HashSet<Fid>>,
     walk_calls: AtomicU64,
+    clunks: AtomicU64,
+    discard_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 impl ProbeFs {
     fn new(inner: Arc<dyn FileServer>) -> Self {
@@ -21,6 +23,8 @@ impl ProbeFs {
             released: Notify::new(),
             live: Default::default(),
             walk_calls: AtomicU64::new(0),
+            clunks: AtomicU64::new(0),
+            discard_gate: None,
         }
     }
 }
@@ -35,12 +39,16 @@ impl FileServer for ProbeFs {
     }
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.released.notify_one();
+        if let Some(gate) = &self.discard_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         self.inner.discard(fid).await?;
         self.live.lock().unwrap().remove(&fid);
         Ok(())
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunks.fetch_add(1, Ordering::SeqCst);
         self.released.notify_one();
         self.inner.clunk(fid).await?;
         self.live.lock().unwrap().remove(&fid);
@@ -70,6 +78,59 @@ impl FileServer for ProbeFs {
     async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.inner.remove(fid).await
     }
+}
+
+async fn abandoned_view(cancel_waiter: bool) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let backing = Arc::new(ProbeFs {
+        discard_gate: Some(gate.clone()),
+        ..ProbeFs::new(Arc::new(alan_ap::reference::MemFs::new()))
+    });
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/data",
+        InProcessTransport::new(backing.clone()),
+        crate::Access::ReadWrite,
+    );
+    let view = Arc::new(MountFs::new(ns));
+    for fid in [Fid::new(1), Fid::new(2)] {
+        view.walk(Fid::ROOT, fid, &["data".into(), "submit".into()])
+            .await
+            .unwrap();
+        view.open(fid, OpenMode::Write).await.unwrap();
+        view.write(fid, 0, b"42").await.unwrap();
+    }
+    assert_eq!(backing.live.lock().unwrap().len(), 2);
+    if cancel_waiter {
+        let fs = view.clone();
+        let waiter = tokio::spawn(async move { fs.discard_all().await });
+        tokio::time::timeout(Duration::from_secs(2), backing.released.notified())
+            .await
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+    } else {
+        drop(view);
+    }
+    gate.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !backing.live.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both private backing fids must be released");
+    assert_eq!(backing.clunks.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn abandoned_view_drop_discards_its_backing_fids() {
+    abandoned_view(false).await;
+}
+
+#[tokio::test]
+async fn abandoned_view_discard_survives_cancellation_of_the_waiter() {
+    abandoned_view(true).await;
 }
 
 #[tokio::test]

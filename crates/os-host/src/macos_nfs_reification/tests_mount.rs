@@ -1,6 +1,8 @@
 //! Verify local-only transport and isolated macOS mount lifecycle.
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use alan_ap::reference::MemFs;

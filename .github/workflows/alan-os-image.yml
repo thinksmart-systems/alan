@@ -11,6 +11,9 @@ on:
       - rust-toolchain.toml
       - crates/guest-mount/**
       - crates/os-host/build.rs
+      - crates/os-host/src/cow_workspaces/**
+      - crates/os-host/tests/cow_branch_arena_e2e.rs
+      - crates/os-host/tests/cow_branch_arena_e2e/**
       - deploy/alan-os/**
       - scripts/test_alan_os_deploy.mjs
       - .github/workflows/alan-os-image.yml
@@ -79,6 +82,23 @@ jobs:
         with:
           name: alan-linux-x86_64-bin
           path: deploy/alan-os/bin/alan
+          retention-days: 1
+          if-no-files-found: error
+
+      # Keep the test harness and the optional project dependency out of both images.
+      - name: Build the OCI promotion test with the same Guest inputs
+        run: |
+          set -euo pipefail
+          test_bin="$(cargo test --locked -p alan-os-host --test cow_branch_arena_e2e \
+            --no-run --message-format=json-render-diagnostics | jq -ers '
+              [.[] | select(.reason == "compiler-artifact" and .profile.test
+                and .target.name == "cow_branch_arena_e2e") | .executable]
+              | select(length == 1) | .[0]')"
+          install -m 0555 "$test_bin" "$RUNNER_TEMP/guest-test"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: alan-os-guest-test
+          path: ${{ runner.temp }}/guest-test
           retention-days: 1
           if-no-files-found: error
 
@@ -234,6 +254,14 @@ jobs:
           name: alan-linux-x86_64-bin
           path: deploy/alan-os/bin
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: alan-os-guest-test
+          path: ${{ runner.temp }}/probe
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-x86_64
+          path: ${{ runner.temp }}/guest
       - name: Reclaim runner disk space and install podman + QEMU/KVM
         run: |
           set -euo pipefail
@@ -437,6 +465,32 @@ jobs:
           vm_ssh '/usr/libexec/alan-os/verify-bootc-update-rollback.sh --mode host --phase verify-rolled-back --state-file /var/tmp/alan-os-bootc-e2e.env --expect-sku workstation --allow-no-tpm2 --allow-no-kvm --json'
 
           echo "Atomic bootc switch (v1 -> v2) and rollback (v2 -> v1) verified end-to-end!"
+
+          # Exercise the rolled-back workstation as a regular user without nested KVM.
+          scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" x86_64-unknown-linux-gnu
+          tar -cf - -C "$RUNNER_TEMP/probe" guest-test -C "$RUNNER_TEMP/guest" alan-rust.tgz |
+            vm_ssh 'mkdir -m 0755 /var/tmp/alan-ci && cd /var/tmp/alan-ci && tar --no-same-owner -xf - &&
+              chmod 0555 guest-test && chmod 0444 alan-rust.tgz'
+          # Some QEMU hosts expose nested KVM even to unprivileged accounts.
+          # Restrict only the OCI test unit, leaving the booted system unchanged.
+          vm_ssh 'if runuser -u nobody -- test -w /dev/kvm; then echo "Nested KVM writable before isolation"; fi'
+          scripts/require-linux-tests.sh ssh "${SSH_OPTS[@]}" root@127.0.0.1 \
+            'systemd-run --quiet --pipe --wait --collect --uid=nobody --working-directory=/var/tmp/alan-ci \
+              -p InaccessiblePaths=-/dev/kvm env -i PATH=/usr/bin:/bin bash -eu' <<'PROBE'
+          set -x
+          test "$(id -u)" != 0
+          test ! -w /dev/kvm
+          test -r /dev/fuse
+          test -w /dev/fuse
+          test -x /usr/bin/crun
+          test "$(stat -f -c %T .)" = btrfs
+          set +x
+          export ALAN_HOST_ONLY=private ALAN_TEST_GUEST_RUST="$PWD/alan-rust.tgz"
+          work="$(mktemp -d /var/tmp/w.XXXXXXXX)"
+          trap 'rm -rf "$work"' EXIT
+          export HOME="$work" TMPDIR="$work"
+          ./guest-test --ignored --nocapture --color never --exact linux_oci_requires_reviewed_host_promotion
+          PROBE
           vm_ssh 'systemctl poweroff' || true
           for _ in $(seq 1 30); do
             if ! sudo kill -0 "$QEMU_PID" 2>/dev/null; then
