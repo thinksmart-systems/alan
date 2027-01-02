@@ -244,24 +244,178 @@ async fn confined_trusted_retains_os_sandbox_and_never_silently_elevates_network
             )
             .await;
         assert!(escaped_write.is_err() || !outside_file.exists());
+    }
+}
 
-        // Seatbelt keeps (deny network*) even for Network-classified commands under --trust!
-        let local_net = seatbelt_trusted
-            .exec_with_timeout_and_capability(
-                "/usr/bin/python3 -c 'import socket; s=socket.socket(); s.settimeout(0.2); s.connect((\"127.0.0.1\", 1))'",
-                temp.path(),
-                None,
-                Some(alan_agent_protocol::ToolCapability::Network),
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_confined_trusted_denies_a_reachable_loopback_connection() {
+    let temp = TempDir::new().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let probe = format!(
+        r#"/usr/bin/python3 -I -S -c 'import errno, socket
+try:
+    with socket.create_connection(("127.0.0.1", {port}), 2):
+        print("connected")
+except PermissionError as error:
+    print(errno.errorcode[error.errno])
+    raise SystemExit(23)'"#
+    );
+    let sandbox = Sandbox::with_backend(
+        temp.path().to_owned(),
+        crate::tools::SandboxBackendKind::Seatbelt,
+    );
+    let network = Some(alan_agent_protocol::ToolCapability::Network);
+    let timeout = Some(std::time::Duration::from_secs(10));
+    let control = sandbox
+        .exec_with_timeout_and_capability(&probe, temp.path(), timeout, network)
+        .await
+        .unwrap();
+    assert_eq!(control.exit_code, 0, "{}", control.stderr);
+    assert_eq!(control.stdout.trim(), "connected");
+    listener.accept().unwrap();
+
+    let denied = sandbox
+        .with_trust_posture(crate::policy::TrustPosture::ConfinedTrusted)
+        .exec_with_timeout_and_capability(&probe, temp.path(), timeout, network)
+        .await
+        .unwrap();
+    assert_eq!(denied.isolation.actual, "seatbelt");
+    assert_eq!(denied.exit_code, 23, "{}", denied.stderr);
+    assert!(matches!(denied.stdout.trim(), "EPERM" | "EACCES"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn seatbelt_system_executables_do_not_grant_access_as_operands() {
+    let temp = TempDir::new().unwrap();
+    let sandbox = Sandbox::with_backend(
+        temp.path().to_owned(),
+        crate::tools::SandboxBackendKind::Seatbelt,
+    );
+    for command in [
+        "/usr/bin/git status",
+        "env LANG=C /usr/bin/python3 -c 'print(1)'",
+    ] {
+        sandbox
+            .validate_command_paths(command, temp.path(), PathCheckMode::ProtectedOnly, None)
+            .unwrap();
+        assert!(
+            sandbox
+                .validate_command_paths(command, temp.path(), PathCheckMode::Full, None)
+                .is_err()
+        );
+    }
+    for command in [
+        "cat /usr/bin/git",
+        "/usr/bin/python3 -c 'print(1)' /usr/bin/python3",
+        "printf x > /usr/bin/git",
+        "/usr/bin/git status > .git/config",
+        "/usr/bin/git status < /usr/bin/python3",
+        "/usr/bin/unsupported",
+    ] {
+        let error = sandbox
+            .validate_command_paths(command, temp.path(), PathCheckMode::ProtectedOnly, None)
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("outside host_mount") || message.contains("protected subpath"),
+            "{command}: {message}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_preserves_git_directory_identity() {
+    use std::os::unix::fs::MetadataExt;
+    let project = TempDir::new().unwrap();
+    let sandbox = Sandbox::with_backend(
+        project.path().to_owned(),
+        crate::tools::SandboxBackendKind::Seatbelt,
+    );
+    // Empty directories distinguish the sandbox decision from ENOTEMPTY.
+    for name in [
+        "ordinary",
+        ".git",
+        ".git/modules/lib",
+        ".git/worktrees/other",
+    ] {
+        let dir = project.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = dir.metadata().unwrap().ino();
+        let output = sandbox
+            .build_confined_program_command(
+                std::path::Path::new("/bin/rmdir"),
+                &[name.to_owned()],
+                project.path(),
+                false,
             )
-            .await;
-        if let Ok(out) = local_net {
-            assert_ne!(
-                out.exit_code, 0,
-                "Seatbelt must keep network denied in ConfinedTrusted; stdout={} stderr={}",
-                out.stdout, out.stderr
+            .unwrap()
+            .env("LC_ALL", "C")
+            .output()
+            .await
+            .unwrap();
+        if name == "ordinary" {
+            assert!(output.status.success(), "{output:?}");
+            assert!(!dir.exists());
+        } else {
+            assert!(!output.status.success(), "{name}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+                "{output:?}"
             );
+            assert_eq!(dir.metadata().unwrap().ino(), identity);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_supports_detached_git_init_and_ordinary_project_commits() {
+    let project = TempDir::new().unwrap();
+    let sandbox = Sandbox::with_backend(
+        project.path().to_owned(),
+        crate::tools::SandboxBackendKind::Seatbelt,
+    );
+    // The package fetcher initializes a private, detached Git directory.
+    let git = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null /usr/bin/git";
+    let init = sandbox
+        .exec(
+            &format!("{git} --git-dir=store --work-tree=. init --quiet --template="),
+            project.path(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.exit_code, 0, "{}", init.stderr);
+    assert!(project.path().join("store/HEAD").is_file());
+
+    // A normal checkout already owns its protected config and hooks.
+    let repo = project.path().join("checkout");
+    let setup = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["init", "--quiet", "--template="])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let config = std::fs::read(repo.join(".git/config")).unwrap();
+    let commit = sandbox
+        .exec(
+            &format!("printf test > demo && {git} add demo && {git} -c user.name=Fixture -c user.email=fixture@example.invalid commit --no-gpg-sign -qm initial && {git} status --porcelain && {git} show HEAD:demo"),
+            &repo,
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit.exit_code, 0, "{}", commit.stderr);
+    assert_eq!(commit.stdout, "test");
+    assert_eq!(std::fs::read(repo.join(".git/config")).unwrap(), config);
 }
 
 #[tokio::test]
