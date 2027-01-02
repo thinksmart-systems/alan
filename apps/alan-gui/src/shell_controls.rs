@@ -44,7 +44,7 @@ pub(crate) fn handle_escape(store: Store) {
         return;
     }
     if store.desktop.delegation.get_untracked() {
-        store.desktop.delegation.set(false);
+        store.close_delegation();
         return;
     }
     if store.desktop.scope_open.get_untracked() {

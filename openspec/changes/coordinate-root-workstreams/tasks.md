@@ -48,3 +48,7 @@ See [P4–P7 delivery sequence](design.md#p4p7-delivery-sequence) for subsequent
 ## 12. Reliable results at Root
 - [x] Verify individual dispatch results and continued work against the current scope and original evidence.
 - [x] Exercise desktop and Host restarts, separate acknowledgement and no replay in the native product gate.
+
+## 13. Addressed tasks in Root
+- [x] Select the existing project or checkpoint review from an addressed natural-language draft. Keep the user's authority and revalidate the destination.
+- [x] Verify ambiguous and qualified names, exact tasks, stale targets, Root focus and recovered results through native and Host tests.

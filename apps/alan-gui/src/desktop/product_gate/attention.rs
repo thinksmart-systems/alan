@@ -2,6 +2,25 @@ use super::*;
 use nsh_core::{EventKind, EventPayload, MountItem};
 use nsh_ui_sdk::AgentCoreHarness;
 
+pub(in crate::desktop) fn button_id(items: &[MountItem], expected: &str) -> Option<u32> {
+    let mut ids = items.iter().filter_map(|item| match item {
+        MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(expected) => {
+            Some(*id)
+        }
+        _ => None,
+    });
+    let id = ids.next()?;
+    assert!(ids.next().is_none(), "ambiguous {expected}");
+    Some(id)
+}
+
+fn press(h: &mut AgentCoreHarness, id: u32) {
+    assert!(
+        h.core_mut()
+            .component_event(id, EventKind::Press, &EventPayload::None)
+    );
+}
+
 // Native Press only. GUI automation IPC intentionally cannot grant approvals.
 pub(in crate::desktop) fn press_id(h: &mut AgentCoreHarness, expected: &str) -> String {
     let core = h.core_mut();
@@ -9,20 +28,14 @@ pub(in crate::desktop) fn press_id(h: &mut AgentCoreHarness, expected: &str) -> 
         .commit()
         .unwrap_or_else(|| panic!("no frame for {expected}"));
     let mut labels = String::new();
-    let mut target = None;
-    for item in frame.items {
-        match item {
-            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(expected) => {
-                assert!(target.replace(id).is_none(), "ambiguous {expected}");
-            }
-            MountItem::Text { text, .. } => {
-                labels.push_str(&text.text);
-                labels.push('\n');
-            }
-            _ => {}
+    for item in &frame.items {
+        if let MountItem::Text { text, .. } = item {
+            labels.push_str(&text.text);
+            labels.push('\n');
         }
     }
-    let id = target.unwrap_or_else(|| panic!("missing {expected}: {labels}"));
+    let id =
+        button_id(&frame.items, expected).unwrap_or_else(|| panic!("missing {expected}: {labels}"));
     assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
     labels
 }
@@ -71,23 +84,10 @@ fn wait_button(h: &mut AgentCoreHarness, expected: &str) -> u32 {
     loop {
         let core = h.core_mut();
         core.run_component_tasks();
-        if let Some(id) = core.commit().and_then(|frame| {
-            let mut cards = frame.items.into_iter().filter_map(|item| match item {
-                MountItem::ViewProps { id, props }
-                    if props.test_id.as_deref() == Some(expected) =>
-                {
-                    Some(id)
-                }
-                _ => None,
-            });
-            let id = cards.next()?;
-            assert_eq!(
-                cards.next(),
-                None,
-                "only the input owner can review requests"
-            );
-            Some(id)
-        }) {
+        if let Some(id) = core
+            .commit()
+            .and_then(|frame| button_id(&frame.items, expected))
+        {
             break id;
         }
         assert!(Instant::now() < deadline, "no {expected} in Root chat");
@@ -115,6 +115,12 @@ fn project_decisions() -> anyhow::Result<()> {
         store.start();
         store.attach(host);
         on_host_event("inspect", move |_| store.open_agents_monitor());
+        on_host_event("compose", move |value| {
+            let cmd = value.as_str().unwrap();
+            store.draft.set(cmd.to_owned());
+            crate::canvas::submit_composer_or_slash(store, false);
+            assert_eq!(store.draft.get(), cmd);
+        });
         on_host_event("delegate", move |value| {
             let cmd = value.as_str().unwrap();
             store.draft.set(cmd.to_owned());
@@ -237,7 +243,8 @@ fn project_decisions() -> anyhow::Result<()> {
         assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
         return Ok(());
     }
-    let direct = std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("direct");
+    let natural = std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("natural");
+    let direct = natural || std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("direct");
     let from_root = direct || std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("inline");
     let mut projects = Vec::new();
     let original = h.with_agent(move |_| store.desktop.active_id());
@@ -295,6 +302,11 @@ fn project_decisions() -> anyhow::Result<()> {
             continue;
         }
         if from_root {
+            let addressed = if name == "alpha" {
+                "请在 alpha/shared 项目中核对 digest-for-alpha"
+            } else {
+                "In the beta/shared project, check digest-for-beta"
+            };
             if let Some(button) = resume {
                 assert_eq!(name, "alpha");
                 h.with_agent(move |_| {
@@ -314,6 +326,26 @@ fn project_decisions() -> anyhow::Result<()> {
                     EventKind::Press,
                     &EventPayload::None
                 ));
+            } else if natural {
+                if name == "alpha" {
+                    let before = rt.block_on(session.shell.ls("/agent"))?;
+                    h.core_mut()
+                        .host_event("compose", &serde_json::json!("请在 shared 项目中核对报告"));
+                    h.with_agent(move |_| {
+                        assert!(!store.desktop.delegation.get());
+                        assert!(
+                            store
+                                .toast
+                                .get()
+                                .unwrap()
+                                .0
+                                .starts_with("Draft kept. Name one")
+                        );
+                    });
+                    assert_eq!(rt.block_on(session.shell.ls("/agent"))?, before);
+                }
+                h.core_mut()
+                    .host_event("compose", &serde_json::json!(addressed));
             } else if direct {
                 h.core_mut().host_event(
                     "delegate",
@@ -325,6 +357,8 @@ fn project_decisions() -> anyhow::Result<()> {
             }
             let body = if resume.is_some() {
                 "fresh-for-alpha".to_owned()
+            } else if natural {
+                addressed.into()
             } else if direct {
                 format!("!digest-for-{name}")
             } else {
@@ -332,18 +366,12 @@ fn project_decisions() -> anyhow::Result<()> {
             };
             let core = h.core_mut();
             let frame = core.commit().expect("project goal editor");
-            let review = frame
-                .items
-                .iter()
-                .find_map(|x| match x {
-                    MountItem::ViewProps { id, props }
-                        if props.test_id.as_deref() == Some("alan.root.review") =>
-                    {
-                        Some(*id)
-                    }
-                    _ => None,
-                })
-                .unwrap();
+            let action = if natural {
+                "alan.root.confirm"
+            } else {
+                "alan.root.review"
+            };
+            let review = button_id(&frame.items, action).unwrap();
             let mut edits = frame.items.iter().filter_map(|m| match m {
                 MountItem::Create { id, .. } if core.listens(*id, EventKind::ChangeText) => {
                     Some(*id)
@@ -394,40 +422,31 @@ fn project_decisions() -> anyhow::Result<()> {
                 rt.block_on(session.shell.ls("/agent")).unwrap(),
                 before_agents
             );
-            let change = |h: &mut AgentCoreHarness, text: String| {
-                assert!(h.core_mut().component_event(
-                    editor,
-                    EventKind::ChangeText,
-                    &EventPayload::Text { text, count: 1 }
-                ));
-            };
-            change(&mut h, "outdated".into());
-            assert!(
-                h.core_mut()
-                    .component_event(review, EventKind::Press, &EventPayload::None)
-            );
-            let confirm = h
-                .core_mut()
-                .commit()
-                .unwrap()
-                .items
-                .into_iter()
-                .find_map(|x| match x {
-                    MountItem::ViewProps { id, props }
-                        if props.test_id.as_deref() == Some("alan.root.confirm") =>
-                    {
-                        Some(id)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            change(&mut h, body.clone());
-            // Simulate a late press against an obsolete review before repaint.
-            let _ = h
-                .core_mut()
-                .component_event(confirm, EventKind::Press, &EventPayload::None);
-            press_id(&mut h, "alan.root.review");
-            press_id(&mut h, "alan.root.confirm");
+            if natural {
+                press(&mut h, review);
+            } else {
+                let change = |h: &mut AgentCoreHarness, text: String| {
+                    assert!(h.core_mut().component_event(
+                        editor,
+                        EventKind::ChangeText,
+                        &EventPayload::Text { text, count: 1 }
+                    ));
+                };
+                change(&mut h, String::new());
+                press(&mut h, review);
+                let invalid = h.core_mut().commit().unwrap();
+                assert!(button_id(&invalid.items, "alan.root.confirm").is_none());
+                change(&mut h, "outdated".into());
+                press(&mut h, review);
+                let confirm = wait_button(&mut h, "alan.root.confirm");
+                change(&mut h, body.clone());
+                // Simulate a late press against an obsolete review before repaint.
+                let _ =
+                    h.core_mut()
+                        .component_event(confirm, EventKind::Press, &EventPayload::None);
+                press_id(&mut h, "alan.root.review");
+                press_id(&mut h, "alan.root.confirm");
+            }
             if resume.is_some() {
                 let id = request.submission_id.clone();
                 let peer = wait(

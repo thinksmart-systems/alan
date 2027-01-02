@@ -719,6 +719,13 @@ impl Store {
         self.scan_with_feedback(false);
     }
 
+    pub(crate) fn close_delegation(&self) {
+        self.desktop.delegation.set(false);
+        self.desktop.route.set(None);
+        self.desktop.dispatch.set(None);
+        self.desktop.resuming.set(None);
+    }
+
     pub(crate) fn delegate(&self) {
         self.desktop.route.set(None);
         self.desktop.menu.set(None);

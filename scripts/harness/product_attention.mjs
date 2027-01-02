@@ -58,15 +58,16 @@ export async function recoverQuestions(cli, tests, root) {
   const inline = await exercise(cli, tests, root + "/inline", "inline");
   const interrupted = await exercise(cli, tests, root + "/interrupted", "interrupted");
   const direct = await exercise(cli, tests, root + "/direct", "direct");
-  return { inline, interrupted, direct };
+  const natural = await exercise(cli, tests, root + "/natural", "natural");
+  return { inline, interrupted, direct, natural };
 }
 
 export async function attention(cli, tests, root) {
   mkdir(root);
-  const { inline, interrupted, direct } = await recoverQuestions(cli, tests, root);
+  const { inline, interrupted, direct, natural } = await recoverQuestions(cli, tests, root);
   const noFinal = await exercise(cli, tests, root + "/no-final", "no-final");
   const unbound = await exercise(cli, tests, root + "/unbound", "unbound");
-  return { ...await exercise(cli, tests, root + "/monitor"), inline, direct, unbound, noFinal, interrupted };
+  return { ...await exercise(cli, tests, root + "/monitor"), inline, direct, natural, unbound, noFinal, interrupted };
 }
 
 function exercise(cli, tests, root, inline) {
@@ -74,7 +75,8 @@ function exercise(cli, tests, root, inline) {
     mkdir(root);
     const lab = new Lab(defer, cli, root);
     const provider = new Decisions(root, root);
-    if (inline === "direct") provider.release = lab.home + "/release-beta";
+    const direct = inline === "direct" || inline === "natural";
+    if (direct) provider.release = lab.home + "/release-beta";
     provider.noFinal = inline === "no-final";
     await lab.boot(provider, { durable: true, separateStore: inline === "unbound" });
     const env = { ...lab.env, ALAN_ATTENTION_FIXTURE: lab.home, ALAN_FIXTURE_BOOT: lab.boot_id };
@@ -83,7 +85,7 @@ function exercise(cli, tests, root, inline) {
     const unread = (name) =>
       JSON.parse(lab.cli("project", "inbox", "--path", lab.home + "/" + name, "--json")).unread_count;
     for (const name of ["alpha", "beta"]) {
-      const dir = lab.home + "/" + name + (inline === "direct" ? "/shared" : "");
+      const dir = lab.home + "/" + name + (direct ? "/shared" : "");
       fs.mkdirSync(dir, { recursive: true });
       const { project_key } = JSON.parse(lab.cli("project", "bind", dir, "--json"));
       if (inline) continue;
@@ -157,12 +159,12 @@ function exercise(cli, tests, root, inline) {
       assert.equal(lab.cli("ns", "ls", "/agent"), before, "answer through the original processes");
     } else {
       await exec(tests, scenario, opts);
-      if (inline === "direct") {
+      if (direct) {
         await exec(tests, scenario, { ...opts, env: { ...env, ALAN_REPLY_RESTART: "direct-running" } });
       }
     }
     await provider.drain();
-    if (inline === "direct") {
+    if (direct) {
       assert.equal(provider.decisions, 0);
       await verifyResults("direct");
       return { boot: lab.boot_id, total_calls: provider.calls };

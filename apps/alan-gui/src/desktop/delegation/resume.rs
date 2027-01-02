@@ -28,7 +28,7 @@ pub(crate) fn select_work(store: Store, item: &Choice) {
 
 pub(super) fn render(store: Store, item: Choice, route: Option<route::Review>) -> View {
     let open = store.desktop.delegation;
-    let close = move || open.set(false);
+    let close = move || store.close_delegation();
     let (heading, action, hint) = match &item.destination {
         Destination::Fork(_) => (
             "Fork Tape",
@@ -147,7 +147,7 @@ pub(super) fn render(store: Store, item: Choice, route: Option<route::Review>) -
         .child(
             row()
                 .justify_end()
-                .child(button("Cancel", Tone::Quiet, close))
+                .child(button("Cancel", Tone::Quiet, close).test_id("alan.root.resume.cancel"))
                 .child(button(action, Tone::Primary, send).test_id("alan.root.resume.confirm")),
         );
     super::panel(heading, form, close)

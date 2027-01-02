@@ -60,7 +60,7 @@ pub(crate) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
     true
 }
 
-fn submit_composer_or_slash(store: Store, steer: bool) {
+pub(crate) fn submit_composer_or_slash(store: Store, steer: bool) {
     if !store.composer_in_view(None) || !store.draft_ready() {
         return;
     }
@@ -76,6 +76,11 @@ fn submit_composer_or_slash(store: Store, steer: bool) {
     }
     // Pin receipt tracking to the same routing choice as the wire payload.
     let (intent, _) = alan_agent_protocol::parse_input_prefix(draft.trim_start());
+    // Only the unmodified draft can be addressed. Keep explicit ! and :
+    // prefixes in place so they can never match a natural-language address.
+    if !steer && crate::desktop::delegation::route::suggest(store, &draft) {
+        return;
+    }
     let mode = alan_agent_protocol::InputMode::for_send(intent, steer);
     store.submit(mode == alan_agent_protocol::InputMode::Steer);
 }
