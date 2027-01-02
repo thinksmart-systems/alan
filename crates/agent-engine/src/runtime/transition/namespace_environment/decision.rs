@@ -128,6 +128,47 @@ impl NamespaceDecisionConnection {
         .await
     }
 
+    /// Verify before taking the generation-only Tier-2 fallback that the connection does not
+    /// carry an unenforceable or already-exhausted `ConnectionLimits::max_decisions` ceiling.
+    ///
+    /// Because `/clone` only meters `generation_starts` against `max_generations` and cannot
+    /// atomically consume `decision_starts`, any configured `limits.max_decisions` fails closed
+    /// before dispatching a paid generation (`LimitExceeded` when already exhausted, `Unavailable`
+    /// when a positive decision cap cannot be enforced atomically).
+    pub(crate) async fn ensure_generation_fallback_decision_limit_enforceable(
+        &self,
+    ) -> std::result::Result<(), NamespaceDecisionFailure> {
+        let path = format!("{}/meter", self.base_path);
+        let client = NamespaceClient::new(self.root.clone());
+        let Ok(bytes) = client.read_file(&path).await else {
+            return Err(NamespaceDecisionFailure::Unavailable);
+        };
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Err(NamespaceDecisionFailure::Unavailable);
+        };
+        let Some(limits) = doc.get("limits") else {
+            return Ok(());
+        };
+        match limits.get("max_decisions") {
+            None | Some(serde_json::Value::Null) => Ok(()),
+            Some(raw_limit) => {
+                let Some(max_decisions) = raw_limit.as_u64() else {
+                    return Err(NamespaceDecisionFailure::Unavailable);
+                };
+                let starts = doc
+                    .get("meter")
+                    .and_then(|meter| meter.get("decision_starts"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if starts >= max_decisions {
+                    Err(NamespaceDecisionFailure::LimitExceeded)
+                } else {
+                    Err(NamespaceDecisionFailure::Unavailable)
+                }
+            }
+        }
+    }
+
     /// Convert this decision handle into an unmetered generation handle for the same Connection
     /// (used for bounded Tier 2 `Uncalibrated` structured-generation rubric fallback).
     pub(crate) fn as_unmetered_generation(&self) -> NamespaceGeneration {

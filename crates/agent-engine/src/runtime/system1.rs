@@ -50,6 +50,15 @@ pub(crate) async fn try_decision_with_tier2_result(
         // A bound generation-only callable can answer the same rubric with structured JSON.
         // A failed native decision is terminal and must not dispatch another evaluation.
         if connection.advertises_generation_only().await {
+            if let Err(failure) = connection
+                .ensure_generation_fallback_decision_limit_enforceable()
+                .await
+            {
+                return Err(anyhow::anyhow!(
+                    "tier-2 structured generation fallback cannot satisfy connection max_decisions ceiling"
+                )
+                .context(failure));
+            }
             let generation = connection.as_unmetered_generation();
             let request_doc = build_fallback_generation_request(&request)?;
             let (result, provenance) = match generation

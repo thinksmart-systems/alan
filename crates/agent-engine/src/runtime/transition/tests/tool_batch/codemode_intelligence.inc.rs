@@ -400,3 +400,140 @@ async fn namespace_system1_decision_port_enforces_connection_max_decisions_and_t
         "exhausted TaskBudget must return LimitExceeded, got {budget_err:?}"
     );
 }
+
+#[tokio::test]
+async fn generation_only_system1_enforces_connection_max_decisions_fail_closed_before_paid_call() {
+    use crate::TaskBudgetBinding;
+    use crate::tools::{
+        CodemodeDecisionError, CodemodeDecisionPort, NamespaceSystem1DecisionPort,
+    };
+    use alan_kernel::{Access, MountFs, Namespace};
+    use alan_llm::{GenerationRequest, GenerationResponse, LlmProvider, StreamChunk};
+    use alan_llmfs::{ConnectionLimits, ConnectionProfile, LlmFs};
+
+    struct GenOnlyProvider {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for GenOnlyProvider {
+        fn provider_name(&self) -> &'static str {
+            "mock-gen-only"
+        }
+        fn supports_generation(&self) -> bool {
+            true
+        }
+        fn supports_decisions(&self) -> bool {
+            false
+        }
+        async fn generate(
+            &mut self,
+            _request: GenerationRequest,
+        ) -> anyhow::Result<GenerationResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GenerationResponse {
+                content: r#"{"answers":{"choice":{"choice":"safe","probabilities":{"safe":0.85,"risky":0.15},"confidence":0.85}}}"#
+                    .to_string(),
+                thinking: None,
+                thinking_signature: None,
+                redacted_thinking: Vec::new(),
+                tool_calls: Vec::new(),
+                usage: None,
+                finish_reason: Some("stop".to_string()),
+                warnings: Vec::new(),
+                provider_response_id: None,
+                provider_response_status: None,
+            })
+        }
+        async fn chat(&mut self, _system: Option<&str>, _user: &str) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+        async fn generate_stream(
+            &mut self,
+            request: GenerationRequest,
+        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
+            let resp = self.generate(request).await?;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let _ = tx
+                .send(StreamChunk {
+                    text: Some(resp.content),
+                    thinking: None,
+                    thinking_signature: None,
+                    redacted_thinking: None,
+                    usage: None,
+                    provider_response_id: None,
+                    provider_response_status: None,
+                    sequence_number: None,
+                    tool_call_delta: None,
+                    is_finished: true,
+                    finish_reason: resp.finish_reason,
+                })
+                .await;
+            Ok(rx)
+        }
+    }
+
+    let make_port = |limits: ConnectionLimits| -> (NamespaceSystem1DecisionPort, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let llmfs = LlmFs::new();
+        llmfs.register_connection_profile_with_limits(
+            "s1",
+            ConnectionProfile::new("mock-gen-only", "gen-small", "cred-gen"),
+            limits,
+            Box::new(GenOnlyProvider {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        let llmfs = Arc::new(llmfs);
+        let subtree = InProcessTransport::new(Arc::new(alan_llmfs::SubtreeFs::new(
+            Arc::new(llmfs.operation_view()),
+            "connections/s1",
+        )));
+        let mut ns = Namespace::new();
+        ns.mount("/mnt/llm/system1", subtree, Access::ReadWrite);
+        let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
+        (
+            NamespaceSystem1DecisionPort::from_namespace_root(root, TaskBudgetBinding::default()),
+            calls,
+        )
+    };
+
+    let cancel = CancellationToken::new();
+    let choices = vec!["safe".to_string(), "risky".to_string()];
+
+    // 1. max_decisions(0) with no max_generations ceiling must fail closed with LimitExceeded
+    //    and make ZERO paid generation calls.
+    let (zero_port, zero_calls) = make_port(ConnectionLimits::max_decisions(0));
+    let zero_err = zero_port
+        .decide("classify", &choices, 5_000, &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(zero_err, CodemodeDecisionError::LimitExceeded(_)),
+        "max_decisions(0) on generation-only connection must return LimitExceeded, got {zero_err:?}"
+    );
+    assert_eq!(zero_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Positive max_decisions(2) on a generation-only connection cannot be atomically enforced
+    //    by `/clone` and must fail closed with Unavailable and ZERO paid generation calls.
+    let (capped_port, capped_calls) = make_port(ConnectionLimits::max_decisions(2));
+    let capped_err = capped_port
+        .decide("classify", &choices, 5_000, &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(capped_err, CodemodeDecisionError::Unavailable(_)),
+        "positive max_decisions on generation-only connection must fail closed with Unavailable, got {capped_err:?}"
+    );
+    assert_eq!(capped_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Default limits (`max_decisions: None`) still allow Tier-2 generation fallback.
+    let (default_port, default_calls) = make_port(ConnectionLimits::default());
+    let outcome = default_port
+        .decide("classify", &choices, 5_000, &cancel)
+        .await
+        .expect("generation-only fallback without max_decisions cap should succeed");
+    assert_eq!(outcome.choice, "safe");
+    assert_eq!(outcome.calibration, "uncalibrated");
+    assert_eq!(default_calls.load(Ordering::SeqCst), 1);
+}
