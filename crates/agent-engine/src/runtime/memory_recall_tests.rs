@@ -422,3 +422,26 @@ fn memory_rollout_reference_in_existing_handoff_is_projected_without_rewriting()
     }
     assert_eq!(fs::read_to_string(path).unwrap(), original);
 }
+
+#[test]
+fn explicit_recall_rejects_a_corpus_over_budget_before_reading_it() {
+    let stores = TempDir::new().unwrap();
+    let dir = stores.path().join("personal");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("visible.md"), "keyword").unwrap();
+    fs::File::create(dir.join("large.md"))
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    let scope = DomainRecallScope::Explicit(vec![MemoryDomain::Personal]);
+    let err = search_memory_domains(stores.path(), &scope, "keyword", None, 50).unwrap_err();
+    assert!(err.to_string().contains("byte limit"));
+    let mut budget = SearchBudget {
+        entries: 1,
+        bytes: u64::MAX,
+    };
+    let err =
+        collect_searchable_files_for_store(&dir, &dir.canonicalize().unwrap(), None, &mut budget)
+            .unwrap_err();
+    assert!(err.to_string().contains("entry limit"));
+}

@@ -37,7 +37,6 @@ use revisions::{
 };
 
 const MAX_EDIT_BYTES: usize = 1 << 20; // 1 MiB
-const DEFAULT_SEARCH_LIMIT: usize = 50;
 
 /// Top-level arguments for `alan memory`.
 #[derive(Debug, Args)]
@@ -158,8 +157,8 @@ struct MemoryListJsonReport {
     query: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     entries: Vec<MemoryListEntry>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    hits: Vec<MemorySearchHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hits: Option<Vec<MemorySearchHit>>,
 }
 
 /// Structured view returned by `alan memory show --json`.
@@ -326,6 +325,11 @@ pub async fn run_with_stores_and_rollouts(
             dry_run,
             json,
         } => run_dream_inspect(stores_root, rollouts_dir, domain.as_deref(), dry_run, json).await,
+        MemoryAction::List { query: Some(_), .. } => {
+            let root = stores_root.to_owned();
+            tokio::task::spawn_blocking(move || run_with_stores_root(&root, args, stdin_content))
+                .await?
+        }
         _ => run_with_stores_root(stores_root, args, stdin_content),
     }
 }
@@ -392,7 +396,8 @@ fn resolve_edit_content(
 fn resolve_list_domains(stores_root: &Path, domain_arg: Option<&str>) -> Result<Vec<MemoryDomain>> {
     match domain_arg.map(str::trim) {
         None => Ok(vec![MemoryDomain::Default]),
-        Some("all") => list_existing_memory_domains(stores_root),
+        Some("all") => list_existing_memory_domains(stores_root)
+            .map_err(|_| anyhow::anyhow!("Memory Stores unavailable")),
         Some(raw) => Ok(vec![MemoryDomain::parse(raw)?]),
     }
 }
@@ -411,18 +416,28 @@ fn run_list(
     query: Option<&str>,
     json: bool,
 ) -> Result<String> {
+    let query = query
+        .map(alan_agent_protocol::memory_recall_query)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let domains = resolve_list_domains(stores_root, domain_arg)?;
     let domain_labels: Vec<String> = domains.iter().map(MemoryDomain::label).collect();
 
-    if let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) {
+    if let Some(query) = query {
         let scope = DomainRecallScope::Explicit(domains);
-        let hits = search_memory_domains(stores_root, &scope, query, None, DEFAULT_SEARCH_LIMIT)?;
+        let hits =
+            search_memory_domains(stores_root, &scope, query, None, MemorySearchHit::MAX_HITS)
+                .map_err(|_| anyhow::anyhow!("Memory Store search unavailable or over budget"))?;
+        ensure!(
+            serde_json::to_vec(&hits)?.len() as u64 <= MemorySearchHit::MAX_BYTES,
+            "Memory Store recall response over budget"
+        );
         if json {
             let report = MemoryListJsonReport {
                 domains: domain_labels,
                 query: Some(query.to_string()),
                 entries: Vec::new(),
-                hits,
+                hits: Some(hits),
             };
             return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
         }
@@ -472,7 +487,7 @@ fn run_list(
             domains: domain_labels,
             query: None,
             entries,
-            hits: Vec::new(),
+            hits: None,
         };
         return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
     }
