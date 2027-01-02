@@ -205,7 +205,8 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
     Some(view().child(scroll().max_h(px(540.)).child(panel)))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod tests {
     use super::*;
 
