@@ -205,12 +205,15 @@ pub struct ToolExecutionObservations {
     seen_paths: HashSet<String>,
     seen_untrusted_kinds: HashSet<crate::agent_machine::TaintSourceKind>,
     seen_evidence_prefixes: HashSet<String>,
+    mcp_calls: Vec<String>,
+    seen_mcp_calls: HashSet<String>,
     codemode_proposals: Vec<serde_json::Value>,
 }
 
 impl ToolExecutionObservations {
     const MAX_GENERAL_OBSERVED_PATHS: usize = 512;
     const MAX_OVERFLOW_EVIDENCE_PREFIXES: usize = 1024;
+    const MAX_OBSERVED_MCP_CALLS: usize = 1024;
 
     /// Record one canonical `alan9` namespace path actually opened, listed, read, or matched.
     ///
@@ -257,6 +260,32 @@ impl ToolExecutionObservations {
     /// Return recorded canonical namespace paths in observation order.
     pub fn read_paths(&self) -> &[String] {
         &self.read_paths
+    }
+
+    /// Record one canonical third-party MCP invocation (`mcp_<server>_<tool>`) independently
+    /// of the 512-entry general read-path cap so `TaintSourceKind::ThirdPartyMcp` can never
+    /// be evicted by broad local tree traversals.
+    pub fn record_mcp_call(&mut self, canonical_name: impl Into<String>) {
+        let name = canonical_name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let owned = if trimmed.len() == name.len() {
+            name
+        } else {
+            trimmed.to_string()
+        };
+        if self.mcp_calls.len() < Self::MAX_OBSERVED_MCP_CALLS
+            && self.seen_mcp_calls.insert(owned.clone())
+        {
+            self.mcp_calls.push(owned);
+        }
+    }
+
+    /// Return recorded canonical third-party MCP invocation names in observation order.
+    pub fn mcp_calls(&self) -> &[String] {
+        &self.mcp_calls
     }
 
     /// Record Host-validated, unredacted `codemode` proposals for governed dispatch.
@@ -313,6 +342,8 @@ pub struct ToolContext {
     namespace: Option<(u64, alan_ap::InProcessTransport)>,
     progress: Option<super::sandbox::command_process::OutputProgressCallback>,
     observations: Option<Arc<std::sync::Mutex<ToolExecutionObservations>>>,
+    codemode_decision_port: Option<Arc<dyn super::CodemodeDecisionPort>>,
+    codemode_mcp_read_only_port: Option<Arc<dyn super::CodemodeMcpReadOnlyPort>>,
     trust_posture: crate::policy::TrustPosture,
 }
 
@@ -334,6 +365,8 @@ impl ToolContext {
             namespace: None,
             progress: None,
             observations: None,
+            codemode_decision_port: None,
+            codemode_mcp_read_only_port: None,
             trust_posture: crate::policy::TrustPosture::Governed,
         }
     }
@@ -368,6 +401,58 @@ impl ToolContext {
                     .read_paths()
                     .to_vec()
             })
+    }
+
+    /// Record one canonical third-party MCP invocation (`mcp_<server>_<tool>`) on this
+    /// invocation's Host observation ledger.
+    pub fn record_observed_mcp_call(&self, canonical_name: impl Into<String>) {
+        if let Some(observations) = &self.observations {
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_mcp_call(canonical_name);
+        }
+    }
+
+    /// Return a snapshot of canonical third-party MCP invocations observed during this Tool run.
+    pub fn observed_mcp_calls(&self) -> Vec<String> {
+        self.observations
+            .as_ref()
+            .map_or_else(Vec::new, |observations| {
+                observations
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .mcp_calls()
+                    .to_vec()
+            })
+    }
+
+    /// Attach a Process-scoped [`super::CodemodeDecisionPort`] for `alan.llm.decide`.
+    pub fn with_codemode_decision_port(
+        mut self,
+        port: Arc<dyn super::CodemodeDecisionPort>,
+    ) -> Self {
+        self.codemode_decision_port = Some(port);
+        self
+    }
+
+    /// Return the Process-scoped [`super::CodemodeDecisionPort`], if bound.
+    pub fn codemode_decision_port(&self) -> Option<&Arc<dyn super::CodemodeDecisionPort>> {
+        self.codemode_decision_port.as_ref()
+    }
+
+    /// Attach a Process-scoped [`super::CodemodeMcpReadOnlyPort`] for `alan.mcp.callReadOnly`.
+    pub fn with_codemode_mcp_read_only_port(
+        mut self,
+        port: Arc<dyn super::CodemodeMcpReadOnlyPort>,
+    ) -> Self {
+        self.codemode_mcp_read_only_port = Some(port);
+        self
+    }
+
+    /// Return the Process-scoped [`super::CodemodeMcpReadOnlyPort`], if bound.
+    pub fn codemode_mcp_read_only_port(&self) -> Option<&Arc<dyn super::CodemodeMcpReadOnlyPort>> {
+        self.codemode_mcp_read_only_port.as_ref()
     }
 
     /// Record Host-validated, unredacted `codemode` proposals on this invocation's side-channel.
@@ -820,5 +905,11 @@ mod tests {
         );
         // Same untrusted mount kind is deduplicated to keep overflow storage bounded.
         assert_eq!(capped.read_paths().len(), 515);
+
+        // `record_mcp_call` is stored independently of the 512 general path cap and deduplicated.
+        capped.record_mcp_call("mcp_docs_search");
+        capped.record_mcp_call("mcp_docs_search");
+        capped.record_mcp_call("");
+        assert_eq!(capped.mcp_calls(), &["mcp_docs_search".to_string()]);
     }
 }

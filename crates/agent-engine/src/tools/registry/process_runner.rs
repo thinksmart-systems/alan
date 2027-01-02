@@ -31,8 +31,13 @@ struct ToolProcessRunnerInner {
     process_authorities: Mutex<HashMap<u64, Arc<dyn crate::tools::ToolExecutionAuthority>>>,
     process_trust_postures: Mutex<HashMap<u64, crate::policy::TrustPosture>>,
     process_tools: Mutex<ProcessToolsMap>,
+    process_decision_ports: Mutex<HashMap<u64, Arc<dyn crate::tools::CodemodeDecisionPort>>>,
+    process_mcp_read_only_ports:
+        Mutex<HashMap<u64, Arc<dyn crate::tools::CodemodeMcpReadOnlyPort>>>,
+    process_tool_policies: Mutex<HashMap<u64, crate::tools::ProcessToolPolicyState>>,
     read_only_receipts: Mutex<BTreeMap<u64, (u64, String, String)>>,
     observed_reads: Mutex<BTreeMap<u64, (u64, Vec<String>)>>,
+    observed_mcp_calls: Mutex<BTreeMap<u64, (u64, Vec<String>)>>,
     codemode_proposals: Mutex<BTreeMap<u64, (u64, Vec<Value>)>>,
     active_observations: Mutex<HashMap<u64, Arc<Mutex<ToolExecutionObservations>>>>,
     progress_sinks:
@@ -48,13 +53,14 @@ struct ObservedReadsFlushGuard {
 
 impl Drop for ObservedReadsFlushGuard {
     fn drop(&mut self) {
-        let (paths, proposals) = {
+        let (paths, mcp_calls, proposals) = {
             let guard = self
                 .observations
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (
                 guard.read_paths().to_vec(),
+                guard.mcp_calls().to_vec(),
                 guard.codemode_proposals().to_vec(),
             )
         };
@@ -65,6 +71,17 @@ impl Drop for ObservedReadsFlushGuard {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             observed.insert(self.pid, (self.authority_pid, paths));
+            while observed.len() > 256 {
+                observed.pop_first();
+            }
+        }
+        if !mcp_calls.is_empty() {
+            let mut observed = self
+                .inner
+                .observed_mcp_calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            observed.insert(self.pid, (self.authority_pid, mcp_calls));
             while observed.len() > 256 {
                 observed.pop_first();
             }
@@ -126,8 +143,12 @@ impl ToolProcessRunner {
                 process_authorities: Mutex::new(HashMap::new()),
                 process_trust_postures: Mutex::new(HashMap::new()),
                 process_tools: Mutex::new(HashMap::new()),
+                process_decision_ports: Mutex::new(HashMap::new()),
+                process_mcp_read_only_ports: Mutex::new(HashMap::new()),
+                process_tool_policies: Mutex::new(HashMap::new()),
                 read_only_receipts: Mutex::new(BTreeMap::new()),
                 observed_reads: Mutex::new(BTreeMap::new()),
+                observed_mcp_calls: Mutex::new(BTreeMap::new()),
                 codemode_proposals: Mutex::new(BTreeMap::new()),
                 active_observations: Mutex::new(HashMap::new()),
                 progress_sinks: Mutex::new(HashMap::new()),
@@ -302,6 +323,39 @@ impl ToolProcessRunner {
         paths
     }
 
+    pub(crate) fn take_observed_mcp_calls(&self, pid: u64) -> Vec<String> {
+        let mut calls = Vec::new();
+        let active = self
+            .inner
+            .active_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pid)
+            .cloned();
+        if let Some(observations) = active {
+            let live = observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .mcp_calls()
+                .to_vec();
+            calls.extend(live);
+        }
+        if let Some((_, flushed)) = self
+            .inner
+            .observed_mcp_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid)
+        {
+            for call in flushed {
+                if !calls.contains(&call) {
+                    calls.push(call);
+                }
+            }
+        }
+        calls
+    }
+
     pub(crate) fn take_codemode_proposals(&self, pid: u64) -> Vec<Value> {
         // Check active observations BEFORE removing flushed proposals so a concurrent
         // Drop guard that flushes then removes from `active_observations` cannot be missed.
@@ -369,6 +423,72 @@ impl ToolProcessRunner {
             .copied()
     }
 
+    /// Bind the Process-scoped System 1 decision port for `codemode` (`alan.llm.decide`).
+    pub fn register_process_codemode_decision_port(
+        &self,
+        pid: u64,
+        port: Arc<dyn crate::tools::CodemodeDecisionPort>,
+    ) {
+        self.inner
+            .process_decision_ports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid, port);
+    }
+
+    /// Bind the Process-scoped strictly read-only MCP port for `codemode` (`alan.mcp.callReadOnly`).
+    pub fn register_process_codemode_mcp_read_only_port(
+        &self,
+        pid: u64,
+        port: Arc<dyn crate::tools::CodemodeMcpReadOnlyPort>,
+    ) {
+        self.inner
+            .process_mcp_read_only_ports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid, port);
+    }
+
+    pub(crate) fn register_process_tool_policy(
+        &self,
+        pid: u64,
+        policy: crate::tools::ProcessToolPolicyState,
+    ) {
+        self.inner
+            .process_tool_policies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid, policy);
+    }
+
+    pub(crate) fn update_process_context_taint(
+        &self,
+        pid: u64,
+        context_taint: crate::agent_machine::ContextTaintState,
+    ) {
+        if let Some(policy) = self
+            .inner
+            .process_tool_policies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(&pid)
+        {
+            policy.context_taint = context_taint;
+        }
+    }
+
+    /// Return a live policy gate for evaluating whether a `ToolCapability::Read` MCP call
+    /// is authorized without human Yield under `pid`'s active policy and trust posture.
+    pub fn codemode_mcp_policy_gate(
+        &self,
+        pid: u64,
+    ) -> Arc<dyn crate::tools::CodemodeMcpPolicyGate> {
+        Arc::new(ProcessCodemodeMcpPolicyGate {
+            inner: Arc::clone(&self.inner),
+            pid,
+        })
+    }
+
     /// Remove all Tool execution state when its owning Process exits.
     pub fn unregister_process(&self, pid: u64) {
         let inner = &self.inner;
@@ -389,6 +509,21 @@ impl ToolProcessRunner {
             .remove(&pid);
         inner
             .process_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+        inner
+            .process_decision_ports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+        inner
+            .process_mcp_read_only_ports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+        inner
+            .process_tool_policies
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pid);
@@ -649,6 +784,26 @@ impl ToolProcessRunner {
         if let Some(namespace) = namespace {
             context = context.with_namespace(authority_pid, namespace);
         }
+        if let Some(port) = self
+            .inner
+            .process_decision_ports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&authority_pid)
+            .cloned()
+        {
+            context = context.with_codemode_decision_port(port);
+        }
+        if let Some(port) = self
+            .inner
+            .process_mcp_read_only_ports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&authority_pid)
+            .cloned()
+        {
+            context = context.with_codemode_mcp_read_only_port(port);
+        }
         if name == "bash"
             && let Some(sink) = self
                 .inner
@@ -745,6 +900,44 @@ fn process_json_outcome(exit_code: i32, value: Value) -> ToolProcessOutcome {
     });
     bytes.push(b'\n');
     ToolProcessOutcome::exited(exit_code, bytes)
+}
+
+struct ProcessCodemodeMcpPolicyGate {
+    inner: Arc<ToolProcessRunnerInner>,
+    pid: u64,
+}
+
+impl crate::tools::CodemodeMcpPolicyGate for ProcessCodemodeMcpPolicyGate {
+    fn authorize_read_only_mcp(
+        &self,
+        canonical_tool_name: &str,
+        arguments: &Value,
+        current_cwd: Option<&Path>,
+    ) -> std::result::Result<(), String> {
+        let policy = self
+            .inner
+            .process_tool_policies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&self.pid)
+            .cloned()
+            .ok_or_else(|| "active tool policy is not bound for this Process".to_string())?;
+        let trust_posture = self
+            .inner
+            .process_trust_postures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&self.pid)
+            .copied()
+            .unwrap_or_default();
+        crate::tools::evaluate_read_only_mcp_policy(
+            &policy,
+            trust_posture,
+            canonical_tool_name,
+            arguments,
+            current_cwd,
+        )
+    }
 }
 
 #[cfg(test)]

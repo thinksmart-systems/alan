@@ -20,6 +20,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     BootUnit, ConnectionService, HostMountService, ProcessLaunchContext,
+    mcpfs::binding::bind_read_only_port,
     process_runner::SystemProcessRunner,
     runtime::{namespace_with_package_references, service_activation::ServiceActivationDeps},
 };
@@ -975,12 +976,13 @@ impl AgentRuntimeService {
         .with_workspace_isolation(self.workspace_isolation_port.get().cloned())
         .with_optional_secret_resolver(launch_context.tool_secret_resolver.clone());
         binding.isolation = launch_context.isolation;
-        let binding = self.host_mount.reconcile(pid.as_u64(), binding)?;
-        self.tool_runner
-            .register_process_binding(pid.as_u64(), binding);
+        let raw_pid = pid.as_u64();
+        let binding = self.host_mount.reconcile(raw_pid, binding)?;
+        self.tool_runner.register_process_binding(raw_pid, binding);
+        bind_read_only_port(&self.tool_runner, raw_pid, &launch_context.mcp_mounts);
         if !launch_context.packaged_tools.is_empty() {
             self.tool_runner
-                .register_process_tools(pid.as_u64(), launch_context.packaged_tools.clone())?;
+                .register_process_tools(raw_pid, launch_context.packaged_tools.clone())?;
         }
         Ok(())
     }

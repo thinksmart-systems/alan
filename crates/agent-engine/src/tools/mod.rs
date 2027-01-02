@@ -13,7 +13,15 @@ mod sandbox_backend;
 
 pub use alan_agent_protocol::ToolCapability;
 pub use alan_ap;
-pub use codemode_ports::{CodemodeMcpProposalPort, McpProposalError};
+pub use codemode_ports::{
+    CodemodeDecisionError, CodemodeDecisionOutcome, CodemodeDecisionPort, CodemodeMcpError,
+    CodemodeMcpPolicyGate, CodemodeMcpProposalPort, CodemodeMcpReadOnlyPort,
+    MAX_CODEMODE_DECISION_CHOICE_BYTES, MAX_CODEMODE_DECISION_CHOICES,
+    MAX_CODEMODE_DECISION_PROMPT_BYTES, MIN_CODEMODE_DECISION_CHOICES, McpProposalError,
+    NamespaceSystem1DecisionPort, StaticCodemodeMcpPolicyGate, validate_decision_inputs,
+};
+pub(crate) use codemode_ports::{ProcessToolPolicyState, evaluate_read_only_mcp_policy};
+pub use tokio_util::sync::CancellationToken;
 
 /// System and control-plane namespace prefixes clamped to read-only in a Tool's
 /// least-privilege namespace view. Explicitly granted data mounts (Host Mounts,

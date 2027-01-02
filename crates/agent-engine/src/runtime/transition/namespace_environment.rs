@@ -104,6 +104,7 @@ pub(crate) struct NamespaceToolProcessError {
     pub(crate) category: NamespaceToolObservationFailure,
     pub(crate) action_id: Option<String>,
     pub(crate) observed_read_paths: Vec<String>,
+    pub(crate) observed_mcp_calls: Vec<String>,
 }
 
 /// Correlation and human-approval evidence for one Tool Action.
@@ -192,6 +193,7 @@ pub struct NamespaceToolActionOutput {
     pub output: String,
     pub exit_code: i32,
     pub observed_read_paths: Vec<String>,
+    pub observed_mcp_calls: Vec<String>,
     pub codemode_proposals: Vec<serde_json::Value>,
 }
 
@@ -514,6 +516,7 @@ impl NamespaceRuntimeEnvironment {
     /// Bind trusted Process ancestry supplied by Agent Runtime Service.
     pub fn with_task_budget_binding(mut self, binding: crate::TaskBudgetBinding) -> Self {
         self.task_budget_binding = binding;
+        self.sync_codemode_decision_port();
         self
     }
 
@@ -729,8 +732,31 @@ impl NamespaceRuntimeEnvironment {
     }
 
     /// Bind the invocation's explicit trust posture on the attached Tool Process runner.
+    #[cfg(test)]
     pub(crate) fn with_trust_posture(self, trust_posture: crate::policy::TrustPosture) -> Self {
         self.set_trust_posture(trust_posture);
+        self
+    }
+
+    /// Bind active policy, governance, policy hook, trust posture, and context taint snapshot
+    /// onto the attached Tool Process runner for fail-closed `codemode` read-only MCP checks.
+    pub(crate) fn with_runtime_tool_policy(
+        self,
+        runtime_config: &crate::runtime::RuntimeConfig,
+        context_taint: &crate::agent_machine::ContextTaintState,
+    ) -> Self {
+        self.set_trust_posture(runtime_config.trust_posture);
+        if let Some(context) = &self.tool_process_context {
+            context.tool_runner.register_process_tool_policy(
+                context.pid,
+                crate::tools::ProcessToolPolicyState {
+                    policy_engine: runtime_config.policy_engine.clone(),
+                    governance: runtime_config.governance.clone(),
+                    tool_policy_hook: runtime_config.tool_policy_hook.clone(),
+                    context_taint: context_taint.clone(),
+                },
+            );
+        }
         self
     }
 
@@ -799,7 +825,21 @@ impl NamespaceRuntimeEnvironment {
         tool_runner: crate::tools::ToolProcessRunner,
     ) -> Self {
         self.tool_process_context = Some(NamespaceToolProcessContext { pid, tool_runner });
+        self.sync_codemode_decision_port();
         self
+    }
+
+    fn sync_codemode_decision_port(&self) {
+        if let Some(context) = &self.tool_process_context {
+            let port = Arc::new(crate::tools::NamespaceSystem1DecisionPort::new(
+                self.root.clone(),
+                self.operation_cleanup.clone(),
+                self.task_budget_binding.clone(),
+            ));
+            context
+                .tool_runner
+                .register_process_codemode_decision_port(context.pid, port);
+        }
     }
 
     pub(crate) fn llm_connection_name(&self) -> &str {

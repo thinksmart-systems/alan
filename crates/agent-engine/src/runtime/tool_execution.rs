@@ -204,6 +204,7 @@ where
             success,
             Some(&replay_payload),
             &[],
+            &[],
             runtime.async_workstreams.as_ref(),
         )
         .await;
@@ -250,6 +251,9 @@ where
     };
 
     let tool_start = Instant::now();
+    runtime
+        .tool_execution
+        .update_context_taint(runtime.machine.context_taint());
     let tool_result = execute_tool_effect(
         runtime.tool_execution,
         &tool_call.name,
@@ -282,11 +286,11 @@ where
         // On failure the in-memory index and initial durable checkpoint remain Unknown.
         runtime.machine.flush_recorder().await?;
     }
-    if let Ok((value, _, _)) = &tool_result
+    if let Ok(output) = &tool_result
         && let (Some(effect), Some(started)) = (effect_lifecycle.as_ref(), effect_start.as_ref())
     {
-        let success = value.get("success").and_then(Value::as_bool) != Some(false);
-        let recorded_value = redact_proposal_value(value);
+        let success = output.payload.get("success").and_then(Value::as_bool) != Some(false);
+        let recorded_value = redact_proposal_value(&output.payload);
         effect.complete(
             runtime.machine,
             started,
@@ -297,13 +301,15 @@ where
     }
     // Preserve the spawned Process before cancellation resets transition state.
     if task_cancel.is_cancelled() {
-        let (payload, payload_success, observed_read_paths) = match &tool_result {
-            Ok((value, observed_read_paths, _)) => {
-                let evidence_value = redact_proposal_value(value);
+        let (payload, payload_success, observed_read_paths, observed_mcp_calls) = match &tool_result
+        {
+            Ok(output) => {
+                let evidence_value = redact_proposal_value(&output.payload);
                 (
                     Some(tool_payload_for_tape(&runtime.agent_files, &evidence_value).await),
-                    value.get("success").and_then(Value::as_bool) != Some(false),
-                    observed_read_paths.as_slice(),
+                    output.payload.get("success").and_then(Value::as_bool) != Some(false),
+                    output.observed_read_paths.as_slice(),
+                    output.observed_mcp_calls.as_slice(),
                 )
             }
             Err(error) => {
@@ -312,15 +318,16 @@ where
                         Some(redact_proposal_value(&tool_error_payload(error))),
                         false,
                         process_error.observed_read_paths.as_slice(),
+                        process_error.observed_mcp_calls.as_slice(),
                     )
                 } else {
-                    (None, false, &[][..])
+                    (None, false, &[][..], &[][..])
                 }
             }
         };
         if let Some(payload) = payload {
             let taint_payload = match &tool_result {
-                Ok((value, _, _)) => value,
+                Ok(output) => &output.payload,
                 Err(_) => &payload,
             };
             runtime
@@ -336,6 +343,7 @@ where
                 payload_success,
                 Some(taint_payload),
                 observed_read_paths,
+                observed_mcp_calls,
                 runtime.async_workstreams.as_ref(),
             )
             .await;
@@ -355,7 +363,12 @@ where
     }
 
     match tool_result {
-        Ok((mut value, observed_read_paths, observed_proposals)) => {
+        Ok(ToolEffectExecutionOutput {
+            payload: mut value,
+            observed_read_paths,
+            observed_mcp_calls,
+            codemode_proposals: observed_proposals,
+        }) => {
             // `Ok` is only the transport result — the Tool may report a logical
             // failure in its payload. Derive effect and completion status from it.
             let payload_success = value.get("success").and_then(Value::as_bool) != Some(false);
@@ -418,6 +431,7 @@ where
                 payload_success,
                 Some(&value),
                 &observed_read_paths,
+                &observed_mcp_calls,
                 runtime.async_workstreams.as_ref(),
             )
             .await;
@@ -433,6 +447,10 @@ where
             let observed_read_paths = err
                 .downcast_ref::<NamespaceToolProcessError>()
                 .map(|process_error| process_error.observed_read_paths.as_slice())
+                .unwrap_or(&[]);
+            let observed_mcp_calls = err
+                .downcast_ref::<NamespaceToolProcessError>()
+                .map(|process_error| process_error.observed_mcp_calls.as_slice())
                 .unwrap_or(&[]);
             let error_payload = redact_proposal_value(&tool_error_payload(&err));
             if err.downcast_ref::<NamespaceToolProcessError>().is_none()
@@ -485,6 +503,7 @@ where
                 false,
                 Some(&error_payload),
                 observed_read_paths,
+                observed_mcp_calls,
                 runtime.async_workstreams.as_ref(),
             )
             .await;
@@ -512,6 +531,7 @@ pub(super) fn collect_ingested_taint_provenances(
     payload_success: bool,
     tool_payload: Option<&Value>,
     observed_read_paths: &[String],
+    observed_mcp_calls: &[String],
     async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
 ) -> Vec<crate::agent_machine::TaintProvenance> {
     let mut provenances = Vec::new();
@@ -520,6 +540,17 @@ pub(super) fn collect_ingested_taint_provenances(
             provenances.push(provenance);
         }
     };
+    // Always evaluate Host-observed MCP invocations fail-closed, even when the
+    // tool reported failure, threw an exception, timed out, or was cancelled.
+    for mcp_call in observed_mcp_calls {
+        let trimmed = mcp_call.trim();
+        if !trimmed.is_empty() {
+            push(crate::agent_machine::TaintProvenance::new(
+                crate::agent_machine::TaintSourceKind::ThirdPartyMcp,
+                trimmed,
+            ));
+        }
+    }
     // Always evaluate Host-observed namespace reads fail-closed, even when the
     // tool reported failure, threw an exception, timed out, or was cancelled.
     for path in observed_read_paths {
@@ -590,6 +621,7 @@ async fn record_taint_if_ingested(
     payload_success: bool,
     tool_payload: Option<&Value>,
     observed_read_paths: &[String],
+    observed_mcp_calls: &[String],
     async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
 ) {
     let provenances = collect_ingested_taint_provenances(
@@ -600,6 +632,7 @@ async fn record_taint_if_ingested(
         payload_success,
         tool_payload,
         observed_read_paths,
+        observed_mcp_calls,
         async_workstreams,
     );
     if let (Some(first), Some(action_id), Some(registry)) = (
@@ -720,6 +753,13 @@ pub(super) async fn tool_payload_for_tape(
     projected
 }
 
+pub(super) struct ToolEffectExecutionOutput {
+    pub(super) payload: Value,
+    pub(super) observed_read_paths: Vec<String>,
+    pub(super) observed_mcp_calls: Vec<String>,
+    pub(super) codemode_proposals: Vec<Value>,
+}
+
 pub(super) async fn execute_tool_effect(
     tools: NamespaceToolExecution,
     tool_name: &str,
@@ -727,7 +767,7 @@ pub(super) async fn execute_tool_effect(
     tool_arguments: Value,
     cancel: &CancellationToken,
     timeout_secs: usize,
-) -> Result<(Value, Vec<String>, Vec<Value>)> {
+) -> Result<ToolEffectExecutionOutput> {
     let executable = format!("/bin/{tool_name}");
     let arguments_doc =
         serde_json::to_string(&tool_arguments).context("serialize tool arguments")?;
@@ -742,9 +782,15 @@ pub(super) async fn execute_tool_effect(
         )
         .await?;
     let observed_read_paths = std::mem::take(&mut tool.observed_read_paths);
+    let observed_mcp_calls = std::mem::take(&mut tool.observed_mcp_calls);
     let codemode_proposals = std::mem::take(&mut tool.codemode_proposals);
     let payload = namespace_tool_payload(tool)?;
-    Ok((payload, observed_read_paths, codemode_proposals))
+    Ok(ToolEffectExecutionOutput {
+        payload,
+        observed_read_paths,
+        observed_mcp_calls,
+        codemode_proposals,
+    })
 }
 
 #[cfg(test)]

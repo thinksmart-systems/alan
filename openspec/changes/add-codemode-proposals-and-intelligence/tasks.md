@@ -8,9 +8,9 @@
 - [x] 2.4 Add end-to-end tests covering preview-only mode, taint-gated external egress Yield after untrusted read + proposal, HITE Yield pause/resume without replay of applied proposals, aborted-script proposal discard, and drifted `schema_revision` rejection.
 
 ## 3. Budgeted System 1 & Read-Only MCP (`crates/tools`, `crates/llmfs`, `crates/service-manager`)
-- [ ] 3.1 Wire `alan.llm.decide({ prompt, choices })` in the Host broker over the Process's authorized `/mnt/llm/system1` endpoint with narrowing-only per-script `max_decisions` and `ConnectionLimits::max_decisions` enforcement.
-- [ ] 3.2 Wire `alan.mcp.callReadOnly(server, tool, arguments)` through `mcp2fs` read-only capability/policy checks, failing closed with `CODEMODE_MCP_NOT_READ_ONLY` or `CODEMODE_APPROVAL_REQUIRED` and always recording `TaintSourceKind::ThirdPartyMcp`.
-- [ ] 3.3 Add unit and integration tests for decision budget exhaustion, non-read-only MCP rejection, and read-only MCP taint propagation.
+- [x] 3.1 Wire `alan.llm.decide({ prompt, choices })` in the Host broker over the Process's authorized `/mnt/llm/system1` endpoint with narrowing-only per-script `max_decisions` and `ConnectionLimits::max_decisions` enforcement.
+- [x] 3.2 Wire `alan.mcp.callReadOnly(server, tool, arguments)` through `mcp2fs` read-only capability/policy checks, failing closed with `CODEMODE_MCP_NOT_READ_ONLY` or `CODEMODE_APPROVAL_REQUIRED` and always recording `TaintSourceKind::ThirdPartyMcp`.
+- [x] 3.3 Add unit and integration tests for decision budget exhaustion, non-read-only MCP rejection, and read-only MCP taint propagation.
 
 ## 4. Verification, PR Review & Archive Readiness
 - [ ] 4.1 Run `just openspec-check`, `just fast-check`, `just arch`, `just deny`, `just guard-no-python`, `just quality`, and full integration test suites.

@@ -53,6 +53,22 @@ impl NamespaceReadBudget {
         self.committed.load(Ordering::SeqCst)
     }
 
+    /// Atomically reserve and commit `amount` bytes against the cumulative read budget.
+    ///
+    /// Returns `false` without mutating the budget when `amount` would exceed `self.limit`.
+    pub(crate) fn charge(&self, amount: usize) -> bool {
+        let Ok(_) = self
+            .used_and_reserved
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                cur.checked_add(amount).filter(|&next| next <= self.limit)
+            })
+        else {
+            return false;
+        };
+        self.committed.fetch_add(amount, Ordering::SeqCst);
+        true
+    }
+
     pub(super) fn reserve_exact(&self, amount: usize) -> Option<ReadBudgetReservation> {
         self.used_and_reserved
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {

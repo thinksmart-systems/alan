@@ -5,6 +5,7 @@ pub(crate) mod binding;
 mod catalog;
 mod invoke;
 mod journal;
+mod readonly;
 mod tree;
 
 use alan_agent_engine::{

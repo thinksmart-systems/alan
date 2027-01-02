@@ -418,3 +418,86 @@ async fn cancelling_after_data_write_aborts_before_cleanup_clunk() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn decision_distinguishes_connection_max_decisions_limit_exceeded_from_unavailable() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fs = LlmFs::new();
+    fs.register_connection_profile_with_limits(
+        "bounded",
+        ConnectionProfile::new("typesafe", "jev-1.13.0", "cred-eval"),
+        alan_llmfs::ConnectionLimits::max_decisions(2),
+        Box::new(DecisionEvaluator {
+            calls: calls.clone(),
+            started: Arc::new(Notify::new()),
+            hold: false,
+            calibration: CalibrationKind::Calibrated,
+            mode: EvalMode::Ok,
+        }),
+    );
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/mnt/llm",
+        InProcessTransport::new(Arc::new(fs)),
+        Access::ReadWrite,
+    );
+    let env = NamespaceRuntimeEnvironment::new(
+        InProcessTransport::new(Arc::new(MountFs::new(ns))),
+        "/agent/1",
+        "bounded",
+    );
+    let cancel = CancellationToken::new();
+
+    env.decide(sample_request(), 5_000, &cancel).await.unwrap();
+    env.decide(sample_request(), 5_000, &cancel).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 3rd decision exhausts ConnectionLimits::max_decisions -> LimitExceeded (NOT Unavailable)
+    // and never calls the upstream provider again.
+    let err = env
+        .decide(sample_request(), 5_000, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<NamespaceDecisionFailure>(),
+        Some(&LimitExceeded),
+        "expected LimitExceeded, got {err:#}"
+    );
+    assert!(err.downcast_ref::<NamespaceDecisionUncertainty>().is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Read-only mount refusal without exhausted meter still maps to Unavailable.
+    let ro_fs = LlmFs::new();
+    ro_fs.register_connection_profile_with_limits(
+        "ro-conn",
+        ConnectionProfile::new("typesafe", "jev-1.13.0", "cred-eval"),
+        alan_llmfs::ConnectionLimits::max_decisions(5),
+        Box::new(DecisionEvaluator {
+            calls: Arc::new(AtomicUsize::new(0)),
+            started: Arc::new(Notify::new()),
+            hold: false,
+            calibration: CalibrationKind::Calibrated,
+            mode: EvalMode::Ok,
+        }),
+    );
+    let mut ro_ns = Namespace::new();
+    ro_ns.mount(
+        "/mnt/llm",
+        InProcessTransport::new(Arc::new(ro_fs)),
+        Access::ReadOnly,
+    );
+    let ro_env = NamespaceRuntimeEnvironment::new(
+        InProcessTransport::new(Arc::new(MountFs::new(ro_ns))),
+        "/agent/1",
+        "ro-conn",
+    );
+    let ro_err = ro_env
+        .decide(sample_request(), 5_000, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ro_err.downcast_ref::<NamespaceDecisionFailure>(),
+        Some(&Unavailable),
+        "read-only mount refusal must stay Unavailable, got {ro_err:#}"
+    );
+}

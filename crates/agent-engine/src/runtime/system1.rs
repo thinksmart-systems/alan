@@ -4,7 +4,6 @@ use alan_llm::{
     DecisionRequest, DecisionResponse, build_fallback_generation_request,
     decode_fallback_generation_response,
 };
-use anyhow::Context;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +33,18 @@ pub(crate) async fn try_decision_with_tier2(
     cancel: &CancellationToken,
     label: &str,
 ) -> DecisionAttempt {
+    match try_decision_with_tier2_result(connection, request, deadline, cancel).await {
+        Ok(success) => DecisionAttempt::Success(success),
+        Err(error) => DecisionAttempt::FailClosed(format!("{label}: {error:#}")),
+    }
+}
+
+pub(crate) async fn try_decision_with_tier2_result(
+    connection: &NamespaceDecisionConnection,
+    request: DecisionRequest,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> anyhow::Result<DecisionSuccess> {
     let child_cancel = cancel.child_token();
     let attempt = async {
         // A bound generation-only callable can answer the same rubric with structured JSON.
@@ -41,10 +52,18 @@ pub(crate) async fn try_decision_with_tier2(
         if connection.advertises_generation_only().await {
             let generation = connection.as_unmetered_generation();
             let request_doc = build_fallback_generation_request(&request)?;
-            let (result, provenance) = generation
+            let (result, provenance) = match generation
                 .generate_with_provenance(&request_doc, &child_cancel)
                 .await
-                .context("tier-2 structured rubric unavailable")?;
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    if connection.generation_limit_exhausted().await {
+                        return Err(error.context(NamespaceDecisionFailure::LimitExceeded));
+                    }
+                    return Err(error.context("tier-2 structured rubric unavailable"));
+                }
+            };
             let response = decode_fallback_generation_response(
                 provenance.actual_provider.as_deref().unwrap_or("unknown"),
                 provenance.actual_model.as_deref().unwrap_or("system1"),
@@ -82,8 +101,5 @@ pub(crate) async fn try_decision_with_tier2(
         result = attempt => result,
     };
     child_cancel.cancel();
-    match result {
-        Ok(success) => DecisionAttempt::Success(success),
-        Err(error) => DecisionAttempt::FailClosed(format!("{label}: {error:#}")),
-    }
+    result
 }

@@ -3,6 +3,8 @@ use alan_agent_engine::runtime::mcp::{McpHttpTransportConfig, McpTransportKind};
 
 #[path = "proposal_tests.rs"]
 mod proposal_tests;
+#[path = "readonly_tests.rs"]
+mod readonly_tests;
 use alan_agent_protocol::ToolCapability;
 use serde_json::{Value, json};
 use tokio::{

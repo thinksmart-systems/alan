@@ -10,7 +10,8 @@ use crate::{
 };
 use alan_agent_engine::runtime::mcp::McpEffect;
 use alan_agent_engine::tools::{
-    CodemodeMcpProposalPort, McpProposalError, Sandbox, SandboxSpec, ToolSecretResolver,
+    CodemodeMcpPolicyGate, CodemodeMcpProposalPort, CodemodeMcpReadOnlyPort, McpProposalError,
+    Sandbox, SandboxSpec, ToolProcessRunner, ToolSecretResolver,
 };
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, Namespace, Resolved};
@@ -300,11 +301,39 @@ impl CodemodeMcpProposalPort for McpfsProposalPort {
 /// Build the Process-scoped [`CodemodeMcpProposalPort`] over the calling Process's live
 /// mounted `mcp2fs` servers.
 pub(crate) fn proposal_port(mounts: &BTreeMap<String, Bridge>) -> Arc<dyn CodemodeMcpProposalPort> {
+    Arc::new(McpfsProposalPort {
+        servers: mounted_servers(mounts),
+    })
+}
+
+/// Build the Process-scoped [`CodemodeMcpReadOnlyPort`] over the calling Process's live
+/// mounted `mcp2fs` servers and active policy gate.
+pub(crate) fn read_only_port(
+    mounts: &BTreeMap<String, Bridge>,
+    policy: Arc<dyn CodemodeMcpPolicyGate>,
+) -> Arc<dyn CodemodeMcpReadOnlyPort> {
+    Arc::new(super::readonly::McpfsReadOnlyPort {
+        servers: mounted_servers(mounts),
+        policy,
+    })
+}
+
+/// Register the Process-scoped [`CodemodeMcpReadOnlyPort`] on `tool_runner` for `pid`.
+pub(crate) fn bind_read_only_port(
+    tool_runner: &ToolProcessRunner,
+    pid: u64,
+    mounts: &BTreeMap<String, Bridge>,
+) {
+    let port = read_only_port(mounts, tool_runner.codemode_mcp_policy_gate(pid));
+    tool_runner.register_process_codemode_mcp_read_only_port(pid, port);
+}
+
+fn mounted_servers(mounts: &BTreeMap<String, Bridge>) -> BTreeMap<String, Arc<McpFileServer>> {
     let mut servers = BTreeMap::new();
     for bridge in mounts.values() {
         if let Some(server) = bridge.server.as_ref() {
             servers.insert(bridge.export.server_id.clone(), server.clone());
         }
     }
-    Arc::new(McpfsProposalPort { servers })
+    servers
 }

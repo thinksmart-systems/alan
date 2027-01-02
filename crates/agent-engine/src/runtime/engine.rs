@@ -341,7 +341,7 @@ fn spawn_with_prepared_runtime_environment(
         let _ = runtime_recorder.set(machine.recorder());
         let environment = environment
             .with_action_recorder(machine.recorder())
-            .with_trust_posture(runtime_config.trust_posture);
+            .with_runtime_tool_policy(&runtime_config, machine.context_taint());
         if recovery_rollout_path.is_some()
             && let Err(error) = environment
                 .agent_files()

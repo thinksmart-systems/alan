@@ -34,6 +34,8 @@ pub struct CodemodeLimits {
     pub max_frame_bytes: usize,
     /// Maximum validated proposals collected via `alan.propose(action)` per run (narrowing-only).
     pub max_proposals: usize,
+    /// Maximum `alan.llm.decide` System 1 evaluations per run (narrowing-only).
+    pub max_decisions: usize,
 }
 
 impl CodemodeLimits {
@@ -73,6 +75,16 @@ impl CodemodeLimits {
     pub const DEFAULT_MAX_PROPOSALS: usize = 16;
     /// Hard Host ceiling for `max_proposals`.
     pub const MAX_PROPOSALS_CEILING: usize = 32;
+    /// Default maximum `alan.llm.decide` calls per run.
+    pub const DEFAULT_MAX_DECISIONS: usize = 8;
+    /// Hard Host ceiling for `max_decisions`.
+    pub const MAX_DECISIONS_CEILING: usize = 16;
+    /// Maximum accepted byte length for `alan.llm.decide` `prompt` (16 KiB).
+    pub const MAX_DECISION_PROMPT_BYTES: usize = 16 * 1024;
+    /// Minimum choice count accepted by `alan.llm.decide`.
+    pub const MIN_DECISION_CHOICES: usize = 2;
+    /// Maximum choice count accepted by `alan.llm.decide`.
+    pub const MAX_DECISION_CHOICES: usize = 16;
     /// Maximum accepted source length for `code` (256 KiB).
     pub const MAX_CODE_BYTES: usize = 256 * 1024;
 
@@ -82,6 +94,7 @@ impl CodemodeLimits {
         requested_timeout_ms: Option<u64>,
         requested_max_output_bytes: Option<usize>,
         requested_max_proposals: Option<usize>,
+        requested_max_decisions: Option<usize>,
     ) -> Self {
         let timeout_ceiling = self
             .max_timeout_ms
@@ -110,6 +123,9 @@ impl CodemodeLimits {
         let proposals_ceiling = self.max_proposals.min(Self::MAX_PROPOSALS_CEILING);
         let max_proposals =
             requested_max_proposals.map_or(proposals_ceiling, |req| req.min(proposals_ceiling));
+        let decisions_ceiling = self.max_decisions.min(Self::MAX_DECISIONS_CEILING);
+        let max_decisions =
+            requested_max_decisions.map_or(decisions_ceiling, |req| req.min(decisions_ceiling));
 
         Self {
             memory_bytes,
@@ -125,6 +141,7 @@ impl CodemodeLimits {
             max_per_file_bytes: self.max_per_file_bytes,
             max_frame_bytes,
             max_proposals,
+            max_decisions,
         }
     }
 
@@ -157,6 +174,7 @@ impl Default for CodemodeLimits {
             max_per_file_bytes: Self::DEFAULT_MAX_PER_FILE_BYTES,
             max_frame_bytes: Self::DEFAULT_MAX_FRAME_BYTES,
             max_proposals: Self::DEFAULT_MAX_PROPOSALS,
+            max_decisions: Self::DEFAULT_MAX_DECISIONS,
         }
     }
 }
@@ -203,6 +221,18 @@ pub enum CodemodeErrorCode {
     /// Script exceeded the maximum number or cumulative payload size of `alan.propose` actions.
     #[serde(rename = "CODEMODE_PROPOSAL_LIMIT")]
     ProposalLimit,
+    /// Script exceeded `max_decisions`, `ConnectionLimits::max_decisions`, or `TaskBudget`.
+    #[serde(rename = "CODEMODE_DECISION_LIMIT")]
+    DecisionLimit,
+    /// `/mnt/llm/system1` is unbound, unsupported, or unavailable for `alan.llm.decide`.
+    #[serde(rename = "CODEMODE_DECISION_UNAVAILABLE")]
+    DecisionUnavailable,
+    /// Target MCP tool is not Host-classified as `ToolCapability::Read`.
+    #[serde(rename = "CODEMODE_MCP_NOT_READ_ONLY")]
+    McpNotReadOnly,
+    /// Active policy requires human approval / Yield for the requested MCP read call.
+    #[serde(rename = "CODEMODE_APPROVAL_REQUIRED")]
+    ApprovalRequired,
 }
 
 const ALL_ERROR_CODES: &[CodemodeErrorCode] = &[
@@ -213,11 +243,16 @@ const ALL_ERROR_CODES: &[CodemodeErrorCode] = &[
     CodemodeErrorCode::MemoryLimit,
     CodemodeErrorCode::CallLimit,
     CodemodeErrorCode::ReadLimit,
+    CodemodeErrorCode::TypeError,
     CodemodeErrorCode::JsSyntaxError,
     CodemodeErrorCode::JsRuntimeError,
     CodemodeErrorCode::WorkerCrashed,
     CodemodeErrorCode::PathDenied,
     CodemodeErrorCode::ProposalLimit,
+    CodemodeErrorCode::DecisionLimit,
+    CodemodeErrorCode::DecisionUnavailable,
+    CodemodeErrorCode::McpNotReadOnly,
+    CodemodeErrorCode::ApprovalRequired,
 ];
 
 impl CodemodeErrorCode {
@@ -237,6 +272,10 @@ impl CodemodeErrorCode {
             Self::WorkerCrashed => "CODEMODE_WORKER_CRASHED",
             Self::PathDenied => "CODEMODE_PATH_DENIED",
             Self::ProposalLimit => "CODEMODE_PROPOSAL_LIMIT",
+            Self::DecisionLimit => "CODEMODE_DECISION_LIMIT",
+            Self::DecisionUnavailable => "CODEMODE_DECISION_UNAVAILABLE",
+            Self::McpNotReadOnly => "CODEMODE_MCP_NOT_READ_ONLY",
+            Self::ApprovalRequired => "CODEMODE_APPROVAL_REQUIRED",
         }
     }
 
@@ -257,7 +296,7 @@ impl CodemodeErrorCode {
     pub const fn remediation(&self) -> Option<&'static str> {
         match self {
             Self::InvalidArgs => Some(
-                "Provide a non-empty `code` string and valid optional `cwd`, `timeout_ms` (500..=30000), `max_output_bytes` (1024..=65536), `dispatch_proposals` (boolean), `max_proposals` (0..=32), and `keep_command` (boolean, pure `file` only) parameters.",
+                "Provide a non-empty `code` string and valid optional `cwd`, `timeout_ms` (500..=30000), `max_output_bytes` (1024..=65536), `dispatch_proposals` (boolean), `max_proposals` (0..=32), `max_decisions` (0..=16), and `keep_command` (boolean, pure `file` only) parameters.",
             ),
             Self::SandboxUnavailable => Some(
                 "OS confinement for the codemode worker is unavailable on this host. Use `read_file`/`list_dir`/`glob`/`grep`, or run on a supported macOS Seatbelt or Linux Landlock kernel.",
@@ -293,6 +332,18 @@ impl CodemodeErrorCode {
             Self::ProposalLimit => Some(
                 "Reduce the number or size of `alan.propose(action)` calls to stay within `max_proposals` (default 16, hard cap 32).",
             ),
+            Self::DecisionLimit => Some(
+                "Reduce `alan.llm.decide` calls or batch items to stay within `max_decisions` (default 8, hard cap 16) and connection/task decision budgets.",
+            ),
+            Self::DecisionUnavailable => Some(
+                "`/mnt/llm/system1` is unavailable in this Process namespace; fall back to deterministic filtering or return candidates to the caller.",
+            ),
+            Self::McpNotReadOnly => Some(
+                "`alan.mcp.callReadOnly` only permits Host-classified read-only MCP tools; emit `alan.propose({ kind: \"mcp_call\", ... })` for mutating or network-effecting MCP tools.",
+            ),
+            Self::ApprovalRequired => Some(
+                "Active policy requires human approval for this MCP call; emit `alan.propose({ kind: \"mcp_call\", ... })` so Alan can request HITE Yield approval.",
+            ),
         }
     }
 }
@@ -310,24 +361,28 @@ mod tests {
     #[test]
     fn overrides_only_narrow_within_host_ceilings() {
         let defaults = CodemodeLimits::default();
-        let widened = defaults.apply_call_overrides(Some(120_000), Some(1_000_000), Some(100));
+        let widened =
+            defaults.apply_call_overrides(Some(120_000), Some(1_000_000), Some(100), Some(100));
         assert_eq!(widened.timeout_ms, CodemodeLimits::MAX_TIMEOUT_MS);
         assert_eq!(
             widened.max_output_bytes,
             CodemodeLimits::MAX_OUTPUT_BYTES_CEILING
         );
         assert_eq!(widened.max_proposals, CodemodeLimits::DEFAULT_MAX_PROPOSALS);
+        assert_eq!(widened.max_decisions, CodemodeLimits::DEFAULT_MAX_DECISIONS);
 
-        let too_small = defaults.apply_call_overrides(Some(1), Some(10), Some(0));
+        let too_small = defaults.apply_call_overrides(Some(1), Some(10), Some(0), Some(0));
         assert_eq!(too_small.timeout_ms, CodemodeLimits::MIN_TIMEOUT_MS);
         assert_eq!(
             too_small.max_output_bytes,
             CodemodeLimits::MIN_MAX_OUTPUT_BYTES
         );
         assert_eq!(too_small.max_proposals, 0);
+        assert_eq!(too_small.max_decisions, 0);
 
-        let narrowed = defaults.apply_call_overrides(None, None, Some(5));
+        let narrowed = defaults.apply_call_overrides(None, None, Some(5), Some(3));
         assert_eq!(narrowed.max_proposals, 5);
+        assert_eq!(narrowed.max_decisions, 3);
 
         let tight_host = CodemodeLimits {
             timeout_ms: 2_000,
@@ -336,25 +391,30 @@ mod tests {
             max_output_bytes_ceiling: 4_096,
             memory_bytes: 512 * 1024 * 1024,
             max_proposals: 3,
+            max_decisions: 2,
             ..CodemodeLimits::default()
         };
-        let resolved = tight_host.apply_call_overrides(Some(20_000), Some(32_768), Some(20));
+        let resolved =
+            tight_host.apply_call_overrides(Some(20_000), Some(32_768), Some(20), Some(12));
         assert_eq!(resolved.timeout_ms, 3_000);
         assert_eq!(resolved.max_output_bytes, 4_096);
         assert_eq!(resolved.memory_bytes, CodemodeLimits::MAX_MEMORY_BYTES);
         assert_eq!(resolved.max_proposals, 3);
+        assert_eq!(resolved.max_decisions, 2);
 
         let oversized_host = CodemodeLimits {
             max_proposals: 999,
+            max_decisions: 999,
             ..CodemodeLimits::default()
         };
-        let capped = oversized_host.apply_call_overrides(None, None, Some(999));
+        let capped = oversized_host.apply_call_overrides(None, None, Some(999), Some(999));
         assert_eq!(capped.max_proposals, CodemodeLimits::MAX_PROPOSALS_CEILING);
+        assert_eq!(capped.max_decisions, CodemodeLimits::MAX_DECISIONS_CEILING);
     }
 
     #[test]
     fn error_code_catalog_round_trips_and_matches_serde() {
-        assert_eq!(CodemodeErrorCode::all().len(), 12);
+        assert_eq!(CodemodeErrorCode::all().len(), 17);
         for &code in CodemodeErrorCode::all() {
             let text = code.as_str();
             assert!(text.starts_with("CODEMODE_"));
