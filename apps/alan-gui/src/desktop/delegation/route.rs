@@ -9,6 +9,7 @@ pub(crate) struct Review {
     draft: String,
     pub(super) goal: String,
     pub(super) automatic: Option<Box<Command>>,
+    planned: bool,
 }
 
 fn attached(store: Store) -> bool {
@@ -53,10 +54,434 @@ impl Review {
                 _ => None,
             })
             .collect();
+        if self.planned {
+            return store.projects.with_untracked(|projects| {
+                store.saved_grants.with_untracked(|grants| {
+                    let snapshot = plan::PlanningSnapshot::from_inputs(
+                        &self.boot, projects, grants, &work, false, false,
+                    );
+                    let candidate = plan::candidate::evaluate_candidate(&snapshot, &self.draft);
+                    planned_confirmation_command(&self.boot, &candidate, projects, &work)
+                })
+            });
+        }
         store.projects.with_untracked(|projects| {
             plan::evaluate_current_rules(&self.draft, false, false, &self.boot, projects, &work)
                 .into_command()
         })
+    }
+}
+
+fn planned_confirmation_command(
+    boot: &str,
+    candidate: &plan::CandidatePlan,
+    projects: &[crate::cli_bridge::ProjectRecordDto],
+    work: &[crate::work::Choice],
+) -> Option<Command> {
+    if !matches!(
+        candidate.authority,
+        plan::ProposalAuthority::NeedsConfirmation(_)
+    ) {
+        return None;
+    }
+    match (candidate.action, candidate.target.as_ref()) {
+        (plan::PlanAction::StartNew, Some(plan::PlanTarget::Project(key))) => {
+            let mut matches = projects.iter().filter(|p| p.project_key == *key);
+            let p = matches.next()?;
+            (matches.next().is_none() && p.grant_ref.is_none()).then(|| {
+                Command::StartProject(
+                    boot.to_owned(),
+                    p.project_key.clone(),
+                    p.canonical_root_path.clone(),
+                )
+            })
+        }
+        (plan::PlanAction::ResumeCheckpoint, Some(plan::PlanTarget::Workstream(name))) => {
+            let mut matches = work.iter().filter(|w| {
+                w.name.eq_ignore_ascii_case(name)
+                    && w.root.boot_id == boot
+                    && matches!(w.destination, Destination::Resume(_))
+            });
+            let choice = matches.next()?;
+            matches
+                .next()
+                .is_none()
+                .then(|| Command::Work(Box::new(choice.clone())))
+        }
+        _ => None,
+    }
+}
+
+fn clarification_message(candidate: &plan::CandidatePlan) -> &'static str {
+    if candidate.action == plan::PlanAction::HoldMultiGoal {
+        return "Draft kept. Root handles one goal at a time; split goals or use /delegate.";
+    }
+    match candidate.authority {
+        plan::ProposalAuthority::NeedsConfirmation(
+            plan::ConfirmationReason::EscalateReadOnlyToWrite,
+        ) => "Draft kept. Saved grant is read-only; authorize read/write access before editing.",
+        plan::ProposalAuthority::Blocked(plan::BlockReason::AttachmentsPresent) => {
+            "Remove attachments before delegating this goal."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::SameNameCollision) => {
+            "Draft kept. Name one project path; multiple projects share that name. Use /delegate to choose."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::SimilarNames) => {
+            "Draft kept. Name one available project or Workstream. Use /delegate to choose."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::AmbiguousOwner) => {
+            "Draft kept. Name one available project or Workstream. Use /delegate to choose."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::UnknownTarget) => {
+            "Draft kept. Name one available project or Workstream. Use /delegate to choose."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::StaleBinding) => {
+            "Draft kept. Project folder is unavailable; rebind the project before running."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::RevokedGrant) => {
+            "Draft kept. Saved project grant was revoked or changed; re-authorize before running."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::LeaseHeld) => {
+            "Draft kept. That Workstream is held by another active run."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::ArchivedWorkstream) => {
+            "Draft kept. That Workstream is archived and cannot be resumed."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::StaleCheckpoint) => {
+            "Draft kept. Checkpoint is stale or unavailable; check project history."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::OwnerUnavailable) => {
+            "Draft kept. Workstream owner is unavailable; inspect status before retrying."
+        }
+        plan::ProposalAuthority::Blocked(plan::BlockReason::MalformedProposal)
+        | plan::ProposalAuthority::NotRequired
+        | plan::ProposalAuthority::CoveredBySavedGrant { .. }
+        | plan::ProposalAuthority::NeedsConfirmation(_) => {
+            "Draft kept. Name one available project or Workstream. Use /delegate to choose."
+        }
+    }
+}
+
+fn inspect_progress(store: Store, boot: &str, target: Option<&plan::PlanTarget>) -> String {
+    match target {
+        Some(plan::PlanTarget::Workstream(name)) => {
+            let detail = store.instances.with_untracked(|list| {
+                let inst = list.iter().find(|i| i.key() == boot)?;
+                let choice = inst
+                    .snap
+                    .work
+                    .iter()
+                    .find(|w| w.root.boot_id == boot && w.name.eq_ignore_ascii_case(name))?;
+                match &choice.destination {
+                    Destination::Focus { path, .. } => {
+                        let peer = inst.snap.siblings().find(|p| p.path == *path);
+                        let status = peer.map_or("live", |p| {
+                            if !p.requests.is_empty() {
+                                "waiting for input"
+                            } else {
+                                match p.activity {
+                                    crate::model::Activity::Running => "running",
+                                    crate::model::Activity::Idle => "idle",
+                                    crate::model::Activity::Paused => "paused",
+                                    crate::model::Activity::Unknown => "live",
+                                }
+                            }
+                        });
+                        Some(format!(
+                            "Workstream {} · {} ({})",
+                            choice.name, status, path
+                        ))
+                    }
+                    Destination::Resume(sha) => {
+                        let short = &sha[..sha.len().min(8)];
+                        Some(format!(
+                            "Workstream {} · idle checkpoint ({short})",
+                            choice.name
+                        ))
+                    }
+                    Destination::Inspect(label) => {
+                        Some(format!("Workstream {} · {label}", choice.name))
+                    }
+                    Destination::FromResult(_) | Destination::Fork(_) => {
+                        Some(format!("Workstream {} · history available", choice.name))
+                    }
+                }
+            });
+            detail.unwrap_or_else(|| format!("Workstream {name} · status unavailable"))
+        }
+        Some(plan::PlanTarget::Project(key)) => {
+            let (label, active, unread) = store.projects.with_untracked(|ps| {
+                ps.iter()
+                    .find(|p| p.project_key == *key)
+                    .map(|p| (p.decision_label(ps), p.counts.running, p.unread_inbox_count))
+                    .unwrap_or_else(|| (key.clone(), 0, 0))
+            });
+            let live_peers = store.instances.with_untracked(|list| {
+                list.iter()
+                    .find(|i| i.key() == boot)
+                    .map(|inst| {
+                        inst.snap
+                            .siblings()
+                            .filter(|p| {
+                                store.project_key_for_scoped_agent(boot, &p.path).as_deref()
+                                    == Some(key.as_str())
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            });
+            let replies = store
+                .root_replies()
+                .into_iter()
+                .filter(|(_, line)| line.starts_with(&label))
+                .count();
+            format!(
+                "{label} · live {live_peers} · running {active} · unread {unread} · replies {replies}"
+            )
+        }
+        None => "No target selected to inspect.".into(),
+    }
+}
+
+/// Execute a qualified P9 single-goal plan from Root while preserving explicit
+/// commands, steering, manual control, and rollback to P8 legacy rules.
+pub(crate) fn dispatch_planned(
+    store: Store,
+    draft: &str,
+    shadow: Option<plan::ShadowComparison>,
+) -> bool {
+    if store.desktop.planning_mode.get_untracked() == plan::PlanningMode::LegacyRulesOnly {
+        return suggest(store, draft);
+    }
+    let Some(boot) = dispatch::root(store) else {
+        return false;
+    };
+    let candidate = match shadow.filter(|s| s.boot_id == boot) {
+        Some(s) => s.candidate,
+        None => {
+            let work: Vec<_> = crate::palette::items_with_work(store, true)
+                .into_iter()
+                .filter_map(|item| match item.command {
+                    Command::Work(work) => Some(*work),
+                    _ => None,
+                })
+                .collect();
+            store.projects.with_untracked(|projects| {
+                store.saved_grants.with_untracked(|grants| {
+                    let snapshot = plan::PlanningSnapshot::from_inputs(
+                        &boot,
+                        projects,
+                        grants,
+                        &work,
+                        attached(store),
+                        false,
+                    );
+                    plan::candidate::evaluate_candidate(&snapshot, draft)
+                })
+            })
+        }
+    };
+
+    match candidate.action {
+        plan::PlanAction::BypassExplicit | plan::PlanAction::DirectAnswer => false,
+        plan::PlanAction::InspectProgress => {
+            let summary = inspect_progress(store, &boot, candidate.target.as_ref());
+            store.draft.set(String::new());
+            store.toast.set(Some((summary, true)));
+            true
+        }
+        plan::PlanAction::ReuseLive => {
+            if attached(store) {
+                store.toast.set(Some((
+                    "Remove attachments before delegating this goal.".into(),
+                    false,
+                )));
+                return true;
+            }
+            let Some(plan::PlanTarget::Workstream(name)) = candidate.target.as_ref() else {
+                store
+                    .toast
+                    .set(Some((clarification_message(&candidate).into(), false)));
+                return true;
+            };
+            let live_target = store.instances.with_untracked(|list| {
+                let inst = list.iter().find(|i| i.key() == boot)?;
+                let mut matches = inst.snap.work.iter().filter(|w| {
+                    w.root.boot_id == boot
+                        && w.name.eq_ignore_ascii_case(name)
+                        && matches!(w.destination, Destination::Focus { .. })
+                });
+                let choice = matches.next()?;
+                if matches.next().is_some() || !choice.current(inst) {
+                    return None;
+                }
+                let Destination::Focus { path, .. } = &choice.destination else {
+                    return None;
+                };
+                let running = inst
+                    .snap
+                    .processes
+                    .iter()
+                    .any(|p| p.agent_path == *path && p.status == "running");
+                running.then(|| (choice.name.clone(), path.clone()))
+            });
+            let Some((stream_name, path)) = live_target else {
+                store.toast.set(Some((
+                    "Draft kept. Workstream owner is no longer live; inspect status before retrying.".into(),
+                    false,
+                )));
+                return true;
+            };
+            store.draft.set(String::new());
+            store
+                .toast
+                .set(Some((format!("Sent to {stream_name} ({path})"), true)));
+            store.send(Intent::SubmitScoped {
+                model: None,
+                key: boot,
+                agent: path,
+                body: draft.into(),
+                steer: false,
+                mounts: Vec::new(),
+            });
+            true
+        }
+        plan::PlanAction::ResumeCheckpoint => {
+            if attached(store) {
+                store.toast.set(Some((
+                    "Remove attachments before delegating this goal.".into(),
+                    false,
+                )));
+                return true;
+            }
+            let Some(plan::PlanTarget::Workstream(name)) = candidate.target.as_ref() else {
+                store
+                    .toast
+                    .set(Some((clarification_message(&candidate).into(), false)));
+                return true;
+            };
+            let choice = store.instances.with_untracked(|list| {
+                let inst = list.iter().find(|i| i.key() == boot)?;
+                let mut matches = inst.snap.work.iter().filter(|w| {
+                    w.root.boot_id == boot
+                        && w.name.eq_ignore_ascii_case(name)
+                        && matches!(w.destination, Destination::Resume(_))
+                });
+                let c = matches.next()?;
+                (matches.next().is_none() && c.current(inst)).then(|| c.clone())
+            });
+            let Some(work) = choice else {
+                store.toast.set(Some((
+                    "Draft kept. Checkpoint changed or is unavailable; check project history."
+                        .into(),
+                    false,
+                )));
+                return true;
+            };
+            let review = Review {
+                boot,
+                draft: draft.into(),
+                goal: draft.into(),
+                automatic: Some(Box::new(Command::Work(Box::new(work.clone())))),
+                planned: true,
+            };
+            store.delegate();
+            store.desktop.route.set(Some(review));
+            resume::select_work(store, &work);
+            true
+        }
+        plan::PlanAction::StartNew => {
+            if attached(store) {
+                store.toast.set(Some((
+                    "Remove attachments before delegating this goal.".into(),
+                    false,
+                )));
+                return true;
+            }
+            let Some(plan::PlanTarget::Project(key)) = candidate.target.as_ref() else {
+                store
+                    .toast
+                    .set(Some((clarification_message(&candidate).into(), false)));
+                return true;
+            };
+            let project = store.projects.with_untracked(|ps| {
+                let mut matches = ps.iter().filter(|p| p.project_key == *key);
+                let p = matches.next()?;
+                matches.next().is_none().then(|| p.clone())
+            });
+            let Some(project) = project else {
+                store.toast.set(Some((
+                    "Draft kept. Project binding changed; check bound projects.".into(),
+                    false,
+                )));
+                return true;
+            };
+            match &candidate.authority {
+                plan::ProposalAuthority::CoveredBySavedGrant {
+                    grant_ref,
+                    effective_access,
+                } => {
+                    let _ = dispatch::start_autonomous(
+                        store,
+                        &boot,
+                        &project.project_key,
+                        &project.canonical_root_path,
+                        draft.into(),
+                        *effective_access,
+                        grant_ref,
+                    );
+                    true
+                }
+                plan::ProposalAuthority::NeedsConfirmation(
+                    plan::ConfirmationReason::EscalateReadOnlyToWrite,
+                ) => {
+                    store
+                        .toast
+                        .set(Some((clarification_message(&candidate).into(), false)));
+                    true
+                }
+                plan::ProposalAuthority::NeedsConfirmation(_) => {
+                    let cmd = Command::StartProject(
+                        boot.clone(),
+                        project.project_key.clone(),
+                        project.canonical_root_path.clone(),
+                    );
+                    let review = Review {
+                        boot: boot.clone(),
+                        draft: draft.into(),
+                        goal: draft.into(),
+                        automatic: Some(Box::new(cmd)),
+                        planned: true,
+                    };
+                    if dispatch::choose_goal_with_access(
+                        store,
+                        &boot,
+                        &project.project_key,
+                        &project.canonical_root_path,
+                        draft.into(),
+                        candidate.requested_access,
+                        None,
+                    ) {
+                        store.desktop.menu.set(None);
+                        store.desktop.scope_open.set(false);
+                        store.desktop.route.set(Some(review));
+                    }
+                    true
+                }
+                plan::ProposalAuthority::Blocked(_) | plan::ProposalAuthority::NotRequired => {
+                    store
+                        .toast
+                        .set(Some((clarification_message(&candidate).into(), false)));
+                    true
+                }
+            }
+        }
+        plan::PlanAction::Clarify | plan::PlanAction::HoldMultiGoal => {
+            store
+                .toast
+                .set(Some((clarification_message(&candidate).into(), false)));
+            true
+        }
     }
 }
 
@@ -72,6 +497,7 @@ pub(crate) fn suggest(store: Store, draft: &str) -> bool {
         draft: draft.into(),
         goal: draft.into(),
         automatic: None,
+        planned: false,
     };
     if attached(store) {
         store.toast.set(Some((
@@ -120,6 +546,7 @@ pub(crate) fn open(store: Store, goal: &str) {
         draft: store.draft.get_untracked(),
         goal: goal.to_owned(),
         automatic: None,
+        planned: false,
     };
     store.delegate();
     store.desktop.route.set(Some(review));
@@ -434,6 +861,7 @@ fn picker_only_offers_resumable_work_on_the_reviewed_host() {
         draft: "/delegate inspect".into(),
         goal: "inspect".into(),
         automatic: None,
+        planned: false,
     };
     for (boot, destination, expected) in [
         ("current", Destination::Resume("c".repeat(64)), true),

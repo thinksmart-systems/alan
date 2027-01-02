@@ -12,6 +12,44 @@ class Decisions extends Offline {
   async simulate(data, phase) {
     if (!data.tools?.length) return frame(data, phase, reply('{"writes":[]}'));
     const messages = JSON.stringify(data.messages);
+    const userMessages = JSON.stringify(data.messages.filter((m) => m.role === "user"));
+    if (userMessages.includes("Read-only audit of note.txt in alpha")) {
+      const edit = data.messages.find((m) => m.role === "tool" && m.tool_call_id === "ro_probe");
+      if (!edit) {
+        return frame(data, phase, tool("ro_probe", "edit_file", {
+          path: "/mnt/grants/grant-alpha-rw/note.txt",
+          old_string: "initial",
+          new_string: "mutated",
+        }));
+      }
+      assert(
+        /no access|read[- ]only|denied|permission|forbidden|not writable/i.test(edit.content),
+        "expected read-only mount denial, got: " + edit.content,
+      );
+      return frame(data, phase, reply("RO-enforced alpha"));
+    }
+    if (userMessages.includes("Edit note.txt in alpha to append approved")) {
+      const edit = data.messages.find((m) => m.role === "tool" && m.tool_call_id === "rw_edit");
+      if (!edit) {
+        return frame(data, phase, tool("rw_edit", "edit_file", {
+          path: "/mnt/grants/grant-alpha-rw/note.txt",
+          old_string: "initial",
+          new_string: "initial\napproved",
+        }));
+      }
+      assert(edit.content.includes('"exit_code":0'), "expected RW edit to succeed, got: " + edit.content);
+      return frame(data, phase, reply("RW-updated alpha"));
+    }
+    if (userMessages.includes("Summarize doc.txt in docs")) {
+      const read = data.messages.find((m) => m.role === "tool" && m.tool_call_id === "docs_read");
+      if (!read) {
+        return frame(data, phase, tool("docs_read", "read_file", {
+          path: "/mnt/grants/grant-docs-ro/doc.txt",
+        }));
+      }
+      assert(read.content.includes("readonly"), "expected docs content, got: " + read.content);
+      return frame(data, phase, reply("RO-read docs"));
+    }
     const report = messages.match(/digest-for-(alpha|beta)/);
     if (report?.[1] === "beta" && this.release) {
       await until(() => fs.existsSync(this.release), 45, 0.05);
@@ -59,15 +97,64 @@ export async function recoverQuestions(cli, tests, root) {
   const interrupted = await exercise(cli, tests, root + "/interrupted", "interrupted");
   const direct = await exercise(cli, tests, root + "/direct", "direct");
   const natural = await exercise(cli, tests, root + "/natural", "natural");
-  return { inline, interrupted, direct, natural };
+  const autonomous = await exerciseAutonomous(cli, tests, root + "/autonomous");
+  return { inline, interrupted, direct, natural, autonomous };
 }
 
 export async function attention(cli, tests, root) {
   mkdir(root);
-  const { inline, interrupted, direct, natural } = await recoverQuestions(cli, tests, root);
+  const { inline, interrupted, direct, natural, autonomous } = await recoverQuestions(cli, tests, root);
   const noFinal = await exercise(cli, tests, root + "/no-final", "no-final");
   const unbound = await exercise(cli, tests, root + "/unbound", "unbound");
-  return { ...await exercise(cli, tests, root + "/monitor"), inline, direct, natural, unbound, noFinal, interrupted };
+  return { ...await exercise(cli, tests, root + "/monitor"), inline, direct, natural, autonomous, unbound, noFinal, interrupted };
+}
+
+export function exerciseAutonomous(cli, tests, root) {
+  return scoped(async (defer) => {
+    mkdir(root);
+    const lab = new Lab(defer, cli, root);
+    const provider = new Decisions(root, root);
+    await lab.boot(provider, { durable: true });
+    const env = { ...lab.env, ALAN_ATTENTION_FIXTURE: lab.home, ALAN_FIXTURE_BOOT: lab.boot_id };
+    const opts = { env, cwd: lab.home, timeout: 90000 };
+
+    const alphaDir = lab.home + "/alpha";
+    const docsDir = lab.home + "/docs";
+    fs.mkdirSync(alphaDir, { recursive: true });
+    fs.mkdirSync(docsDir, { recursive: true });
+    fs.writeFileSync(alphaDir + "/note.txt", "initial\n");
+    fs.writeFileSync(docsDir + "/doc.txt", "readonly\n");
+
+    lab.cli("host", "grant", "save", "grant-alpha-rw", alphaDir, "--access", "read-write", "--json");
+    lab.cli("host", "grant", "save", "grant-docs-ro", docsDir, "--access", "read-only", "--json");
+    lab.cli("project", "bind", alphaDir, "--grant", "grant-alpha-rw", "--json");
+    lab.cli("project", "bind", docsDir, "--grant", "grant-docs-ro", "--json");
+
+    const scenario = ["--ignored", "--exact", "desktop::product_gate::autonomous::autonomous_root_dispatch"];
+    await exec(tests, scenario, opts);
+    await provider.drain();
+    assert.equal(provider.decisions, 0);
+
+    const calls = provider.calls;
+    const reopen = async (stage) => {
+      const agents = lab.cli("ns", "ls", "/agent");
+      await exec(tests, scenario, {
+        ...opts,
+        env: { ...env, ALAN_FIXTURE_BOOT: lab.boot_id, ALAN_AUTONOMOUS_STAGE: stage },
+      });
+      assert.equal(lab.cli("ns", "ls", "/agent"), agents);
+      await provider.drain();
+      assert.equal(provider.calls, calls, "recovery cannot repeat work");
+    };
+    await reopen("reopen");
+    const firstBoot = lab.boot_id;
+    await lab.stopHost();
+    await lab.launch({ durable: true });
+    assert.notEqual(lab.boot_id, firstBoot);
+    await reopen("reboot-ack");
+    await reopen("reboot-after");
+    return { firstBoot, reboot: lab.boot_id, total_calls: provider.calls };
+  });
 }
 
 function exercise(cli, tests, root, inline) {

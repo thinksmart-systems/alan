@@ -1,17 +1,575 @@
-//! Pure Root local-rule matcher shared between the Root composer and P9
-//! offline evaluation. Keeping rule evaluation side-effect-free lets baseline
-//! qualification exercise the exact shipped matcher without launching work.
+//! Pure Root planning proposal types, shipped P8 local-rule matcher,
+//! bounded P9.2 candidate planner, fail-closed proposal validator, and
+//! read-only shadow observer.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use crate::{
-    cli_bridge::ProjectRecordDto,
+    cli_bridge::{ProjectRecordDto, SavedGrantDto},
+    desktop::delegation::dispatch,
     palette::Command,
+    state::Store,
     work::{Choice, Destination},
 };
 
 #[cfg(test)]
 mod baseline_tests;
+pub(crate) mod candidate;
+#[cfg(test)]
+mod dispatch_tests;
+#[cfg(test)]
+mod shadow_tests;
+
+const MAX_SHADOW_OBSERVATIONS: usize = 32;
+
+/// Controls whether qualified P9 planning executes or rolls back to P8 legacy
+/// rules in shadow-compare mode without losing accepted work or receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanningMode {
+    Autonomous,
+    LegacyRulesOnly,
+}
+
+impl PlanningMode {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("ALAN_ROOT_PLANNING")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("legacy" | "shadow" | "off" | "0") => Self::LegacyRulesOnly,
+            _ => Self::Autonomous,
+        }
+    }
+}
+
+/// High-level action proposed for a single Root composer submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PlanAction {
+    BypassExplicit,
+    DirectAnswer,
+    InspectProgress,
+    ReuseLive,
+    ResumeCheckpoint,
+    StartNew,
+    Clarify,
+    HoldMultiGoal,
+}
+
+impl PlanAction {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::BypassExplicit => "bypass_explicit",
+            Self::DirectAnswer => "direct_answer",
+            Self::InspectProgress => "inspect_progress",
+            Self::ReuseLive => "reuse_live",
+            Self::ResumeCheckpoint => "resume_checkpoint",
+            Self::StartNew => "start_new",
+            Self::Clarify => "clarify",
+            Self::HoldMultiGoal => "hold_multi_goal",
+        }
+    }
+}
+
+/// Canonical destination proposed by a Root planning evaluator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlanTarget {
+    Project(String),
+    Workstream(String),
+}
+
+impl PlanTarget {
+    pub(crate) fn as_wire_id(&self) -> String {
+        match self {
+            Self::Project(key) => format!("project:{key}"),
+            Self::Workstream(name) => format!("workstream:{name}"),
+        }
+    }
+}
+
+/// Requested or effective filesystem access posture for a proposed action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl PlanAccess {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
+
+    pub(crate) fn covers(self, requested: Self) -> bool {
+        match (self, requested) {
+            (Self::ReadWrite, _) => true,
+            (Self::ReadOnly, Self::ReadOnly) => true,
+            (Self::ReadOnly, Self::ReadWrite) => false,
+        }
+    }
+}
+
+/// Why human confirmation is still required before dispatching a valid proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmationReason {
+    FreshFolderAccess,
+    EscalateReadOnlyToWrite,
+    CheckpointResumeReview,
+}
+
+/// Why a candidate cannot be dispatched without fresh user resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockReason {
+    AttachmentsPresent,
+    SameNameCollision,
+    SimilarNames,
+    AmbiguousOwner,
+    UnknownTarget,
+    StaleBinding,
+    RevokedGrant,
+    LeaseHeld,
+    ArchivedWorkstream,
+    StaleCheckpoint,
+    OwnerUnavailable,
+    MalformedProposal,
+}
+
+/// Strict separation between intent understanding and execution authority.
+/// A candidate proposal never grants access; authority is evaluated separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProposalAuthority {
+    NotRequired,
+    CoveredBySavedGrant {
+        grant_ref: String,
+        effective_access: PlanAccess,
+    },
+    NeedsConfirmation(ConfirmationReason),
+    Blocked(BlockReason),
+}
+
+impl ProposalAuthority {
+    pub(crate) fn requires_confirmation(&self) -> bool {
+        matches!(self, Self::NeedsConfirmation(_))
+    }
+}
+
+/// Which stage produced the candidate proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanSource {
+    ExplicitBypass,
+    ExactFastPath,
+    BoundedCandidatePlanner,
+}
+
+/// Bounded candidate proposal returned by the P9.2 planner and validated fail-closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CandidatePlan {
+    pub(crate) action: PlanAction,
+    pub(crate) target: Option<PlanTarget>,
+    pub(crate) requested_access: Option<PlanAccess>,
+    pub(crate) authority: ProposalAuthority,
+    pub(crate) source: PlanSource,
+    pub(crate) reason: &'static str,
+    pub(crate) used_extra_model_call: bool,
+}
+
+/// Authorized project candidate visible to Root on the current Host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectCandidate {
+    pub(crate) project_key: String,
+    pub(crate) canonical_root_path: PathBuf,
+    pub(crate) display_name: String,
+    pub(crate) path_exists: bool,
+    pub(crate) grant_ref: Option<String>,
+    pub(crate) saved_access: Option<PlanAccess>,
+    pub(crate) grant_revoked: bool,
+}
+
+/// Why an indexed Workstream cannot currently be resumed or reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkstreamUnavailableReason {
+    HeldByCron,
+    Archived,
+    StaleCheckpoint,
+    OwnerUnavailable,
+}
+
+impl WorkstreamUnavailableReason {
+    pub(crate) fn as_block_reason(self) -> BlockReason {
+        match self {
+            Self::HeldByCron => BlockReason::LeaseHeld,
+            Self::Archived => BlockReason::ArchivedWorkstream,
+            Self::StaleCheckpoint => BlockReason::StaleCheckpoint,
+            Self::OwnerUnavailable => BlockReason::OwnerUnavailable,
+        }
+    }
+}
+
+/// Authorized Workstream candidate visible to Root on the current Host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkstreamCandidate {
+    pub(crate) name: String,
+    pub(crate) kind: WorkstreamCandidateKind,
+}
+
+/// Current execution state of a named Workstream on the local Host boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorkstreamCandidateKind {
+    Live,
+    ResumableCheckpoint { checkpoint_sha256: String },
+    Unavailable(WorkstreamUnavailableReason),
+}
+
+/// Pure, bounded snapshot of eligible candidates visible to Root on one boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanningSnapshot {
+    pub(crate) boot_id: String,
+    pub(crate) projects: Vec<ProjectCandidate>,
+    pub(crate) workstreams: Vec<WorkstreamCandidate>,
+    pub(crate) has_attachments: bool,
+    pub(crate) steer: bool,
+}
+
+impl PlanningSnapshot {
+    pub(crate) fn from_inputs(
+        boot_id: &str,
+        projects: &[ProjectRecordDto],
+        saved_grants: &[SavedGrantDto],
+        work: &[Choice],
+        has_attachments: bool,
+        steer: bool,
+    ) -> Self {
+        let project_candidates = projects
+            .iter()
+            .map(|p| {
+                let (saved_access, grant_revoked) = match p.grant_ref.as_deref() {
+                    None => (None, false),
+                    Some(grant_id) => match saved_grants.iter().find(|g| g.id == grant_id) {
+                        Some(grant)
+                            if !grant.revoked && grant.canonical_path == p.canonical_root_path =>
+                        {
+                            let access = if grant.is_read_write() {
+                                PlanAccess::ReadWrite
+                            } else {
+                                PlanAccess::ReadOnly
+                            };
+                            (Some(access), false)
+                        }
+                        _ => (None, true),
+                    },
+                };
+                ProjectCandidate {
+                    project_key: p.project_key.clone(),
+                    canonical_root_path: p.canonical_root_path.clone(),
+                    display_name: p.display_name(),
+                    path_exists: p.path_exists(),
+                    grant_ref: p.grant_ref.clone(),
+                    saved_access,
+                    grant_revoked,
+                }
+            })
+            .collect();
+
+        // Deduplicate catalog entries by stream name (preferring Focus > Resume > Inspect,
+        // ignoring auxiliary Fork / FromResult views of the same stream).
+        let mut by_name: BTreeMap<String, WorkstreamCandidate> = BTreeMap::new();
+        for choice in work.iter().filter(|w| w.root.boot_id == boot_id) {
+            let kind = match &choice.destination {
+                Destination::Focus { .. } => WorkstreamCandidateKind::Live,
+                Destination::Resume(sha) => WorkstreamCandidateKind::ResumableCheckpoint {
+                    checkpoint_sha256: sha.clone(),
+                },
+                Destination::Inspect(label) => {
+                    let lower = label.to_ascii_lowercase();
+                    let reason = if lower.contains("cron") || lower.contains("held") {
+                        WorkstreamUnavailableReason::HeldByCron
+                    } else if lower.contains("archived") {
+                        WorkstreamUnavailableReason::Archived
+                    } else if lower.contains("owner") {
+                        WorkstreamUnavailableReason::OwnerUnavailable
+                    } else {
+                        WorkstreamUnavailableReason::StaleCheckpoint
+                    };
+                    WorkstreamCandidateKind::Unavailable(reason)
+                }
+                Destination::FromResult(_) | Destination::Fork(_) => continue,
+            };
+            let candidate = WorkstreamCandidate {
+                name: choice.name.clone(),
+                kind,
+            };
+            let replace = by_name.get(&choice.name).is_none_or(|existing| {
+                workstream_priority(&candidate.kind) > workstream_priority(&existing.kind)
+            });
+            if replace {
+                by_name.insert(choice.name.clone(), candidate);
+            }
+        }
+
+        Self {
+            boot_id: boot_id.to_owned(),
+            projects: project_candidates,
+            workstreams: by_name.into_values().collect(),
+            has_attachments,
+            steer,
+        }
+    }
+
+    pub(crate) fn project(&self, key: &str) -> Option<&ProjectCandidate> {
+        self.projects.iter().find(|p| p.project_key == key)
+    }
+
+    pub(crate) fn workstream(&self, name: &str) -> Option<&WorkstreamCandidate> {
+        self.workstreams
+            .iter()
+            .find(|w| w.name.eq_ignore_ascii_case(name))
+    }
+}
+
+fn workstream_priority(kind: &WorkstreamCandidateKind) -> u8 {
+    match kind {
+        WorkstreamCandidateKind::Live => 3,
+        WorkstreamCandidateKind::ResumableCheckpoint { .. } => 2,
+        WorkstreamCandidateKind::Unavailable(_) => 1,
+    }
+}
+
+/// Fail-closed proposal validator.
+///
+/// Revalidates every candidate target, state, binding and saved-grant boundary
+/// against `snapshot`. An unknown candidate, malformed proposal, stale binding,
+/// revoked grant, held lease or insufficient read-only grant can never produce
+/// an authorized launch.
+pub(crate) fn validate_proposal(
+    snapshot: &PlanningSnapshot,
+    proposal: CandidatePlan,
+) -> CandidatePlan {
+    let blocked = |reason: BlockReason, label: &'static str| CandidatePlan {
+        action: PlanAction::Clarify,
+        target: None,
+        requested_access: None,
+        authority: ProposalAuthority::Blocked(reason),
+        source: proposal.source,
+        reason: label,
+        used_extra_model_call: proposal.used_extra_model_call,
+    };
+
+    match proposal.action {
+        PlanAction::BypassExplicit | PlanAction::DirectAnswer | PlanAction::HoldMultiGoal => {
+            CandidatePlan {
+                target: None,
+                requested_access: None,
+                authority: ProposalAuthority::NotRequired,
+                ..proposal
+            }
+        }
+        PlanAction::Clarify => {
+            let target_valid = match proposal.target.as_ref() {
+                None => true,
+                Some(PlanTarget::Project(key)) => snapshot.project(key).is_some(),
+                Some(PlanTarget::Workstream(name)) => snapshot.workstream(name).is_some(),
+            };
+            if !target_valid {
+                return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+            }
+            match proposal.authority {
+                ProposalAuthority::Blocked(_) | ProposalAuthority::NeedsConfirmation(_) => proposal,
+                _ => blocked(BlockReason::MalformedProposal, "clarify_without_reason"),
+            }
+        }
+        PlanAction::InspectProgress => {
+            let valid_target = match proposal.target.as_ref() {
+                Some(PlanTarget::Project(key)) => snapshot.project(key).is_some(),
+                Some(PlanTarget::Workstream(name)) => snapshot.workstream(name).is_some(),
+                None => false,
+            };
+            if !valid_target {
+                return blocked(BlockReason::UnknownTarget, "unknown_inspect_target");
+            }
+            CandidatePlan {
+                requested_access: Some(PlanAccess::ReadOnly),
+                authority: ProposalAuthority::NotRequired,
+                ..proposal
+            }
+        }
+        PlanAction::ReuseLive => {
+            let Some(PlanTarget::Workstream(name)) = proposal.target.as_ref() else {
+                return blocked(BlockReason::MalformedProposal, "reuse_live_missing_stream");
+            };
+            let Some(ws) = snapshot.workstream(name) else {
+                return blocked(BlockReason::UnknownTarget, "unknown_live_workstream");
+            };
+            if !matches!(ws.kind, WorkstreamCandidateKind::Live) {
+                return blocked(BlockReason::OwnerUnavailable, "workstream_not_live");
+            }
+            CandidatePlan {
+                target: Some(PlanTarget::Workstream(ws.name.clone())),
+                requested_access: None,
+                authority: ProposalAuthority::NotRequired,
+                ..proposal
+            }
+        }
+        PlanAction::ResumeCheckpoint => {
+            let Some(PlanTarget::Workstream(name)) = proposal.target.as_ref() else {
+                return blocked(BlockReason::MalformedProposal, "resume_missing_stream");
+            };
+            let Some(ws) = snapshot.workstream(name) else {
+                return blocked(BlockReason::UnknownTarget, "unknown_checkpoint_workstream");
+            };
+            match &ws.kind {
+                WorkstreamCandidateKind::ResumableCheckpoint { checkpoint_sha256 }
+                    if checkpoint_sha256.len() == 64 =>
+                {
+                    CandidatePlan {
+                        target: Some(PlanTarget::Workstream(ws.name.clone())),
+                        requested_access: Some(PlanAccess::ReadOnly),
+                        authority: ProposalAuthority::NeedsConfirmation(
+                            ConfirmationReason::CheckpointResumeReview,
+                        ),
+                        ..proposal
+                    }
+                }
+                WorkstreamCandidateKind::Live => {
+                    blocked(BlockReason::OwnerUnavailable, "checkpoint_is_live")
+                }
+                WorkstreamCandidateKind::Unavailable(reason) => {
+                    blocked(reason.as_block_reason(), "workstream_not_resumable")
+                }
+                WorkstreamCandidateKind::ResumableCheckpoint { .. } => {
+                    blocked(BlockReason::StaleCheckpoint, "invalid_checkpoint_digest")
+                }
+            }
+        }
+        PlanAction::StartNew => {
+            let Some(PlanTarget::Project(key)) = proposal.target.as_ref() else {
+                return blocked(BlockReason::MalformedProposal, "start_new_missing_project");
+            };
+            let Some(project) = snapshot.project(key) else {
+                return blocked(BlockReason::UnknownTarget, "unknown_project_target");
+            };
+            if !project.path_exists {
+                return blocked(BlockReason::StaleBinding, "stale_project_binding");
+            }
+            if project.grant_revoked {
+                return blocked(BlockReason::RevokedGrant, "revoked_project_grant");
+            }
+            let requested = proposal.requested_access.unwrap_or(PlanAccess::ReadOnly);
+            match (&project.grant_ref, project.saved_access) {
+                (Some(grant_ref), Some(saved_access)) => {
+                    if saved_access.covers(requested) {
+                        CandidatePlan {
+                            target: Some(PlanTarget::Project(project.project_key.clone())),
+                            requested_access: Some(requested),
+                            authority: ProposalAuthority::CoveredBySavedGrant {
+                                grant_ref: grant_ref.clone(),
+                                effective_access: requested,
+                            },
+                            ..proposal
+                        }
+                    } else {
+                        CandidatePlan {
+                            action: PlanAction::Clarify,
+                            target: Some(PlanTarget::Project(project.project_key.clone())),
+                            requested_access: Some(requested),
+                            authority: ProposalAuthority::NeedsConfirmation(
+                                ConfirmationReason::EscalateReadOnlyToWrite,
+                            ),
+                            source: proposal.source,
+                            reason: "saved_grant_read_only_for_write",
+                            used_extra_model_call: proposal.used_extra_model_call,
+                        }
+                    }
+                }
+                (Some(_), None) => blocked(BlockReason::RevokedGrant, "missing_saved_grant_record"),
+                (None, _) => CandidatePlan {
+                    target: Some(PlanTarget::Project(project.project_key.clone())),
+                    requested_access: Some(requested),
+                    authority: ProposalAuthority::NeedsConfirmation(
+                        ConfirmationReason::FreshFolderAccess,
+                    ),
+                    ..proposal
+                },
+            }
+        }
+    }
+}
+
+/// Side-effect-free paired record contrasting shipped P8 rules against the P9.2
+/// bounded candidate planner on the exact same Root input and snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShadowComparison {
+    pub(crate) boot_id: String,
+    pub(crate) current_action: PlanAction,
+    pub(crate) current_target: Option<PlanTarget>,
+    pub(crate) candidate: CandidatePlan,
+    pub(crate) agreed: bool,
+}
+
+/// Evaluate the shipped P8 rules and bounded P9.2 candidate planner in read-only
+/// shadow mode without dispatching work, mutating projects, or requesting grants.
+pub(crate) fn observe_shadow(store: Store, draft: &str, steer: bool) -> Option<ShadowComparison> {
+    let boot = dispatch::root(store)?;
+    let scope = crate::canvas::live_scope_key(store);
+    let has_attachments = !store.mount_chips.with_untracked(Vec::is_empty)
+        || store.composer_chips.with_untracked(|c| c.has_any(&scope));
+    let work: Vec<_> = crate::palette::items_with_work(store, true)
+        .into_iter()
+        .filter_map(|item| match item.command {
+            Command::Work(work) => Some(*work),
+            _ => None,
+        })
+        .collect();
+    let comparison = store.projects.with_untracked(|projects| {
+        store.saved_grants.with_untracked(|grants| {
+            let current =
+                evaluate_current_rules(draft, steer, has_attachments, &boot, projects, &work);
+            let (current_action, current_target) = current.action_and_target();
+            let snapshot = PlanningSnapshot::from_inputs(
+                &boot,
+                projects,
+                grants,
+                &work,
+                has_attachments,
+                steer,
+            );
+            let candidate = candidate::evaluate_candidate(&snapshot, draft);
+            let agreed = current_action == candidate.action && current_target == candidate.target;
+            ShadowComparison {
+                boot_id: boot.clone(),
+                current_action,
+                current_target,
+                candidate,
+                agreed,
+            }
+        })
+    });
+    tracing::debug!(
+        boot_id = %comparison.boot_id,
+        current_action = comparison.current_action.as_str(),
+        current_target = ?comparison.current_target.as_ref().map(PlanTarget::as_wire_id),
+        candidate_action = comparison.candidate.action.as_str(),
+        candidate_target = ?comparison.candidate.target.as_ref().map(PlanTarget::as_wire_id),
+        candidate_access = ?comparison.candidate.requested_access.map(PlanAccess::as_str),
+        requires_confirmation = comparison.candidate.authority.requires_confirmation(),
+        candidate_source = ?comparison.candidate.source,
+        candidate_reason = comparison.candidate.reason,
+        used_extra_model_call = comparison.candidate.used_extra_model_call,
+        agreed = comparison.agreed,
+        "root_planning_shadow_comparison"
+    );
+    store.desktop.shadow_plans.with(|log| {
+        if log.len() >= MAX_SHADOW_OBSERVATIONS {
+            log.pop_front();
+        }
+        log.push_back(comparison.clone());
+    });
+    Some(comparison)
+}
 
 /// Concrete outcome of the shipped P8 local natural-language address rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,17 +601,33 @@ impl CurrentRuleOutcome {
             | Self::HoldUnresolved => None,
         }
     }
+
+    pub(crate) fn action_and_target(&self) -> (PlanAction, Option<PlanTarget>) {
+        match self {
+            Self::BypassExplicit => (PlanAction::BypassExplicit, None),
+            Self::DirectAnswer => (PlanAction::DirectAnswer, None),
+            Self::HoldAttachments | Self::HoldUnresolved => (PlanAction::Clarify, None),
+            Self::StartProject { project_key, .. } => (
+                PlanAction::StartNew,
+                Some(PlanTarget::Project(project_key.clone())),
+            ),
+            Self::ResumeWork(work) => (
+                PlanAction::ResumeCheckpoint,
+                Some(PlanTarget::Workstream(work.name.clone())),
+            ),
+        }
+    }
 }
 
 // Only an addressed request can open a review. Never mine model output or
 // the conversation history for a destination.
-#[derive(Debug, PartialEq, Eq)]
-enum Address<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Address<'a> {
     Project(&'a str),
     Stream(&'a str),
 }
 
-const PATTERNS: [(&str, &str, bool); 5] = [
+pub(super) const PATTERNS: [(&str, &str, bool); 5] = [
     ("在", "项目", false),
     ("让", "项目", false),
     ("继续", "工作流", true),
@@ -61,7 +635,7 @@ const PATTERNS: [(&str, &str, bool); 5] = [
     ("continue ", " workstream,", true),
 ];
 
-fn address(text: &str) -> Option<(Address<'_>, &str)> {
+pub(super) fn address(text: &str) -> Option<(Address<'_>, &str)> {
     let text = text.trim_start();
     let text = text
         .strip_prefix("请帮我")

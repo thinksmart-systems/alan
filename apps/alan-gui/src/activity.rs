@@ -244,10 +244,7 @@ impl Store {
             }
             let peer = i.snap.siblings().find(|p| p.path == node.agent_path);
             if let Some((key, dir)) = peer.and_then(|p| p.pending_origin.as_ref()) {
-                return self.projects.with(|ps| {
-                    crate::client::ProjectStart::bound_project(key, dir, ps)
-                        .map(|p| p.decision_label(ps))
-                });
+                return self.bound_project_label(key, dir);
             }
             let pid = node.parent_pid?;
             if format!("/agent/{pid}") == i.snap.root_agent {

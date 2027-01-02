@@ -491,11 +491,9 @@ impl AlanOsHost {
                                 write_local_response(&mut write, completion(result)).await
                             }
                             LocalRequest::RevokeHostMount { grant_id } => {
-                                write_local_response(
-                                    &mut write,
-                                    completion(host_mount.revoke(&grant_id, "local-user")),
-                                )
-                                .await
+                                use crate::host_mounts::saved_grants::revoke_live_grant_and_narrowed as revoke;
+                                let res = revoke(&host_mount, &grant_id, "local-user");
+                                write_local_response(&mut write, completion(res)).await
                             }
                             LocalRequest::ReloadConnections => {
                                 write_local_response(

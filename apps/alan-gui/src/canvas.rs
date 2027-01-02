@@ -71,14 +71,16 @@ pub(crate) fn submit_composer_or_slash(store: Store, steer: bool) {
             store.dismiss_memory_brief(domain);
         }
     }
+    // Record a read-only shadow comparison before routing.
+    let shadow = crate::desktop::delegation::plan::observe_shadow(store, &draft, steer);
     if run_local_slash_command(store, &draft) {
         return;
     }
     // Pin receipt tracking to the same routing choice as the wire payload.
     let (intent, _) = alan_agent_protocol::parse_input_prefix(draft.trim_start());
-    // Only the unmodified draft can be addressed. Keep explicit ! and :
-    // prefixes in place so they can never match a natural-language address.
-    if !steer && crate::desktop::delegation::route::suggest(store, &draft) {
+    // Only the unmodified draft can be routed. Keep explicit !, : and steer
+    // prefixes in place so they bypass autonomous planning.
+    if !steer && crate::desktop::delegation::route::dispatch_planned(store, &draft, shadow) {
         return;
     }
     let mode = alan_agent_protocol::InputMode::for_send(intent, steer);

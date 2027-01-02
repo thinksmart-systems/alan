@@ -72,8 +72,12 @@ impl OpenSessionWireResponse {
         let [grant] = opened.grants.as_slice() else {
             return None;
         };
-        (opened.agent_path == agent && opened.project_grant_ref.is_none())
-            .then_some((opened.project_key?, grant.host_path.clone()))
+        (opened.agent_path == agent
+            && opened
+                .project_grant_ref
+                .as_deref()
+                .is_none_or(|g| grant.grant.id == g || grant.grant.id == format!("{g}.ro")))
+        .then_some((opened.project_key?, grant.host_path.clone()))
     }
 }
 
@@ -165,7 +169,8 @@ impl OpenSessionWireResponse {
     }
 }
 
-/// The desktop confirms exactly one new governed session, never a name lookup.
+/// The desktop confirms or dispatches via saved grant exactly one new governed
+/// session, never a name lookup.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectStart {
     pub boot_id: String,
@@ -175,14 +180,30 @@ pub struct ProjectStart {
     pub inode: u64,
     pub submission_id: String,
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_grant_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupted: Option<(alan_agent_protocol::continuity::DecisionRef, String)>,
 }
 
 impl ProjectStart {
+    #[cfg(test)]
     pub(crate) fn bound_project<'a>(
         key: &str,
         dir: &std::path::Path,
+        projects: &'a [crate::cli_bridge::ProjectRecordDto],
+    ) -> Option<&'a crate::cli_bridge::ProjectRecordDto> {
+        Self::bound_project_for_grant(key, dir, None, projects)
+    }
+
+    pub(crate) fn bound_project_for_grant<'a>(
+        key: &str,
+        dir: &std::path::Path,
+        expected_grant: Option<&str>,
         projects: &'a [crate::cli_bridge::ProjectRecordDto],
     ) -> Option<&'a crate::cli_bridge::ProjectRecordDto> {
         let mut candidates = projects
@@ -191,9 +212,31 @@ impl ProjectStart {
         let p = candidates.next()?;
         (p.project_key == key
             && p.canonical_root_path == dir
-            && p.grant_ref.is_none()
+            && p.grant_ref.as_deref() == expected_grant
             && candidates.next().is_none())
         .then_some(p)
+    }
+
+    pub(crate) fn bound_project_with_active_grant<'a>(
+        key: &str,
+        dir: &std::path::Path,
+        projects: &'a [crate::cli_bridge::ProjectRecordDto],
+        saved_grants: &[crate::cli_bridge::SavedGrantDto],
+    ) -> Option<&'a crate::cli_bridge::ProjectRecordDto> {
+        let mut candidates = projects
+            .iter()
+            .filter(|p| p.project_key == key || p.canonical_root_path == dir);
+        let p = candidates.next()?;
+        if p.project_key != key || p.canonical_root_path != dir || candidates.next().is_some() {
+            return None;
+        }
+        match p.grant_ref.as_deref() {
+            None => Some(p),
+            Some(gid) => saved_grants
+                .iter()
+                .any(|g| !g.revoked && g.id == gid && g.canonical_path == dir)
+                .then_some(p),
+        }
     }
 
     pub(crate) async fn launch(&self, host: &Session) -> Result<String> {
@@ -209,7 +252,7 @@ impl ProjectStart {
         let opened = response.confirmed(&self.boot_id, &self.submission_id)?;
         ensure!(
             opened.project_key.as_ref() == Some(&self.project_key)
-                && opened.project_grant_ref.is_none()
+                && opened.project_grant_ref == self.saved_grant_id
                 && matches!(&opened.grants[..], [g] if g.host_path==self.directory),
             "Unexpected project receipt"
         );
@@ -671,6 +714,10 @@ mod tests {
         receipt["session"]["pid"] = 9.into();
         receipt["session"]["project_grant_ref"] = "changed".into();
         assert_eq!(lookup(&receipt), None);
+        receipt["session"]["project_grant_ref"] = "g".into();
+        assert_eq!(lookup(&receipt), Some(("p".into(), PathBuf::from("/work"))));
+        receipt["session"]["grants"][0]["grant"]["id"] = "g.ro".into();
+        assert_eq!(lookup(&receipt), Some(("p".into(), PathBuf::from("/work"))));
     }
 
     #[test]

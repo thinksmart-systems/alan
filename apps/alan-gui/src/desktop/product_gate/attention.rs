@@ -400,7 +400,7 @@ fn project_decisions() -> anyhow::Result<()> {
                     inode: meta.ino(),
                     project_key: old.project_key,
                     goal: "revoked".into(),
-                    interrupted: None,
+                    ..request.clone()
                 };
                 crate::cli_bridge::unbind_project_sync(&review.project_key)?;
                 let replacement = crate::cli_bridge::bind_project_sync(&stale, None)?;
