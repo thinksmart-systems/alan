@@ -24,6 +24,27 @@ pub enum IsolatedWorkspaceBacking {
     GitWorktree,
 }
 
+/// Source capture policy for an isolated writable workspace allocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolatedSourceMode {
+    /// Snapshot the current Host working tree (including uncommitted edits).
+    #[default]
+    WorkingTreeSnapshot,
+    /// Require a verified Git commit or branch and materialize a strictly clean
+    /// detached worktree without copying uncommitted Host edits.
+    CleanGitBase {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_rev: Option<String>,
+        #[serde(default)]
+        require_clean_host_tree: bool,
+    },
+}
+
+const fn default_allow_commit() -> bool {
+    true
+}
+
 /// Request sent by Root to allocate an isolated writable workspace for a child workstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolatedWorkspaceRequest {
@@ -33,6 +54,10 @@ pub struct IsolatedWorkspaceRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_ref: Option<String>,
     pub why: String,
+    #[serde(default)]
+    pub source_mode: IsolatedSourceMode,
+    #[serde(default = "default_allow_commit")]
+    pub allow_commit: bool,
 }
 
 /// Opaque isolated workspace allocation returned by [`WorkspaceIsolationPort`].
@@ -99,9 +124,9 @@ pub struct WorkspaceMergeHandoff {
 pub struct OpaqueResourcePath(Vec<String>);
 
 impl OpaqueResourcePath {
-    /// Construct an opaque resource path from ordered root-to-leaf identity tokens.
-    pub fn from_tokens(tokens: Vec<String>) -> Self {
-        Self(tokens)
+    /// Construct an opaque resource path from non-empty ordered root-to-leaf identity tokens.
+    pub fn from_tokens(tokens: Vec<String>) -> Option<Self> {
+        (!tokens.is_empty() && tokens.iter().all(|t| !t.is_empty())).then_some(Self(tokens))
     }
 
     /// Fallback resource key scoped to a single grant identifier when no Host
@@ -111,10 +136,10 @@ impl OpaqueResourcePath {
     }
 
     /// Returns true when `self` and `other` target the same directory, an alias,
-    /// or a parent/child nested directory.
+    /// or a parent/child nested directory. Empty deserialized paths fail closed.
     pub fn overlaps(&self, other: &Self) -> bool {
         if self.0.is_empty() || other.0.is_empty() {
-            return false;
+            return true;
         }
         let shared = self.0.len().min(other.0.len());
         self.0[..shared] == other.0[..shared]
@@ -301,19 +326,12 @@ impl SharedWriteQueueRegistry {
         self.is_resource_busy(&OpaqueResourcePath::from_grant_id(grant_id))
     }
 
-    /// Returns true if any active `shared_queue` writer overlaps `resource`.
+    /// Returns true if any active or queued `shared_queue` writer overlaps `resource`.
     pub fn is_resource_busy(&self, resource: &OpaqueResourcePath) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .active
-            .iter()
-            .any(|lock| lock.resources.iter().any(|r| r.overlaps(resource)))
+        self.is_any_resource_busy(std::slice::from_ref(resource))
     }
 
-    /// Returns true if any active `shared_queue` writer overlaps any item in `resources`.
+    /// Returns true if any active or queued `shared_queue` writer overlaps any item in `resources`.
     pub fn is_any_resource_busy(&self, resources: &[OpaqueResourcePath]) -> bool {
         let state = self
             .state
@@ -323,6 +341,10 @@ impl SharedWriteQueueRegistry {
             .active
             .iter()
             .any(|lock| SharedWriteQueueState::resources_overlap(&lock.resources, resources))
+            || state.waiters.iter().any(|waiter| {
+                !waiter.tx.is_closed()
+                    && SharedWriteQueueState::resources_overlap(&waiter.resources, resources)
+            })
     }
 
     /// Returns the current active writer label for `grant_id`, if any.
@@ -526,9 +548,11 @@ pub(crate) fn resolve_effective_write_mode_with_resources(
     rw_resources: &[OpaqueResourcePath],
     queue: &SharedWriteQueueRegistry,
 ) -> std::result::Result<WorkstreamWriteMode, String> {
-    let has_rw_mounts = host_mounts
+    let rw_mount_count = host_mounts
         .iter()
-        .any(|m| m.access == SpawnMountAccess::ReadWrite);
+        .filter(|m| m.access == SpawnMountAccess::ReadWrite)
+        .count();
+    let has_rw_mounts = rw_mount_count > 0;
 
     if read_only {
         if matches!(
@@ -562,10 +586,20 @@ pub(crate) fn resolve_effective_write_mode_with_resources(
             }
             Ok(WorkstreamWriteMode::Worktree)
         }
-        Some(WorkstreamWriteMode::SharedQueue) | None => {
+        Some(WorkstreamWriteMode::SharedQueue) => {
             if !has_rw_mounts {
                 Ok(WorkstreamWriteMode::ReadOnly)
-            } else if escalate_on_contention && queue.is_any_resource_busy(rw_resources) {
+            } else {
+                Ok(WorkstreamWriteMode::SharedQueue)
+            }
+        }
+        None => {
+            if !has_rw_mounts {
+                Ok(WorkstreamWriteMode::ReadOnly)
+            } else if escalate_on_contention
+                && rw_mount_count == 1
+                && queue.is_any_resource_busy(rw_resources)
+            {
                 Ok(WorkstreamWriteMode::Worktree)
             } else {
                 Ok(WorkstreamWriteMode::SharedQueue)

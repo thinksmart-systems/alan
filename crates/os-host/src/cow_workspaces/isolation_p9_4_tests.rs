@@ -374,6 +374,7 @@ fn safe_reclamation_protects_active_grants_late_edits_and_dirty_dead_orphans() {
             "test",
             ReclaimPolicy {
                 allow_flushed_evidence: true,
+                ..Default::default()
             }
         ),
         Err(CowWorkspaceError::UnsafeReclamation(_))
@@ -395,6 +396,7 @@ fn safe_reclamation_protects_active_grants_late_edits_and_dirty_dead_orphans() {
         "test",
         ReclaimPolicy {
             allow_flushed_evidence: true,
+            ..Default::default()
         },
     )
     .unwrap();

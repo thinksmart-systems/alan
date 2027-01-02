@@ -128,3 +128,18 @@ fn spawn_mount_access(access: SpawnMountAccess) -> HostMountAccess {
 fn namespace_paths_overlap(left: &str, right: &str) -> bool {
     left == right || namespace_paths_strictly_overlap(left, right)
 }
+
+impl super::HostMountService {
+    /// Return the active projection PIDs holding `grant_id`, or `None` when the grant is unknown.
+    pub fn active_projection_pids(&self, grant_id: &str) -> Option<Vec<Pid>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let grant = state.grants.get(grant_id)?;
+        if !grant.public.active {
+            return Some(Vec::new());
+        }
+        let mut pids: Vec<Pid> = grant.projections.iter().map(|p| p.pid).collect();
+        pids.sort();
+        pids.dedup();
+        Some(pids)
+    }
+}

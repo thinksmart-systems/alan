@@ -619,17 +619,17 @@ async fn check_promotion(guest: Option<&str>) {
     )
     .unwrap();
 
-    // 1. Allocate isolated workspace for `write_mode = "cow_workspace"`, mutate via narrowed child mount, sync_back cleanly.
-    let alloc1 = adapter
-        .allocate_workspace(IsolatedWorkspaceRequest {
-            workstream_name: "ws-clean".to_string(),
-            source_grant_id: source_grant.id.clone(),
-            source_namespace_path: PathBuf::from(&source_grant.namespace_path),
-            rollout_ref: Some("rollout-m83-1".to_string()),
-            why: "Clean M8.3 CoW sync-back".to_string(),
-        })
-        .await
-        .unwrap();
+    let make_req = |name: &str, rollout: &str, why: &str| IsolatedWorkspaceRequest {
+        workstream_name: name.into(),
+        source_grant_id: source_grant.id.clone(),
+        source_namespace_path: PathBuf::from(&source_grant.namespace_path),
+        rollout_ref: Some(rollout.into()),
+        why: why.into(),
+        source_mode: Default::default(),
+        allow_commit: true,
+    };
+    let req1 = make_req("ws-clean", "rollout-m83-1", "Clean M8.3 CoW sync-back");
+    let alloc1 = adapter.allocate_workspace(req1).await.unwrap();
     assert_ne!(alloc1.narrowed_grant.grant, source_grant.id);
     assert_eq!(
         alloc1.narrowed_grant.target,
@@ -906,17 +906,12 @@ async fn check_promotion(guest: Option<&str>) {
         .unwrap();
     assert_eq!(cow_manager.active_count(), 0);
 
-    // 2. Concurrent Host edit triggers fail-closed 3-way SyncConflict while preserving patch evidence.
-    let alloc2 = adapter
-        .allocate_workspace(IsolatedWorkspaceRequest {
-            workstream_name: "ws-conflict".to_string(),
-            source_grant_id: source_grant.id.clone(),
-            source_namespace_path: PathBuf::from(&source_grant.namespace_path),
-            rollout_ref: Some("rollout-m83-2".to_string()),
-            why: "Verify fail-closed 3-way conflict check".to_string(),
-        })
-        .await
-        .unwrap();
+    let req2 = make_req(
+        "ws-conflict",
+        "rollout-m83-2",
+        "Verify 3-way conflict check",
+    );
+    let alloc2 = adapter.allocate_workspace(req2).await.unwrap();
     let child2_pid = Pid::new(102);
     let child2_ns = LiveNamespace::new(Namespace::new());
     host_mount
@@ -987,7 +982,6 @@ async fn check_promotion(guest: Option<&str>) {
         fs::read_to_string(canonical_repo.join("src/lib.rs")).unwrap(),
         "pub fn val() -> i32 {\n    999\n}\n"
     );
-
     adapter
         .discard_workspace(&alloc2.workspace_ref)
         .await

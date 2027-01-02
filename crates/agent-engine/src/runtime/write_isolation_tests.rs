@@ -145,17 +145,18 @@ async fn aliased_and_nested_grants_serialize_while_disjoint_siblings_run_concurr
     let cancel = CancellationToken::new();
 
     let repo_root =
-        OpaqueResourcePath::from_tokens(vec!["h0".into(), "h1".into(), "h_repo".into()]);
+        OpaqueResourcePath::from_tokens(vec!["h0".into(), "h1".into(), "h_repo".into()]).unwrap();
     let repo_alias =
-        OpaqueResourcePath::from_tokens(vec!["h0".into(), "h1".into(), "h_repo".into()]);
+        OpaqueResourcePath::from_tokens(vec!["h0".into(), "h1".into(), "h_repo".into()]).unwrap();
     let repo_subdir = OpaqueResourcePath::from_tokens(vec![
         "h0".into(),
         "h1".into(),
         "h_repo".into(),
         "h_sub".into(),
-    ]);
+    ])
+    .unwrap();
     let sibling_repo =
-        OpaqueResourcePath::from_tokens(vec!["h0".into(), "h1".into(), "h_other".into()]);
+        OpaqueResourcePath::from_tokens(vec!["h0".into(), "h1".into(), "h_other".into()]).unwrap();
 
     assert!(repo_root.overlaps(&repo_alias));
     assert!(repo_root.overlaps(&repo_subdir));
@@ -244,9 +245,11 @@ async fn cancelling_overlapping_parent_waiter_unblocks_disjoint_child_waiter() {
     let c_parent = CancellationToken::new();
     let c_child_b = CancellationToken::new();
 
-    let repo = OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into()]);
-    let sub_a = OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into(), "a".into()]);
-    let sub_b = OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into(), "b".into()]);
+    let repo = OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into()]).unwrap();
+    let sub_a =
+        OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into(), "a".into()]).unwrap();
+    let sub_b =
+        OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into(), "b".into()]).unwrap();
 
     let g_a = queue
         .acquire_resources_fifo(&[sub_a], "writer-a", &c_root)
@@ -284,7 +287,7 @@ async fn cancelling_overlapping_parent_waiter_unblocks_disjoint_child_waiter() {
 async fn dropping_waiter_future_mid_wait_never_leaks_lock_or_blocks_subsequent_waiters() {
     let queue = SharedWriteQueueRegistry::new();
     let cancel = CancellationToken::new();
-    let repo = OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into()]);
+    let repo = OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into()]).unwrap();
 
     let g1 = queue
         .acquire_resources_fifo(std::slice::from_ref(&repo), "writer-1", &cancel)
@@ -324,4 +327,75 @@ async fn dropping_waiter_future_mid_wait_never_leaks_lock_or_blocks_subsequent_w
     );
     drop(g3);
     assert!(!queue.is_resource_busy(&repo));
+}
+
+#[tokio::test]
+async fn queued_waiter_counts_as_busy_and_multi_mount_or_explicit_shared_queue_never_escalates() {
+    assert!(OpaqueResourcePath::from_tokens(Vec::new()).is_none());
+    assert!(OpaqueResourcePath::from_tokens(vec![String::new()]).is_none());
+    let empty_deser: OpaqueResourcePath = serde_json::from_str("[]").unwrap();
+    let non_empty = OpaqueResourcePath::from_grant_id("g1");
+    assert!(empty_deser.overlaps(&non_empty));
+
+    let queue = SharedWriteQueueRegistry::new();
+    let cancel = CancellationToken::new();
+    let repo = OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into()]).unwrap();
+    let sub_a =
+        OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into(), "a".into()]).unwrap();
+    let sub_b =
+        OpaqueResourcePath::from_tokens(vec!["r".into(), "repo".into(), "b".into()]).unwrap();
+
+    let g_a = queue
+        .acquire_resources_fifo(std::slice::from_ref(&sub_a), "writer-a", &cancel)
+        .await
+        .unwrap();
+    let q_p = queue.clone();
+    let c_p = CancellationToken::new();
+    let c_p_task = c_p.clone();
+    let h_p = tokio::spawn(async move {
+        q_p.acquire_resources_fifo(&[repo], "parent", &c_p_task)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    assert!(queue.is_any_resource_busy(std::slice::from_ref(&sub_b)));
+
+    let m1 = SpawnHostMount {
+        grant: "g-a".to_string(),
+        target: PathBuf::from("/mnt/a"),
+        access: SpawnMountAccess::ReadWrite,
+    };
+    let m2 = SpawnHostMount {
+        grant: "g-b".to_string(),
+        target: PathBuf::from("/mnt/b"),
+        access: SpawnMountAccess::ReadWrite,
+    };
+    assert_eq!(
+        resolve_effective_write_mode_with_resources(
+            false,
+            Some(WorkstreamWriteMode::SharedQueue),
+            true,
+            std::slice::from_ref(&m1),
+            std::slice::from_ref(&sub_b),
+            &queue,
+        )
+        .unwrap(),
+        WorkstreamWriteMode::SharedQueue
+    );
+    assert_eq!(
+        resolve_effective_write_mode_with_resources(
+            false,
+            None,
+            true,
+            &[m1, m2],
+            std::slice::from_ref(&sub_b),
+            &queue,
+        )
+        .unwrap(),
+        WorkstreamWriteMode::SharedQueue
+    );
+
+    c_p.cancel();
+    let _ = h_p.await;
+    drop(g_a);
 }

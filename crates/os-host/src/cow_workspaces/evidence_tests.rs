@@ -82,7 +82,8 @@ fn failed_delivery_survives_exit_and_dead_instance_gc() {
         br#"{"instance_id":"old","pid":0,"created_at_ms":1}"#,
     )
     .unwrap();
-    let report = gc_orphaned_instances(instance.parent().unwrap(), "new").unwrap();
+    let store = SystemStorePaths::from_root(&temp.path().join("store")).unwrap();
+    let report = gc_orphaned_instances(instance.parent().unwrap(), "new", &store).unwrap();
     assert!(report.swept_instances.is_empty());
     assert_eq!(fs::read_to_string(tree.join("unique")).unwrap(), "retain");
     fs::remove_file(&evidence).unwrap();
@@ -146,7 +147,8 @@ async fn retained_arena_winner_cannot_block_selected_branch_recovery() {
         br#"{"instance_id":"old","pid":0,"created_at_ms":1}"#,
     )
     .unwrap();
-    gc_orphaned_instances(instance.parent().unwrap(), "new").unwrap();
+    let store = SystemStorePaths::from_root(&temp.path().join("store")).unwrap();
+    gc_orphaned_instances(instance.parent().unwrap(), "new", &store).unwrap();
     assert_eq!(fs::read(prior_tree.join("unique")).unwrap(), b"prior");
     assert_eq!(fs::read(selected_tree.join("unique")).unwrap(), b"selected");
 }

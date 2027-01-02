@@ -107,6 +107,9 @@ pub struct ReclaimPolicy {
     /// Permit reclaiming a workspace with unapplied edits when a verified flushed
     /// `.patch` artifact already exists in System Store evidence.
     pub allow_flushed_evidence: bool,
+    /// Permit explicit operator discard of a `Conflict` outcome when a freshly verified
+    /// `.patch` artifact covers the entire working tree and no unapplied sync journal exists.
+    pub allow_conflicted_with_flushed_evidence: bool,
 }
 
 /// Policy controlling CoW clone creation and fallback behavior.

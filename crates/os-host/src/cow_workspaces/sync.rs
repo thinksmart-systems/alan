@@ -62,7 +62,7 @@ pub(super) fn perform_sync_back(
     expected: &str,
     authorize: impl Fn() -> Result<()>,
     before_write: impl Fn(usize) -> Result<()>,
-) -> std::result::Result<SyncBackReport, CowWorkspaceError> {
+) -> std::result::Result<(SyncBackReport, TreeManifest), CowWorkspaceError> {
     let workspace_ref = &record.workspace_ref;
     let host_root = &record.host_root;
     let backing_kind = record.backing_kind;
@@ -179,13 +179,16 @@ pub(super) fn perform_sync_back(
 
     intent.applied = true;
     intent.save(&path)?;
-    Ok(SyncBackReport {
-        workspace_ref: workspace_ref.clone(),
-        applied_paths,
-        deleted_paths,
-        audit_record_id,
-        provenance: provenance.clone(),
-    })
+    Ok((
+        SyncBackReport {
+            workspace_ref: workspace_ref.clone(),
+            applied_paths,
+            deleted_paths,
+            audit_record_id,
+            provenance: provenance.clone(),
+        },
+        current,
+    ))
 }
 
 fn validate_host_target_safe(host_root: &Path, rel: &str) -> Result<()> {

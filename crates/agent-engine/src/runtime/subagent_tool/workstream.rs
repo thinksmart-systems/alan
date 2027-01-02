@@ -20,7 +20,7 @@ use super::super::project_workstreams::{
     resume_workstream, upsert_workstream,
 };
 use super::super::write_isolation::{
-    IsolatedWorkspaceAllocation, IsolatedWorkspaceRequest, OpaqueResourcePath,
+    IsolatedSourceMode, IsolatedWorkspaceAllocation, IsolatedWorkspaceRequest, OpaqueResourcePath,
     SharedWriteQueueRegistry, WorkspaceIsolationPort, WorkspaceMergeHandoff,
     resolve_effective_write_mode_with_resources, resolve_write_resources,
 };
@@ -664,15 +664,18 @@ async fn prepare_write_isolation(
     let queue = runtime.write_isolation_queue().clone();
     let rw_resources = resolve_write_resources(&request.host_mounts, runtime.workspace_isolation());
     let requested_write_mode = request.write_mode.or(default_write_mode);
+    let can_escalate = request.long_running && runtime.workspace_isolation().is_some();
     let write_mode = resolve_effective_write_mode_with_resources(
         request.read_only,
         requested_write_mode,
-        request.long_running,
+        can_escalate,
         &request.host_mounts,
         &rw_resources,
         &queue,
     )
     .map_err(|msg| prelaunch_err("write_mode_conflict", msg))?;
+    let escalated_from_contention =
+        requested_write_mode.is_none() && write_mode == WorkstreamWriteMode::Worktree;
 
     match write_mode {
         WorkstreamWriteMode::ReadOnly => Ok(PreparedWriteIsolation {
@@ -722,21 +725,46 @@ async fn prepare_write_isolation(
                 .scope
                 .clone()
                 .unwrap_or_else(|| request.task.clone());
-            let allocation = port
+            let source_mode = if escalated_from_contention {
+                IsolatedSourceMode::CleanGitBase {
+                    expected_rev: None,
+                    require_clean_host_tree: false,
+                }
+            } else {
+                IsolatedSourceMode::WorkingTreeSnapshot
+            };
+            let allocation = match port
                 .allocate_workspace(IsolatedWorkspaceRequest {
                     workstream_name: workstream_name.clone(),
                     source_grant_id: primary_rw.grant.clone(),
                     source_namespace_path: primary_rw.target.clone(),
                     rollout_ref: rollout_ref.map(str::to_string),
                     why: why.clone(),
+                    source_mode,
+                    allow_commit: true,
                 })
                 .await
-                .map_err(|err| {
-                    prelaunch_err(
+            {
+                Ok(alloc) => alloc,
+                Err(err) if escalated_from_contention => {
+                    warn!(
+                        %err,
+                        "Contention-escalated clean Git worktree unavailable; serializing on shared_queue"
+                    );
+                    return Ok(PreparedWriteIsolation {
+                        write_mode: WorkstreamWriteMode::SharedQueue,
+                        queue,
+                        shared_write_resources: rw_resources,
+                        isolated_workspace: None,
+                    });
+                }
+                Err(err) => {
+                    return Err(prelaunch_err(
                         "workspace_isolation_failed",
                         format!("Failed to allocate isolated workspace: {err:#}"),
-                    )
-                })?;
+                    ));
+                }
+            };
             Ok(PreparedWriteIsolation {
                 write_mode,
                 queue,

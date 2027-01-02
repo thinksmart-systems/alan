@@ -11,9 +11,9 @@ use alan_agent_engine::{
     ArenaContenderWorkspace, ArenaExitFlushRegistry, ArenaWinnerFlushOutcome,
     ArenaWinnerFlushRequest, ArenaWorkspaceBackingKind, ArenaWorkspaceInspection,
     ArenaWorkspacePort, BranchFsApClient, DEFAULT_ARENA_CONTENDER_MOUNT_TARGET,
-    ExecutableArenaCoordinator, IsolatedWorkspaceAllocation, IsolatedWorkspaceBacking,
-    IsolatedWorkspaceRequest, SpawnHostMount, SpawnMountAccess, WorkspaceIsolationPort,
-    WorkspaceMergeHandoff, WorkspaceSyncConflict, WorkspaceSyncStatus,
+    ExecutableArenaCoordinator, IsolatedSourceMode, IsolatedWorkspaceAllocation,
+    IsolatedWorkspaceBacking, IsolatedWorkspaceRequest, SpawnHostMount, SpawnMountAccess,
+    WorkspaceIsolationPort, WorkspaceMergeHandoff, WorkspaceSyncConflict, WorkspaceSyncStatus,
 };
 use alan_ap::InProcessTransport;
 use alan_branchfs::{
@@ -31,7 +31,8 @@ use crate::host_mounts::native_export_host_path;
 
 use super::{
     CloneFallbackPolicy, CowWorkspaceError, CowWorkspaceManager, CreateWorkspaceOptions,
-    DiffSummary, ExitFlushReport, FileChangeKind, IntentProvenance, WorkspaceBacking, WorkspaceRef,
+    DiffSummary, ExitFlushReport, FileChangeKind, IntentProvenance, SourceIsolationMode,
+    WorkspaceBacking, WorkspaceRef,
 };
 
 /// Host-owned adapter implementing [`BranchWorkspacePort`] atop [`CowWorkspaceManager`].
@@ -494,9 +495,9 @@ impl ArenaWorkspacePort for CowArenaWorkspaceAdapter {
 #[derive(Clone, Debug)]
 pub struct CowWorkspaceIsolationAdapter {
     pub(super) manager: CowWorkspaceManager,
-    host_mount: Arc<OnceLock<Arc<HostMountService>>>,
-    parent_pid: Arc<OnceLock<Arc<AtomicU64>>>,
-    pub(super) source_grants: Arc<Mutex<HashMap<String, String>>>,
+    pub(super) host_mount: Arc<OnceLock<Arc<HostMountService>>>,
+    pub(super) parent_pid: Arc<OnceLock<Arc<AtomicU64>>>,
+    pub(super) managed_workspaces: Arc<Mutex<HashMap<String, handoff::ManagedWorkstreamMeta>>>,
     fallback_policy: CloneFallbackPolicy,
 }
 
@@ -507,7 +508,7 @@ impl CowWorkspaceIsolationAdapter {
             manager,
             host_mount: Arc::new(OnceLock::new()),
             parent_pid: Arc::new(OnceLock::new()),
-            source_grants: Arc::new(Mutex::new(HashMap::new())),
+            managed_workspaces: Arc::new(Mutex::new(HashMap::new())),
             fallback_policy: CloneFallbackPolicy::Auto,
         }
     }
@@ -605,16 +606,21 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
 
         let manager = self.manager.clone();
         let fallback_policy = self.fallback_policy;
+        let source_mode = to_source_isolation_mode(request.source_mode);
+        let allow_commit = request.allow_commit;
         let summary = tokio::task::spawn_blocking(move || {
             manager.create_workspace(
                 &host_root,
                 CreateWorkspaceOptions {
                     fallback_policy,
+                    source_mode,
+                    allow_commit,
                     ..Default::default()
                 },
             )
         })
-        .await??;
+        .await?
+        .map_err(handoff::sanitize_port_error)?;
 
         let parent_namespace_path = format!("/mnt/cow-{}", summary.workspace_ref.as_str());
         let grant = match self.manager.project_into_process(
@@ -637,10 +643,19 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
         };
 
         let ws_ref_str = summary.workspace_ref.as_str().to_string();
-        self.source_grants
+        self.managed_workspaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(ws_ref_str.clone(), request.source_grant_id);
+            .insert(
+                ws_ref_str.clone(),
+                handoff::ManagedWorkstreamMeta {
+                    source_grant_id: request.source_grant_id,
+                    projected_grant_id: grant.id.clone(),
+                    workstream_name: request.workstream_name,
+                    rollout_ref: request.rollout_ref,
+                    why: request.why,
+                },
+            );
 
         Ok(IsolatedWorkspaceAllocation {
             workspace_ref: ws_ref_str,
@@ -712,21 +727,7 @@ impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
     }
 
     async fn discard_workspace(&self, workspace_ref: &str) -> Result<()> {
-        let ws_ref = WorkspaceRef::parse(workspace_ref)?;
-        self.source_grants
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(workspace_ref);
-        let manager = self.manager.clone();
-        let host_mount = self.host_mount.get().cloned();
-        match tokio::task::spawn_blocking(move || {
-            manager.discard_workspace(&ws_ref, host_mount.as_deref(), "workstream-discard")
-        })
-        .await?
-        {
-            Ok(()) | Err(CowWorkspaceError::UnknownWorkspace(_)) => Ok(()),
-            Err(err) => Err(err.into()),
-        }
+        self.reclaim_managed_workspace(workspace_ref).await
     }
 }
 
@@ -827,10 +828,17 @@ impl CowHostRuntime {
     ) -> Result<ExitFlushReport> {
         let arena = self.arena_exit_registry.flush_all_on_exit().await;
         let branches = self.branch_fs.flush_on_exit().await;
+        let (mut report, retained) = self
+            .isolation_adapter
+            .flush_managed_workspaces_on_exit(host_mount)
+            .await;
         let manager = self.manager.clone();
-        // Revoke any remaining active projections before sweeping clones synchronously.
+        // Revoke projections for non-retained clones before sweeping remaining arenas/branches.
         if let Some(svc) = host_mount {
             for ws in manager.list_workspaces() {
+                if retained.contains(&ws.workspace_ref) {
+                    continue;
+                }
                 if let Some(grant_id) = ws.projected_grant_id {
                     let _ = svc.revoke(&grant_id, "host-exit");
                 }
@@ -838,9 +846,14 @@ impl CowHostRuntime {
         }
         arena.map_err(|err| anyhow::anyhow!("arena delivery failed: {err}"))?;
         branches.map_err(|err| anyhow::anyhow!("branch delivery failed: {err:?}"))?;
-        let report =
-            tokio::task::spawn_blocking(move || manager.flush_all_on_exit(None, None, "host-exit"))
-                .await??;
+        let rest = tokio::task::spawn_blocking(move || {
+            manager.flush_remaining_excluding(None, &retained, "host-exit")
+        })
+        .await??;
+        report.flushed_workspaces.extend(rest.flushed_workspaces);
+        report
+            .discarded_workspaces
+            .extend(rest.discarded_workspaces);
         Ok(report)
     }
 }
@@ -857,130 +870,10 @@ pub(super) fn resolve_grant_host_root(
     })
 }
 
-fn to_branch_backing_kind(backing: WorkspaceBacking) -> WorkspaceBackingKind {
-    match backing {
-        WorkspaceBacking::NativeCow | WorkspaceBacking::SiblingVolumeCow => {
-            WorkspaceBackingKind::NativeCow
-        }
-        WorkspaceBacking::GitWorktree => WorkspaceBackingKind::GitWorktree,
-    }
-}
-
-fn to_arena_backing_kind(backing: WorkspaceBacking) -> ArenaWorkspaceBackingKind {
-    match backing {
-        WorkspaceBacking::NativeCow | WorkspaceBacking::SiblingVolumeCow => {
-            ArenaWorkspaceBackingKind::NativeCow
-        }
-        WorkspaceBacking::GitWorktree => ArenaWorkspaceBackingKind::GitWorktree,
-    }
-}
-
-fn to_isolated_backing(backing: WorkspaceBacking) -> IsolatedWorkspaceBacking {
-    match backing {
-        WorkspaceBacking::NativeCow | WorkspaceBacking::SiblingVolumeCow => {
-            IsolatedWorkspaceBacking::OsCowClone
-        }
-        WorkspaceBacking::GitWorktree => IsolatedWorkspaceBacking::GitWorktree,
-    }
-}
-
-fn map_cow_err_to_branch(err: CowWorkspaceError) -> BranchWorkspacePortError {
-    match err {
-        CowWorkspaceError::UnknownWorkspace(msg) => BranchWorkspacePortError::not_found(msg),
-        CowWorkspaceError::InvalidInput(msg)
-        | CowWorkspaceError::NativeCowRequiredButUnavailable(msg) => {
-            BranchWorkspacePortError::rejected(msg)
-        }
-        CowWorkspaceError::ActiveCapacityReached { .. }
-        | CowWorkspaceError::CrossVolumeNonGitUnsupported => {
-            BranchWorkspacePortError::rejected(err.to_string())
-        }
-        other => BranchWorkspacePortError::io(other.to_string()),
-    }
-}
-
-fn format_opaque_diff_summary(diff: &DiffSummary) -> String {
-    if diff.is_empty() {
-        return "0 files changed (+0 ~0 -0)".to_string();
-    }
-    let count = diff.changed_paths.len();
-    let preview = diff
-        .changed_paths
-        .iter()
-        .take(12)
-        .map(|entry| {
-            let tag = match entry.kind {
-                FileChangeKind::Added => "A",
-                FileChangeKind::Modified => "M",
-                FileChangeKind::Deleted => "D",
-            };
-            format!("{tag} {}", entry.path)
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    if count > 12 {
-        format!(
-            "{count} file(s) changed ({}): {preview}, (+{} more)",
-            diff.short_summary(),
-            count - 12
-        )
-    } else {
-        format!(
-            "{count} file(s) changed ({}): {preview}",
-            diff.short_summary()
-        )
-    }
-}
-
-fn sanitize_single_line(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn build_single_line_provenance(
-    workstream: Option<&str>,
-    rollout_ref: Option<&str>,
-    why: Option<&str>,
-    default_why: &str,
-) -> std::result::Result<IntentProvenance, String> {
-    let ws = workstream
-        .map(sanitize_single_line)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "alan-arena".to_string());
-    let rollout = rollout_ref
-        .map(sanitize_single_line)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "rollout-unknown".to_string());
-    let why_clean = why
-        .map(sanitize_single_line)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_why.to_string());
-    IntentProvenance::new(ws, rollout, why_clean).map_err(|err| err.to_string())
-}
-
-fn format_scorecard_summary(
-    score: Option<f64>,
-    summary: Option<&str>,
-    diff_summary: Option<&str>,
-    checks_summary: Option<&str>,
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(score) = score {
-        parts.push(format!("score={score:.3}"));
-    }
-    if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("summary={}", sanitize_single_line(summary)));
-    }
-    if let Some(diff) = diff_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("diff={}", sanitize_single_line(diff)));
-    }
-    if let Some(checks) = checks_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("checks={}", sanitize_single_line(checks)));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("; "))
-    }
-}
+use handoff::{
+    build_single_line_provenance, format_opaque_diff_summary, format_scorecard_summary,
+    map_cow_err_to_branch, to_arena_backing_kind, to_branch_backing_kind, to_isolated_backing,
+    to_source_isolation_mode,
+};
 
 mod handoff;

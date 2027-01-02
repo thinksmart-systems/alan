@@ -125,7 +125,10 @@ pub(crate) fn materialize_clone(
                 WorkspaceBacking::GitWorktree,
                 None,
             );
-            return Err(err.into());
+            return Err(super::git_base::classify_anyhow_error(
+                err,
+                config.min_free_disk_bytes,
+            ));
         }
         return Ok(MaterializedClone {
             tree_path,
@@ -141,25 +144,43 @@ pub(crate) fn materialize_clone(
         let sibling_base = host_parent
             .join(".alan-cow-workspaces")
             .join(&config.instance_id);
-        fs::create_dir_all(&sibling_base)?;
-        write_instance_metadata(&sibling_base, &config.instance_id)
-            .map_err(CowWorkspaceError::Other)?;
+        super::git_base::check_disk_space(&sibling_base, config.min_free_disk_bytes)?;
+        fs::create_dir_all(&sibling_base)
+            .map_err(|err| super::git_base::classify_io_error(err, config.min_free_disk_bytes))?;
+        write_instance_metadata(&sibling_base, &config.instance_id).map_err(|err| {
+            super::git_base::classify_anyhow_error(err, config.min_free_disk_bytes)
+        })?;
         let sibling_ws_dir = sibling_base.join(workspace_id);
-        fs::create_dir_all(&sibling_ws_dir)?;
+        fs::create_dir_all(&sibling_ws_dir)
+            .map_err(|err| super::git_base::classify_io_error(err, config.min_free_disk_bytes))?;
         let sibling_tree = sibling_ws_dir.join("tree");
         let parent_meta = fs::symlink_metadata(&sibling_ws_dir)?;
         let sibling_same_device = parent_meta.dev() == host_meta.dev();
         let sibling_both_btrfs =
             !sibling_same_device && both_on_linux_btrfs(source, &sibling_ws_dir);
-        if (sibling_same_device || sibling_both_btrfs)
-            && let NativeCloneOutcome::Cloned = native_cow_clone(source, &sibling_tree)?
-        {
-            return Ok(MaterializedClone {
-                tree_path: sibling_tree,
-                backing_kind: WorkspaceBacking::SiblingVolumeCow,
-                source_is_git: false,
-                sibling_root: Some(sibling_ws_dir),
-            });
+        if sibling_same_device || sibling_both_btrfs {
+            match native_cow_clone(source, &sibling_tree) {
+                Ok(NativeCloneOutcome::Cloned) => {
+                    return Ok(MaterializedClone {
+                        tree_path: sibling_tree,
+                        backing_kind: WorkspaceBacking::SiblingVolumeCow,
+                        source_is_git: false,
+                        sibling_root: Some(sibling_ws_dir),
+                    });
+                }
+                Ok(NativeCloneOutcome::Unsupported(_)) => {}
+                Err(CowWorkspaceError::Io(err)) => {
+                    let _ = fs::remove_dir_all(&sibling_ws_dir);
+                    return Err(super::git_base::classify_io_error(
+                        err,
+                        config.min_free_disk_bytes,
+                    ));
+                }
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&sibling_ws_dir);
+                    return Err(err);
+                }
+            }
         }
         let _ = fs::remove_dir_all(&sibling_ws_dir);
     }
@@ -178,10 +199,17 @@ pub(crate) fn remove_cloned_tree(
         && !tree_path.join(".git").is_dir()
     {
         let _ = Command::new("git")
+            .env("LC_ALL", "C")
             .arg("-C")
             .arg(host_root)
             .args(["worktree", "remove", "--force"])
             .arg(tree_path)
+            .output();
+        let _ = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(host_root)
+            .args(["worktree", "prune"])
             .output();
     }
     if tree_path.exists() {

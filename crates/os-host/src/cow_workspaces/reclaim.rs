@@ -2,14 +2,31 @@
 //! active process grants, and clean vs recoverable dirty edits before cleanup.
 
 use std::fs;
+use std::sync::{Arc, Mutex};
 
 use alan_branchfs::DeliveryStatus;
+use alan_kernel::Pid;
 use alan_service_manager::HostMountService;
 
 use super::gc::{WORKSPACE_META_FILE, WorkspaceMetadata};
 use super::manifest::{TreeManifest, compute_diff_summary};
 use super::types::{CowWorkspaceError, ReclaimPolicy, WorkspaceRef};
-use super::{CowWorkspaceManager, evidence, journal};
+use super::{CowWorkspaceManager, ManagerState, evidence, journal};
+
+/// RAII guard clearing `record.reclaiming` if safe reclamation returns early or panics.
+struct ReclaimGuard {
+    state: Arc<Mutex<ManagerState>>,
+    workspace_ref: WorkspaceRef,
+}
+
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = guard.workspaces.get_mut(&self.workspace_ref) {
+            record.reclaiming = false;
+        }
+    }
+}
 
 impl CowWorkspaceManager {
     /// Reclaim an owned workspace only after rechecking ownership, delivery status,
@@ -24,24 +41,48 @@ impl CowWorkspaceManager {
         actor: &str,
         policy: ReclaimPolicy,
     ) -> std::result::Result<(), CowWorkspaceError> {
+        self.reclaim_workspace_with_allowed_parent_grant(
+            workspace_ref,
+            service,
+            None,
+            actor,
+            policy,
+        )
+    }
+
+    /// Reclaim helper allowing an adapter-owned parent projection grant when zero
+    /// other (child) processes hold an active projection on that grant.
+    pub(super) fn reclaim_workspace_with_allowed_parent_grant(
+        &self,
+        workspace_ref: &WorkspaceRef,
+        service: Option<&HostMountService>,
+        allowed_parent_grant: Option<(&str, Pid)>,
+        actor: &str,
+        policy: ReclaimPolicy,
+    ) -> std::result::Result<(), CowWorkspaceError> {
         let (record, system_store) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let system_store = guard.config.system_store.clone();
             let record = guard
                 .workspaces
-                .get(workspace_ref)
-                .cloned()
+                .get_mut(workspace_ref)
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
-            (record, guard.config.system_store.clone())
+            if record.delivering
+                || record.syncing
+                || record.reclaiming
+                || record.workspace_dir.join(evidence::PENDING).try_exists()?
+            {
+                return Err(CowWorkspaceError::UnsafeReclamation(format!(
+                    "workspace `{workspace_ref}` has an active delivery or reclamation in progress"
+                )));
+            }
+            record.reclaiming = true;
+            (record.clone(), system_store)
         };
-
-        if record.delivering
-            || record.syncing
-            || record.workspace_dir.join(evidence::PENDING).try_exists()?
-        {
-            return Err(CowWorkspaceError::UnsafeReclamation(format!(
-                "workspace `{workspace_ref}` has an active or pending delivery"
-            )));
-        }
+        let _reclaim_guard = ReclaimGuard {
+            state: Arc::clone(&self.state),
+            workspace_ref: workspace_ref.clone(),
+        };
 
         // Verify ownership metadata matches this workspace ref before removing anything.
         let meta_path = record.workspace_dir.join(WORKSPACE_META_FILE);
@@ -63,57 +104,85 @@ impl CowWorkspaceManager {
             )));
         }
 
-        // Never reclaim while any projected grant is still active on a live process.
-        if let Some(svc) = service {
-            let still_active = record
-                .projected_grant_ids
-                .iter()
-                .any(|gid| svc.grant_record(gid).is_some_and(|g| g.active));
-            if still_active {
+        // Fail closed while any projected grant is active or cannot be verified inactive.
+        if !record.projected_grant_ids.is_empty() {
+            let Some(svc) = service else {
                 return Err(CowWorkspaceError::UnsafeReclamation(format!(
-                    "workspace `{workspace_ref}` still has an active projected grant"
+                    "workspace `{workspace_ref}` has projected grant(s) without HostMountService verification"
                 )));
+            };
+            for gid in &record.projected_grant_ids {
+                if let Some((allowed_gid, parent_pid)) = allowed_parent_grant
+                    && gid == allowed_gid
+                {
+                    let Some(pids) = svc.active_projection_pids(gid) else {
+                        return Err(CowWorkspaceError::UnsafeReclamation(format!(
+                            "workspace `{workspace_ref}` projected grant `{gid}` is unverifiable"
+                        )));
+                    };
+                    if pids.iter().any(|&pid| pid != parent_pid) {
+                        return Err(CowWorkspaceError::UnsafeReclamation(format!(
+                            "workspace `{workspace_ref}` is still projected into a live child process"
+                        )));
+                    }
+                    continue;
+                }
+                if svc.grant_record(gid).is_none_or(|g| g.active) {
+                    return Err(CowWorkspaceError::UnsafeReclamation(format!(
+                        "workspace `{workspace_ref}` still has an active or unverifiable projected grant"
+                    )));
+                }
             }
         }
 
-        // Never reclaim conflicted or unconfirmed sync outcomes.
+        // Never reclaim uncertain in-progress or recovery-required sync outcomes.
         if matches!(
             record.delivery,
-            Some(
-                DeliveryStatus::Applying
-                    | DeliveryStatus::Conflict
-                    | DeliveryStatus::RecoveryRequired
-            )
+            Some(DeliveryStatus::Applying | DeliveryStatus::RecoveryRequired)
         ) {
             return Err(CowWorkspaceError::UnsafeReclamation(format!(
-                "workspace `{workspace_ref}` has an unresolved or conflicted delivery outcome"
+                "workspace `{workspace_ref}` has an unresolved delivery outcome requiring inspection"
             )));
         }
-        if let Ok(jpath) = journal::path(&system_store, workspace_ref)
-            && journal::read(&jpath)?.is_some_and(|intent| !intent.applied)
+        if record.delivery == Some(DeliveryStatus::Conflict)
+            && !policy.allow_conflicted_with_flushed_evidence
         {
             return Err(CowWorkspaceError::UnsafeReclamation(format!(
-                "workspace `{workspace_ref}` has an unconfirmed sync journal requiring inspection"
+                "workspace `{workspace_ref}` has an unresolved conflict outcome"
             )));
+        }
+        if let Ok(jpath) = journal::path(&system_store, workspace_ref) {
+            let unapplied = journal::read(&jpath)
+                .map_err(|_| {
+                    CowWorkspaceError::UnsafeReclamation(format!(
+                        "workspace `{workspace_ref}` sync journal is unreadable"
+                    ))
+                })?
+                .is_some_and(|intent| !intent.applied);
+            if unapplied {
+                return Err(CowWorkspaceError::UnsafeReclamation(format!(
+                    "workspace `{workspace_ref}` has an unconfirmed sync journal requiring inspection"
+                )));
+            }
         }
 
         // Freshly inspect the working tree before reclaiming.
         let current = TreeManifest::scan(&record.tree_path, &record.excludes)?;
         let diff = compute_diff_summary(&record.base_manifest, &current);
-        let unchanged_since_delivery = record
-            .verified_delivered_manifest
-            .as_ref()
-            .is_some_and(|delivered| compute_diff_summary(delivered, &current).is_empty());
         let has_verified_delivery = record.applied_to_host
             && record.delivery == Some(DeliveryStatus::Applied)
-            && unchanged_since_delivery;
-        let has_verified_branch = record
-            .exported_branch
-            .as_ref()
-            .is_some_and(|(branch, oid)| {
-                unchanged_since_delivery
-                    && super::git_base::verify_git_branch_oid(&record.host_root, branch, oid)
-            });
+            && record
+                .verified_synced_manifest
+                .as_ref()
+                .is_some_and(|synced| compute_diff_summary(synced, &current).is_empty());
+        let has_verified_branch =
+            record
+                .exported_branch
+                .as_ref()
+                .is_some_and(|(branch, oid, exported_manifest)| {
+                    compute_diff_summary(exported_manifest, &current).is_empty()
+                        && super::git_base::verify_git_branch_oid(&record.host_root, branch, oid)
+                });
         let has_flushed_patch = policy.allow_flushed_evidence
             && record
                 .verified_flushed_manifest
@@ -132,6 +201,12 @@ impl CowWorkspaceManager {
                             .is_some_and(|name| dir.join(name).is_file())
                 });
 
+        if record.delivery == Some(DeliveryStatus::Conflict) && !has_flushed_patch {
+            return Err(CowWorkspaceError::UnsafeReclamation(format!(
+                "workspace `{workspace_ref}` conflict lacks fresh verified patch evidence"
+            )));
+        }
+
         if !diff.is_empty() && !has_verified_delivery && !has_verified_branch && !has_flushed_patch
         {
             return Err(CowWorkspaceError::UnsafeReclamation(format!(
@@ -140,6 +215,6 @@ impl CowWorkspaceManager {
             )));
         }
 
-        self.discard_workspace(workspace_ref, service, actor)
+        self.discard_workspace_inner(workspace_ref, service, actor, true)
     }
 }

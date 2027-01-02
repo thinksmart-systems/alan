@@ -47,9 +47,9 @@ impl CowWorkspaceManager {
                 .workspaces
                 .get_mut(id)
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(id.to_string()))?;
-            if record.delivering || record.syncing {
+            if record.delivering || record.syncing || record.reclaiming {
                 return Err(CowWorkspaceError::InvalidInput(
-                    "delivery already active".into(),
+                    "delivery already active or workspace reclaiming".into(),
                 ));
             }
             let pending = record.workspace_dir.join(PENDING);

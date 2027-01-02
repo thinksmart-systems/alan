@@ -36,6 +36,8 @@ pub use journal::SyncInspection;
 pub mod types;
 
 #[cfg(test)]
+mod isolation_p9_4_hardening_tests;
+#[cfg(test)]
 mod isolation_p9_4_tests;
 #[cfg(test)]
 mod tests;
@@ -96,12 +98,14 @@ pub(crate) fn embedded_guest_busybox() -> &'static [u8] {
 }
 
 const BASE_BLOBS_FILE: &str = "base.blobs";
-const BASE_MANIFEST_FILE: &str = "base_manifest.json";
+pub(crate) const BASE_MANIFEST_FILE: &str = "base_manifest.json";
+pub(crate) const DELIVERED_MANIFEST_FILE: &str = "delivered_manifest.json";
 
 #[derive(Clone)]
 struct WorkspaceRecord {
     delivering: bool,
     syncing: bool,
+    reclaiming: bool,
     delivery: Option<DeliveryStatus>,
     handoff: Option<FlushedWorkspaceEvidence>,
     workspace_ref: WorkspaceRef,
@@ -116,8 +120,8 @@ struct WorkspaceRecord {
     allow_commit: bool,
     created_at_ms: u128,
     applied_to_host: bool,
-    exported_branch: Option<(String, String)>,
-    verified_delivered_manifest: Option<TreeManifest>,
+    exported_branch: Option<(String, String, TreeManifest)>,
+    verified_synced_manifest: Option<TreeManifest>,
     verified_flushed_manifest: Option<TreeManifest>,
     excludes: Vec<String>,
     base_manifest: TreeManifest,
@@ -197,7 +201,8 @@ impl CowWorkspaceManager {
                 workspaces_root.display()
             )
         })?;
-        let gc_report = gc_orphaned_instances(&workspaces_root, &config.instance_id)?;
+        let gc_report =
+            gc_orphaned_instances(&workspaces_root, &config.instance_id, &config.system_store)?;
         let instance_dir = config
             .system_store
             .instance_workspaces(&config.instance_id)?;
@@ -217,14 +222,15 @@ impl CowWorkspaceManager {
 
     /// Re-run dead-PID orphan garbage collection under `System Store/workspaces/`.
     pub fn gc_orphaned_instances(&self) -> Result<GcReport> {
-        let (workspaces_root, instance_id) = {
+        let (workspaces_root, instance_id, system_store) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.config.system_store.workspaces()?,
                 guard.config.instance_id.clone(),
+                guard.config.system_store.clone(),
             )
         };
-        gc_orphaned_instances(&workspaces_root, &instance_id)
+        gc_orphaned_instances(&workspaces_root, &instance_id, &system_store)
     }
 
     /// Current number of active workspaces managed by this instance.
@@ -387,6 +393,12 @@ impl CowWorkspaceManager {
                     &tree_path,
                     &verified.commit_oid,
                 ) {
+                    let _ = remove_cloned_tree(
+                        &canonical_host_root,
+                        &tree_path,
+                        WorkspaceBacking::GitWorktree,
+                        None,
+                    );
                     let _ = fs::remove_dir_all(&workspace_dir);
                     return Err(err);
                 }
@@ -459,7 +471,10 @@ impl CowWorkspaceManager {
                     materialized.sibling_root.as_deref(),
                 );
                 let _ = fs::remove_dir_all(&workspace_dir);
-                return Err(CowWorkspaceError::Other(err));
+                return Err(git_base::classify_anyhow_error(
+                    err,
+                    config.min_free_disk_bytes,
+                ));
             }
         };
 
@@ -475,13 +490,17 @@ impl CowWorkspaceManager {
                 materialized.sibling_root.as_deref(),
             );
             let _ = fs::remove_dir_all(&workspace_dir);
-            return Err(CowWorkspaceError::Other(err));
+            return Err(git_base::classify_anyhow_error(
+                err,
+                config.min_free_disk_bytes,
+            ));
         }
 
         let created_at_ms = now_ms();
         let record = WorkspaceRecord {
             delivering: false,
             syncing: false,
+            reclaiming: false,
             delivery: None,
             handoff: None,
             workspace_ref,
@@ -497,7 +516,7 @@ impl CowWorkspaceManager {
             created_at_ms,
             applied_to_host: false,
             exported_branch: None,
-            verified_delivered_manifest: None,
+            verified_synced_manifest: None,
             verified_flushed_manifest: None,
             excludes,
             base_manifest,
@@ -514,7 +533,10 @@ impl CowWorkspaceManager {
                 record.sibling_root.as_deref(),
             );
             let _ = fs::remove_dir_all(&workspace_dir);
-            return Err(CowWorkspaceError::Other(err));
+            return Err(git_base::classify_anyhow_error(
+                err,
+                config.min_free_disk_bytes,
+            ));
         }
 
         Ok(record)
@@ -533,6 +555,9 @@ impl CowWorkspaceManager {
                 .workspaces
                 .get(workspace_ref)
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
+            if record.reclaiming {
+                anyhow::bail!("workspace `{workspace_ref}` is being reclaimed");
+            }
             record.tree_path.clone()
         };
         crate::host_mounts::native_export_workspace(namespace_path, &tree_path, access)
@@ -581,11 +606,19 @@ impl CowWorkspaceManager {
         )?;
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(record) = guard.workspaces.get_mut(workspace_ref) {
-            record.projected_grant_ids.push(grant_id);
-            record.latest_namespace_path = Some(namespace_path.to_string());
-            let _ = write_workspace_metadata(&record.workspace_dir, &record.disk_metadata());
+        let Some(record) = guard.workspaces.get_mut(workspace_ref) else {
+            drop(guard);
+            let _ = service.revoke(&grant_id, "cow-project-rollback");
+            anyhow::bail!("workspace `{workspace_ref}` was removed during projection");
+        };
+        if record.reclaiming {
+            drop(guard);
+            let _ = service.revoke(&grant_id, "cow-project-rollback");
+            anyhow::bail!("workspace `{workspace_ref}` entered reclamation during projection");
         }
+        record.projected_grant_ids.push(grant_id);
+        record.latest_namespace_path = Some(namespace_path.to_string());
+        let _ = write_workspace_metadata(&record.workspace_dir, &record.disk_metadata());
         Ok(grant)
     }
 
@@ -658,6 +691,7 @@ impl CowWorkspaceManager {
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(id.to_string()))?;
             if record.delivering
                 || record.syncing
+                || record.reclaiming
                 || record.workspace_dir.join(evidence::PENDING).try_exists()?
                 || record
                     .handoff
@@ -674,26 +708,34 @@ impl CowWorkspaceManager {
         };
         let outcome =
             perform_sync_back(&record, &store, provenance, expected, authorize, |_| Ok(()));
-        let synced_manifest = if outcome.is_ok() {
-            TreeManifest::scan(&record.tree_path, &record.excludes).ok()
-        } else {
-            None
-        };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(record) = state.workspaces.get_mut(id) {
-            record.syncing = false;
-            record.delivery = Some(match &outcome {
-                Ok(_) => DeliveryStatus::Applied,
-                Err(CowWorkspaceError::SyncConflict { .. }) => DeliveryStatus::Conflict,
-                Err(_) => DeliveryStatus::RecoveryRequired,
-            });
-            if outcome.is_ok() {
-                record.applied_to_host = true;
-                record.verified_delivered_manifest = synced_manifest;
-                write_workspace_metadata(&record.workspace_dir, &record.disk_metadata())?;
+        match outcome {
+            Ok((report, verified_manifest)) => {
+                if let Some(record) = state.workspaces.get_mut(id) {
+                    record.syncing = false;
+                    record.delivery = Some(DeliveryStatus::Applied);
+                    write_json_atomic(
+                        &record.workspace_dir.join(DELIVERED_MANIFEST_FILE),
+                        &verified_manifest,
+                        "delivered manifest",
+                    )?;
+                    record.applied_to_host = true;
+                    record.verified_synced_manifest = Some(verified_manifest);
+                    write_workspace_metadata(&record.workspace_dir, &record.disk_metadata())?;
+                }
+                Ok(report)
+            }
+            Err(err) => {
+                if let Some(record) = state.workspaces.get_mut(id) {
+                    record.syncing = false;
+                    record.delivery = Some(match &err {
+                        CowWorkspaceError::SyncConflict { .. } => DeliveryStatus::Conflict,
+                        _ => DeliveryStatus::RecoveryRequired,
+                    });
+                }
+                Err(err)
             }
         }
-        outcome
     }
 
     /// Export a clean unified `.patch` excluding `.git/` and build/cache directories,
@@ -729,14 +771,26 @@ impl CowWorkspaceManager {
     ) -> std::result::Result<GitBranchExportReport, CowWorkspaceError> {
         let record = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            let record = guard
                 .workspaces
                 .get(workspace_ref)
                 .cloned()
-                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?
+                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
+            if record.delivering || record.syncing || record.reclaiming {
+                return Err(CowWorkspaceError::InvalidInput(
+                    "workspace is busy or reclaiming".into(),
+                ));
+            }
+            record
         };
         if !record.allow_commit {
             return Err(CowWorkspaceError::CommitProhibited);
+        }
+        if !record.source_is_git {
+            return Err(CowWorkspaceError::NotAGitRepository);
+        }
+        if record.source_git_head.is_none() {
+            return Err(CowWorkspaceError::UnbornGitHead);
         }
         if record.source_was_dirty {
             return Err(CowWorkspaceError::DirtySourceForCleanBranch);
@@ -745,8 +799,11 @@ impl CowWorkspaceManager {
             export_workspace_to_git_branch(&record, branch_name, provenance)?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = guard.workspaces.get_mut(workspace_ref) {
-            record.exported_branch = Some((report.branch_name.clone(), report.commit_oid.clone()));
-            record.verified_delivered_manifest = Some(exported_manifest);
+            record.exported_branch = Some((
+                report.branch_name.clone(),
+                report.commit_oid.clone(),
+                exported_manifest,
+            ));
         }
         Ok(report)
     }
@@ -758,15 +815,26 @@ impl CowWorkspaceManager {
         service: Option<&HostMountService>,
         actor: &str,
     ) -> std::result::Result<(), CowWorkspaceError> {
+        self.discard_workspace_inner(workspace_ref, service, actor, false)
+    }
+
+    pub(super) fn discard_workspace_inner(
+        &self,
+        workspace_ref: &WorkspaceRef,
+        service: Option<&HostMountService>,
+        actor: &str,
+        allow_reclaiming: bool,
+    ) -> std::result::Result<(), CowWorkspaceError> {
         let record = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(record) = guard.workspaces.get(workspace_ref)
                 && (record.delivering
                     || record.syncing
+                    || (!allow_reclaiming && record.reclaiming)
                     || record.workspace_dir.join(evidence::PENDING).try_exists()?)
             {
                 return Err(CowWorkspaceError::InvalidInput(format!(
-                    "pending delivery for {workspace_ref}"
+                    "pending delivery or reclamation for {workspace_ref}"
                 )));
             }
             guard
@@ -850,6 +918,31 @@ impl CowWorkspaceManager {
 
         Ok(report)
     }
+
+    /// Exit cleanup helper excluding any workspaces intentionally retained by
+    /// fail-closed workstream safety checks.
+    pub(super) fn flush_remaining_excluding(
+        &self,
+        service: Option<&HostMountService>,
+        retained: &std::collections::BTreeSet<WorkspaceRef>,
+        actor: &str,
+    ) -> std::result::Result<ExitFlushReport, CowWorkspaceError> {
+        let mut report = ExitFlushReport::default();
+        let remaining: Vec<WorkspaceRef> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .workspaces
+                .keys()
+                .filter(|ws| !retained.contains(*ws))
+                .cloned()
+                .collect()
+        };
+        for ws_ref in remaining {
+            self.discard_workspace(&ws_ref, service, actor)?;
+            report.discarded_workspaces.push(ws_ref);
+        }
+        Ok(report)
+    }
 }
 
 #[derive(Serialize)]
@@ -883,10 +976,10 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
             .truncate(true)
             .write(true)
             .open(&tmp)
-            .with_context(|| format!("write temp {label} {}", tmp.display()))?;
+            .with_context(|| format!("write temp {label}"))?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, path).with_context(|| format!("replace {label} {}", path.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("replace {label}"))?;
     Ok(())
 }
