@@ -158,19 +158,13 @@ impl ExternalWindowHub {
     }
 
     /// Whether the Shell currently has a live authenticated `SurfaceBridgeStream`.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "queried by tests and Linux runtime diagnostics")
-    )]
+    #[cfg(test)]
     pub(crate) fn is_connected(&self) -> bool {
         self.lock_state().connected
     }
 
     /// Snapshot active top-layer `xdg_popup` anchors for `window_id`.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "queried by tests and Linux popup anchoring")
-    )]
+    #[cfg(test)]
     pub(crate) fn popups_for_window(&self, window_id: &str) -> Vec<PopupSurfaceState> {
         self.lock_state()
             .popups

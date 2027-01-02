@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alan_sysfs::{
-    CompositorToShellMessage, RoutedInputEvent, SURFACE_BRIDGE_PROTOCOL_VERSION,
+    CompositorToShellMessage, PopupSurfaceState, RoutedInputEvent, SURFACE_BRIDGE_PROTOCOL_VERSION,
     ShellToCompositorMessage, SurfaceBridgeListener, SurfaceBufferKind, SurfaceFrameDescriptor,
     SurfacePixelFormat, WindowRect,
 };
@@ -262,6 +262,51 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
     assert!(hub.window_entry("w-1").expect("w-1").privacy_redacted);
     let redacted = hub.take_pending_frame("w-1").expect("redacted frame");
     assert!(redacted.fds.is_empty());
+
+    // 4b. PopupAnchor round-trip: visible popup appears under parent window, hidden removes it.
+    let popup = PopupSurfaceState {
+        popup_id: "p-1".to_string(),
+        parent_window_id: "w-1".to_string(),
+        rect: WindowRect {
+            x: 12,
+            y: 24,
+            width: 180,
+            height: 90,
+        },
+        visible: true,
+    };
+    server1
+        .send_compositor_message(&CompositorToShellMessage::PopupAnchor(popup.clone()), &[])
+        .await
+        .expect("send visible popup anchor");
+    let popup_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.popups_for_window("w-1").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < popup_deadline,
+            "timed out waiting for visible popup"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
+    assert_eq!(hub.popups_for_window("w-1"), vec![popup.clone()]);
+
+    server1
+        .send_compositor_message(
+            &CompositorToShellMessage::PopupAnchor(PopupSurfaceState {
+                visible: false,
+                ..popup
+            }),
+            &[],
+        )
+        .await
+        .expect("send hidden popup anchor");
+    let popup_clear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !hub.popups_for_window("w-1").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < popup_clear_deadline,
+            "timed out waiting for popup removal"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
 
     // 5. Disconnect server1 + listener1: stale windows clear immediately; bind listener2 and
     // verify clean auto-reconnect re-attaches re-exported windows and handles WindowRemoved.

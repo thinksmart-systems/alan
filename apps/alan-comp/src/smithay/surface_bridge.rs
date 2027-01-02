@@ -701,7 +701,7 @@ impl SmithayCompState {
 
     fn current_lock_state(&self) -> LockState {
         self.runtime
-            .block_on(self.backend.sec_status())
+            .block_on(self.backend.security_status())
             .map(|st| st.lock_state)
             .unwrap_or(LockState::Locked)
     }
