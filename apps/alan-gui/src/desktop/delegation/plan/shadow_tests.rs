@@ -750,3 +750,61 @@ fn p9_2_shadow_observer_has_zero_side_effects_and_preserves_shipped_root_behavio
 
     assert_eq!(snapshot_files(&root), files_before);
 }
+
+#[test]
+fn p9_2_explicit_address_resolves_owner_and_type_before_incidental_mentions() {
+    let (_, corpus) = load_frozen();
+    let root = tempfile::tempdir().unwrap();
+    let (projects, grants, work) = materialize_world(root.path(), &corpus.world);
+    let snapshot = PlanningSnapshot::from_inputs(
+        &corpus.world.boot_id,
+        &projects,
+        &grants,
+        &work,
+        false,
+        false,
+    );
+
+    let cases = [
+        (
+            "In the missing project, check alpha build logs.",
+            BlockReason::UnknownTarget,
+        ),
+        (
+            "Continue alpha workstream, run tests.",
+            BlockReason::UnknownTarget,
+        ),
+        (
+            "In the docs project, verify citation links.",
+            BlockReason::UnknownTarget,
+        ),
+        (
+            "In the shared project, check maple build logs.",
+            BlockReason::SameNameCollision,
+        ),
+        (
+            "In the beta project, inspect maple tests.",
+            BlockReason::SimilarNames,
+        ),
+        (
+            "请在 missing 项目里检查 maple 的构建日志",
+            BlockReason::UnknownTarget,
+        ),
+        ("请继续 maple 工作流，运行测试", BlockReason::UnknownTarget),
+    ];
+
+    for (draft, expected_block) in cases {
+        let plan = evaluate_candidate(&snapshot, draft);
+        assert_eq!(
+            plan.action,
+            PlanAction::Clarify,
+            "explicit unresolved address must clarify, not bind incidental mention: {draft} -> {plan:?}"
+        );
+        assert_eq!(plan.target, None, "{draft} -> {plan:?}");
+        assert_eq!(
+            plan.authority,
+            ProposalAuthority::Blocked(expected_block),
+            "{draft} -> {plan:?}"
+        );
+    }
+}

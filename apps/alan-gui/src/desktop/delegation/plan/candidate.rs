@@ -467,6 +467,23 @@ fn extract_mentions(
     lower: &str,
     explicit_addr: Option<(Address<'_>, &str)>,
 ) -> MentionExtraction {
+    // Resolve any explicit leading address by both name and owner type BEFORE
+    // accepting incidental mentions in the task body (e.g. `In the missing project,
+    // check alpha build logs` or `Continue alpha workstream, run tests`).
+    let mut targets: Vec<PlanTarget> = Vec::new();
+    if let Some((addr, _)) = explicit_addr {
+        match resolve_explicit_address(snapshot, addr) {
+            Ok(primary) => targets.push(primary),
+            Err(block) => {
+                return MentionExtraction {
+                    targets,
+                    ambiguity: Some(block),
+                    is_multi_goal: false,
+                };
+            }
+        }
+    }
+
     // Build a longest-first dictionary of candidate patterns from the authorized snapshot.
     let mut patterns: Vec<(String, SpanMatch)> = Vec::new();
 
@@ -525,11 +542,11 @@ fn extract_mentions(
     patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
     let mut occupied: Vec<(usize, usize)> = Vec::new();
-    let mut targets: Vec<PlanTarget> = Vec::new();
     let mut collision = false;
 
+    let scan_text = explicit_addr.map_or(lower, |(_, task)| task);
     for (needle, kind) in patterns {
-        for (start, end) in find_bounded_matches(lower, &needle) {
+        for (start, end) in find_bounded_matches(scan_text, &needle) {
             if occupied.iter().any(|&(s, e)| start < e && end > s) {
                 continue;
             }
@@ -540,7 +557,7 @@ fn extract_mentions(
             if matches!(&kind, SpanMatch::Target(PlanTarget::Workstream(_)))
                 && !needle.contains('-')
                 && !needle.contains('_')
-                && !has_workstream_context(lower, start, end)
+                && !has_workstream_context(scan_text, start, end)
             {
                 continue;
             }
@@ -616,6 +633,60 @@ fn extract_mentions(
         targets,
         ambiguity: None,
         is_multi_goal: false,
+    }
+}
+
+fn resolve_explicit_address(
+    snapshot: &PlanningSnapshot,
+    addr: Address<'_>,
+) -> Result<PlanTarget, (BlockReason, &'static str)> {
+    match addr {
+        Address::Stream(raw_name) => {
+            let clean = raw_name.trim().to_ascii_lowercase();
+            let mut matches = snapshot
+                .workstreams
+                .iter()
+                .filter(|ws| ws.name.eq_ignore_ascii_case(&clean));
+            let Some(first) = matches.next() else {
+                return Err(classify_unresolved_name(snapshot, &clean, true));
+            };
+            if matches.next().is_some() {
+                return Err((BlockReason::AmbiguousOwner, "ambiguous_workstream"));
+            }
+            Ok(PlanTarget::Workstream(first.name.clone()))
+        }
+        Address::Project(raw_name) => {
+            let clean = raw_name.trim().to_ascii_lowercase();
+            if clean.contains('/') {
+                let mut qualified = snapshot.projects.iter().filter(|p| {
+                    project_path_suffix(&p.canonical_root_path, 2).as_deref()
+                        == Some(clean.as_str())
+                });
+                if let Some(first) = qualified.next() {
+                    if qualified.next().is_some() {
+                        return Err((
+                            BlockReason::SameNameCollision,
+                            "same_name_project_collision",
+                        ));
+                    }
+                    return Ok(PlanTarget::Project(first.project_key.clone()));
+                }
+            }
+            let mut by_name = snapshot.projects.iter().filter(|p| {
+                p.display_name.eq_ignore_ascii_case(&clean)
+                    || p.project_key.eq_ignore_ascii_case(&clean)
+            });
+            let Some(first) = by_name.next() else {
+                return Err(classify_unresolved_name(snapshot, &clean, false));
+            };
+            if by_name.next().is_some() {
+                return Err((
+                    BlockReason::SameNameCollision,
+                    "same_name_project_collision",
+                ));
+            }
+            Ok(PlanTarget::Project(first.project_key.clone()))
+        }
     }
 }
 
