@@ -14,7 +14,8 @@ use alan_sysfs::{DisplayOutputMeta, SysCompositorBackend};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{
-    PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, find_popup_root_surface,
+    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
+    find_popup_root_surface,
 };
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -28,7 +29,7 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Logical, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, with_states,
+    CompositorClientState, CompositorHandler, CompositorState, is_sync_subsurface, with_states,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
@@ -54,9 +55,7 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::{
-    clipboard_mimes_indicate_sensitive, read_toplevel_identity, write_fd_with_timeout,
-};
+use crate::smithay::helpers::{read_toplevel_identity, root_surface_of, send_frames_surface_tree};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -86,6 +85,14 @@ impl CompositorHandler for SmithayCompState {
         self.sync_layer_exclusive_zones();
         self.configure_layer_surface_if_needed(surface);
         self.register_or_update_toplevel_on_commit(surface);
+        let root = root_surface_of(surface);
+        if root != *surface
+            && !is_sync_subsurface(surface)
+            && let Some(window_id) = self.surface_to_window.get(&root.id()).cloned()
+        {
+            self.on_toplevel_surface_commit_bridge(&window_id, &root);
+        }
+        self.sync_popup_anchors_to_bridge();
         self.reconcile_layer_keyboard_focus();
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
@@ -135,6 +142,7 @@ impl XdgShellHandler for SmithayCompState {
             tracing::debug!(error = ?err, "failed to track xdg_popup");
         }
         let _ = surface.send_configure();
+        self.sync_popup_anchors_to_bridge();
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
@@ -182,14 +190,17 @@ impl XdgShellHandler for SmithayCompState {
             st.positioner = positioner;
         });
         surface.send_repositioned(token);
+        self.sync_popup_anchors_to_bridge();
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
         self.sync_toplevel_identity(&surface);
+        self.on_toplevel_identity_changed_bridge(&surface);
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         self.sync_toplevel_identity(&surface);
+        self.on_toplevel_identity_changed_bridge(&surface);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -202,6 +213,7 @@ impl XdgShellHandler for SmithayCompState {
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
         self.popups.cleanup();
+        self.sync_popup_anchors_to_bridge();
     }
 }
 
@@ -385,24 +397,33 @@ impl SmithayCompState {
         let Some(parent) = surface.get_parent_surface() else {
             return positioner.get_geometry();
         };
-        let stacked = self.stacked_render_targets();
-        let parent_target = stacked.iter().find(|(surf, _, _)| surf == &parent);
-        let (parent_x, parent_y, owner_output) = match parent_target {
-            Some((_, rect, owner)) => (rect.x, rect.y, owner.as_deref()),
-            None => return positioner.get_geometry(),
+        let (parent_origin_x, parent_origin_y, owner_output) = if let Some(tile) =
+            self.tile_geometry_for_surface(&parent)
+        {
+            let owner = self
+                .mapped_render_targets()
+                .into_iter()
+                .find(|(surf, _, _)| surf == &parent)
+                .and_then(|(_, _, owner)| owner);
+            (tile.screen_x, tile.screen_y, owner)
+        } else {
+            let stacked = self.stacked_render_targets();
+            let Some((_, rect, owner)) = stacked.into_iter().find(|(surf, _, _)| surf == &parent)
+            else {
+                return positioner.get_geometry();
+            };
+            let parent_geom_loc = with_states(&parent, |states| {
+                let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                guard.current().geometry.map(|g| g.loc).unwrap_or_default()
+            });
+            (
+                rect.x.saturating_add(parent_geom_loc.x),
+                rect.y.saturating_add(parent_geom_loc.y),
+                owner,
+            )
         };
-        let parent_geom_loc = with_states(&parent, |states| {
-            states
-                .cached_state
-                .get::<SurfaceCachedState>()
-                .current()
-                .geometry
-                .map(|g| g.loc)
-                .unwrap_or_default()
-        });
-        let parent_origin_x = parent_x.saturating_add(parent_geom_loc.x);
-        let parent_origin_y = parent_y.saturating_add(parent_geom_loc.y);
         let output = owner_output
+            .as_deref()
             .and_then(|name| self.outputs.get(name))
             .or_else(|| self.outputs.values().next());
         let Some(out) = output else {
@@ -437,6 +458,56 @@ impl SmithayCompState {
             self.backend
                 .update_window_identity(&window_id, app_id, title),
         );
+    }
+
+    /// Send Wayland frame-done callbacks to all mapped toplevel, layer, and popup surfaces.
+    pub fn send_frame_callbacks(&self) {
+        let time = self.elapsed_ms();
+        for toplevel in self.mapped_toplevels.values() {
+            let parent = toplevel.wl_surface();
+            send_frames_surface_tree(parent, time);
+            for (popup, _) in PopupManager::popups_for_surface(parent) {
+                send_frames_surface_tree(popup.wl_surface(), time);
+            }
+        }
+        for layer in &self.layer_surfaces {
+            let parent = layer.surface.wl_surface();
+            send_frames_surface_tree(parent, time);
+            for (popup, _) in PopupManager::popups_for_surface(parent) {
+                send_frames_surface_tree(popup.wl_surface(), time);
+            }
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            send_frames_surface_tree(cursor_surface, time);
+        }
+    }
+
+    /// Send Wayland frame-done callbacks only for mapped surfaces belonging to `output_name`
+    /// (plus global layer/cursor surfaces), paced by that output's vblank/render completion.
+    pub fn send_frame_callbacks_for_output(&self, output_name: &str) {
+        let time = self.elapsed_ms();
+        for (surface, _, owner_output) in self.stacked_render_targets() {
+            if owner_output
+                .as_deref()
+                .is_none_or(|owner| owner == output_name)
+            {
+                send_frames_surface_tree(&surface, time);
+            }
+        }
+        if self.has_mapped_shell_window() {
+            for (surface, _, owner_output) in self.mapped_render_targets() {
+                if !self.is_shell_surface(&surface)
+                    && owner_output
+                        .as_deref()
+                        .is_none_or(|owner| owner == output_name)
+                {
+                    send_frames_surface_tree(&surface, time);
+                }
+            }
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            send_frames_surface_tree(cursor_surface, time);
+        }
     }
 
     /// Recompute non-overlapping horizontal `logical_x` origins across all connected outputs in
@@ -501,6 +572,52 @@ impl SmithayCompState {
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
     }
+}
+
+fn write_fd_with_timeout(fd: OwnedFd, bytes: &[u8], timeout: Duration) {
+    use std::io::Write;
+    use std::time::Instant;
+
+    use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use smithay::reexports::rustix::fs::{OFlags, fcntl_setfl};
+
+    if fcntl_setfl(&fd, OFlags::NONBLOCK).is_err() {
+        return;
+    }
+    let mut file = std::fs::File::from(fd);
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match file.write(&bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written = written.saturating_add(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let ts = Timespec {
+                    tv_sec: rem.as_secs() as i64,
+                    tv_nsec: rem.subsec_nanos() as i64,
+                };
+                let mut fds = [PollFd::new(&file, PollFlags::OUT)];
+                match poll(&mut fds, Some(&ts)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn clipboard_mimes_indicate_sensitive(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower == "x-kde-passwordmanagerhint"
+            || lower.contains("password")
+            || lower.contains("secret")
+    })
 }
 
 delegate_compositor!(SmithayCompState);

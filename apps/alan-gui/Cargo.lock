@@ -32,6 +32,7 @@ name = "alan-ap"
 version = "0.1.15"
 dependencies = [
  "async-trait",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

@@ -14,6 +14,11 @@ mod handlers;
 pub mod headless;
 mod helpers;
 pub mod state;
+pub mod surface_bridge;
+mod surface_bridge_io;
+mod surface_bridge_shm;
+#[cfg(test)]
+mod surface_bridge_tests;
 pub mod winit;
 
 use std::path::PathBuf;
@@ -27,6 +32,7 @@ use tokio::runtime::Handle;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::AlanCompConfig;
+use crate::smithay::surface_bridge::SurfaceBridgeServer;
 use crate::state::{AlanCompBackend, CompositorCommandReceiver};
 
 /// Default bounded capacity for the `/mnt/sys/*` -> Smithay [`crate::CompositorCommand`] queue.
@@ -98,6 +104,15 @@ pub(crate) fn start_sysfs_service(
         })
         .context("bind AlanSysCompositorService Unix sockets")?;
     Ok((backend, cmd_rx, service))
+}
+
+/// Bind the Shell-only Texture-in-Tile `SCM_RIGHTS` surface bridge (`sys-surface-bridge.sock`).
+pub(crate) fn start_surface_bridge(
+    opts: &SmithayRunOptions,
+    runtime: &Handle,
+    loop_signal: LoopSignal,
+) -> Result<SurfaceBridgeServer> {
+    SurfaceBridgeServer::bind(&opts.socket_dir, runtime, loop_signal)
 }
 
 /// Spawn a Tokio task that stops the calloop event loop cleanly on `SIGINT` or `SIGTERM`.

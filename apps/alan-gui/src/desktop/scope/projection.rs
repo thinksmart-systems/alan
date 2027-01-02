@@ -164,7 +164,9 @@ pub(super) fn target_host(snap: &ScopeSnapshot, target: &Target) -> Option<HostS
         | Target::Namespace(boot)
         | Target::Diff(boot)
         | Target::Blank(Environment::Boot(boot)) => Some(classify_boot_host_pure(snap, boot)),
-        Target::Project(_) | Target::RestoringSlot(_) => Some(HostScope::LocalNative),
+        Target::Project(_) | Target::RestoringSlot(_) | Target::ExternalWindow(_) => {
+            Some(HostScope::LocalNative)
+        }
         Target::Blank(Environment::Home(pin) | Environment::Project(_, pin)) => {
             Some(placement_host(*pin, snap.vm.placement))
         }

@@ -27,6 +27,15 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use alan_ap::surface_bridge::{
+    self, CompositorToShellMessage, DmaBufPlane, MAX_ROUTED_TEXT_BYTES, MAX_SURFACE_BRIDGE_FDS,
+    MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
+    SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
+    SurfaceBridgeError, SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat,
+    SurfaceTransform, WindowRect,
+};
+#[cfg(unix)]
+pub use alan_ap::surface_bridge::{PeerCredentials, SurfaceBridgeListener, SurfaceBridgeStream};
 pub use compositor::{
     ClipboardControlCommand, ClipboardNode, CompositorDomainServers, DisplayControlCommand,
     InputControlCommand, InputNode, SecurityControlCommand, SecurityNode, SysClipboardDomain,
@@ -271,15 +280,6 @@ impl SysEventLog {
     pub fn byte_len(&self) -> u64 {
         self.stream.len_sync()
     }
-}
-
-/// Window bounding rectangle in compositor logical coordinates.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WindowRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
 }
 
 /// Per-window Privacy Shield posture (`PasswordInput` is compositor-owned and non-downgradable).

@@ -23,6 +23,7 @@ pub(crate) enum Target {
     Settings,
     Quartermaster,
     Memory,
+    ExternalWindow(String),
     Home,
 }
 
@@ -288,6 +289,7 @@ impl Board {
             Target::Namespace(_) | Target::Record(..) => (FILE_MIN, 680.),
             Target::Diff(_) => (720., 880.),
             Target::Settings | Target::Quartermaster | Target::Memory => (800., 960.),
+            Target::ExternalWindow(_) => (640., 960.),
             Target::Welcome => (760., 806.),
             // Leave room for a reference on smaller laptops. A full
             // reading column takes 776 points + two 14 pt insets and borders.
@@ -304,7 +306,7 @@ impl Board {
         // measure inside the tile, independent of the space around it.
         if matches!(
             t.target,
-            Target::Blank(_) | Target::Agent(..) | Target::Project(_)
+            Target::Blank(_) | Target::Agent(..) | Target::Project(_) | Target::ExternalWindow(_)
         ) {
             let usable = self.viewport - 2. * self.gap();
             match self.tiles.as_slice() {

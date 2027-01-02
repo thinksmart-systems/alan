@@ -6,6 +6,11 @@ pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
 mod drafts;
 pub(crate) use drafts::DraftField;
+pub(crate) mod external_window;
+#[cfg(target_os = "linux")]
+mod external_window_linux;
+#[cfg(all(test, unix))]
+mod external_window_tests;
 mod feeds;
 pub(crate) mod island;
 mod launch;
@@ -27,6 +32,8 @@ mod update_popover;
 mod welcome;
 use crate::model::MountChip;
 use crate::state::{Instance, StageTab, Store};
+#[cfg(target_os = "linux")]
+pub(crate) use external_window_linux::register_components as register_linux_native_components;
 pub(crate) use layout::Target;
 use layout::{Board, Id};
 pub(crate) use menu::{bar, menu, monitor_left};
@@ -81,6 +88,7 @@ pub(crate) struct Desktop {
     pub resuming: Signal<Option<crate::work::Choice>>,
     pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
     pages: Signal<HashMap<String, namespace::Page>>,
+    pub(super) external_rev: Signal<u64>,
     settings_deactivating_for_focus: Stored<bool>,
 }
 
@@ -181,6 +189,7 @@ impl Desktop {
             resuming: signal(None),
             failed_creations: signal(vec![]),
             pages: signal(HashMap::new()),
+            external_rev: signal(0),
             settings_deactivating_for_focus: stored(false),
         }
     }
@@ -236,6 +245,7 @@ impl Desktop {
 
 pub(crate) fn install(store: Store) {
     feeds::install(store);
+    external_window::install(store);
     store.workbench_key("alt+[", move || store.step(-1));
     store.workbench_key("alt+]", move || store.step(1));
     store.workbench_key("mod+n", move || store.new_view());
@@ -289,7 +299,7 @@ pub(crate) fn install(store: Store) {
                 if let Some(tile) = b.active.and_then(|id| b.tile(id))
                     && (tile.target == next
                         || (next == Target::Home
-                            && matches!(tile.target, Target::Blank(_) | Target::RestoringSlot(_) | Target::Monitor | Target::Welcome | Target::Quartermaster | Target::Memory | Target::Settings | Target::Record(..)))
+                            && matches!(tile.target, Target::Blank(_) | Target::RestoringSlot(_) | Target::Monitor | Target::Welcome | Target::Quartermaster | Target::Memory | Target::ExternalWindow(_) | Target::Settings | Target::Record(..)))
                         || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
                 {
                     return;
@@ -358,6 +368,9 @@ impl Store {
                     json!({"kind":"quartermaster","tile_id":id,"path":"/mnt/package"})
                 }
                 Target::Memory => json!({"kind":"memory","tile_id":id,"path":"/mnt/mem"}),
+                Target::ExternalWindow(wid) => {
+                    json!({"kind":"external_window","tile_id":id,"window_id":wid})
+                }
                 Target::Record(boot, path) => {
                     json!({"kind":"record","tile_id":id,"boot_id":boot,"path":path})
                 }
@@ -487,6 +500,7 @@ impl Store {
                         | Target::Settings
                         | Target::Quartermaster
                         | Target::Memory
+                        | Target::ExternalWindow(_)
                         | Target::Welcome
                 ),
                 None => false,
@@ -743,6 +757,7 @@ impl Store {
                 }
             }
             Some(Target::Project(key)) => self.select_project(&key),
+            Some(Target::ExternalWindow(wid)) => external_window::on_tile_focus(&wid),
             Some(Target::Blank(_)) => self.release_work_focus(),
             _ => self.clear_focus(),
         }
@@ -786,6 +801,11 @@ impl Store {
         }
         if let Target::RestoringSlot(slot) = surface::target(*self, id) {
             return self.request_dismiss_slot(&slot, false);
+        }
+        if let Target::ExternalWindow(wid) = surface::target(*self, id) {
+            external_window::dismiss_window(&wid);
+            self.dismiss(id, true);
+            return;
         }
         let has_blank_text = self
             .desktop

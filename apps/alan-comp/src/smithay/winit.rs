@@ -37,7 +37,7 @@ use crate::layout::OutputConfig;
 use crate::smithay::state::{ClientState, SmithayCompState};
 use crate::smithay::{
     SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
-    start_sysfs_service,
+    start_surface_bridge, start_sysfs_service,
 };
 
 const WINIT_OUTPUT_NAME: &str = "WINIT-1";
@@ -112,6 +112,8 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             |_, _, _| Ok(PostAction::Continue),
         )
         .map_err(|err| anyhow::anyhow!("register Wayland display poll source: {err}"))?;
+
+    let mut bridge = start_surface_bridge(&opts, &runtime, loop_signal.clone())?;
 
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
@@ -206,6 +208,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .dispatch_clients(&mut state)
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
+            state.drain_surface_bridge(&mut bridge);
             state.pending_dpms_changes.clear();
             for (output_name, width, height, _refresh_mhz) in
                 std::mem::take(&mut state.pending_mode_changes)
@@ -317,6 +320,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     })();
 
     tracing::info!("shutting down alan-comp Winit Wayland compositor");
+    bridge.shutdown(&runtime);
     shutdown_sysfs_service(&runtime, watcher_task, service);
     result
 }

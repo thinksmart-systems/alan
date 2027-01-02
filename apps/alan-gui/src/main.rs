@@ -206,6 +206,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
         use nsh_platform_linux as platform;
+        platform::set_components(alan_gui::register_linux_native_components);
         let code = platform::run_app(
             platform::AppSource::Rust(
                 platform::Root::of::<alan_gui::App>().app_id(alan_gui::APP_ID),

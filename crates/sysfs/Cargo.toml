@@ -7,7 +7,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-alan-ap = { path = "../ap" }
+alan-ap = { path = "../ap", features = ["surface-bridge"] }
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
