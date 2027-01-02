@@ -294,7 +294,7 @@ in parallel and exclude these trials from formal intake.
 
 ### Decisions after the trial
 
-- **6.5 · Live programming.** Point at a result, change the producing
+- **6.5 · Live programming.** Follow the [ordered acceptance tasks](../../edit-live-evaluations/tasks.md). First recover the checked Action, then compare on the original input, then change the interaction. Keep reuse and independent measurement in P1. Point at a result, change the producing
   TypeScript or Rust in context, compare on captured work and undo it
   without leaving that work. Measure time to the first useful difference.
   Try “show only regressions between these two runs” beside the original
