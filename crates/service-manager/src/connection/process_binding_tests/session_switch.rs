@@ -122,10 +122,11 @@ async fn secondary_session_switches_profiles_and_pools_without_persisting_global
     assert!(restricted_catalog.get("profiles").is_none());
     assert!(restricted_catalog.get("pools").is_none());
 
-    // Secondary interactive session can capture and restore cross-profile selections.
-    let mut switched = secondary.capture(Some("profile-b::gpt-5.4")).await.unwrap();
+    // Secondary interactive session can capture and restore cross-profile selections,
+    // including an OpenAI Responses model distinct from the account's configured default.
+    let mut switched = secondary.capture(Some("profile-b::gpt-5.2")).await.unwrap();
     assert_eq!(switched.identity.profile, "profile-b");
-    assert_eq!(switched.identity.model, "gpt-5.4");
+    assert_eq!(switched.identity.model, "gpt-5.2");
     assert_eq!(
         secondary
             .restore(&switched.identity)
@@ -139,7 +140,7 @@ async fn secondary_session_switches_profiles_and_pools_without_persisting_global
     secondary.persist_selection(&mut switched).await;
     let secondary_after = secondary.capture_initial().await.unwrap().unwrap();
     assert_eq!(secondary_after.identity.profile, "profile-b");
-    assert_eq!(secondary_after.identity.model, "gpt-5.4");
+    assert_eq!(secondary_after.identity.model, "gpt-5.2");
     assert_eq!(
         bindings.read_roles().unwrap().default.unwrap().target,
         "accounts/profile-a/call/gpt-5.3-codex"
@@ -156,11 +157,16 @@ async fn secondary_session_switches_profiles_and_pools_without_persisting_global
     assert_eq!(root_after.identity.profile, "profile-a");
     assert_eq!(root_after.identity.model, "gpt-5.3-codex");
 
-    // Global connection reload must NOT clobber the secondary session's session-local switch.
+    // Global connection reload must NOT clobber the secondary session's session-local switch
+    // and must reproject its non-default model callable without persisting globally.
     service.reload_connections().await.unwrap();
     let secondary_after_reload = secondary.capture_initial().await.unwrap().unwrap();
     assert_eq!(secondary_after_reload.identity.profile, "profile-b");
-    assert_eq!(secondary_after_reload.identity.model, "gpt-5.4");
+    assert_eq!(secondary_after_reload.identity.model, "gpt-5.2");
+    assert_eq!(
+        bindings.read_roles().unwrap().default.unwrap().target,
+        "accounts/profile-a/call/gpt-5.3-codex"
+    );
 
     // Pool selection in secondary session also stays session-local.
     let mut pool_selected = secondary.capture(Some("pools/coding")).await.unwrap();
@@ -203,5 +209,92 @@ async fn secondary_session_switches_profiles_and_pools_without_persisting_global
             .to_string()
             .contains("profile switch is outside Process authority"),
         "unexpected restricted pool switch error: {pool_err:#}"
+    );
+}
+
+#[tokio::test]
+async fn unconfigured_secondary_session_adopts_first_login_then_isolates_local_switch() {
+    const ROLE: &str = "/mnt/llm/default";
+    let temp = tempfile::tempdir().unwrap();
+    let conn_path = temp.path().join("connections.toml");
+    let bindings = ConnectionStoreBindings::new(conn_path).unwrap();
+    let service = ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(TestLlmClientFactory::default()),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let secondary = make_connection(&service, &llmfs, "default", true, false);
+    let secondary_direct = make_connection(&service, &llmfs, "default", true, false);
+    assert!(secondary.capture_initial().await.unwrap().is_none());
+    assert!(secondary.namespace.snapshot().union_at(ROLE).is_empty());
+
+    // First login configures profile-a (default) and profile-b; reload lets the unconfigured
+    // secondary session adopt the newly configured default generation role.
+    let mut connections = service.metadata();
+    for (id, model, cred) in [
+        ("profile-a", "gpt-5.3-codex", "cred-a"),
+        ("profile-b", "gpt-5.4", "cred-b"),
+    ] {
+        connections.credentials.insert(
+            cred.into(),
+            crate::connection_profile::ConnectionCredential {
+                kind: crate::connection_profile::CredentialKind::SecretString,
+                provider_family: ProviderId::OpenAiResponses,
+                label: id.into(),
+                backend: "host_credential_store".into(),
+            },
+        );
+        connections
+            .profiles
+            .insert(id.into(), build_profile(model, cred));
+    }
+    connections.default_profile = Some("profile-a".into());
+    service
+        .apply(ConnectionCommand::ReplaceMetadata {
+            expected: service.metadata().fingerprint().unwrap(),
+            connections,
+        })
+        .await
+        .unwrap();
+    bindings
+        .set_role(
+            "default",
+            Some(RoleTarget::account_call("profile-a", "gpt-5.3-codex")),
+        )
+        .unwrap();
+    service.reload_connections().await.unwrap();
+
+    let adopted = secondary.capture_initial().await.unwrap().unwrap();
+    assert_eq!(adopted.identity.profile, "profile-a");
+    assert_eq!(adopted.identity.model, "gpt-5.3-codex");
+    assert!(!secondary.namespace.snapshot().union_at(ROLE).is_empty());
+
+    // An unconfigured secondary session can also go straight to explicit model selection
+    // after first login without a prior ordinary turn.
+    let direct_selected = secondary_direct
+        .capture(Some("profile-b::gpt-5.2"))
+        .await
+        .unwrap();
+    assert_eq!(direct_selected.identity.profile, "profile-b");
+    assert_eq!(direct_selected.identity.model, "gpt-5.2");
+
+    // Once the secondary session selects a local model, future reloads preserve it without
+    // modifying the global default role.
+    let mut selected = secondary.capture(Some("profile-b::gpt-5.2")).await.unwrap();
+    secondary.persist_selection(&mut selected).await;
+    service.reload_connections().await.unwrap();
+    let after_reload = secondary.capture_initial().await.unwrap().unwrap();
+    assert_eq!(after_reload.identity.profile, "profile-b");
+    assert_eq!(after_reload.identity.model, "gpt-5.2");
+    assert_eq!(
+        bindings.read_roles().unwrap().default.unwrap().target,
+        "accounts/profile-a/call/gpt-5.3-codex"
     );
 }

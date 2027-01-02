@@ -72,6 +72,11 @@ impl RoleMounts {
             .map(|(_, target, effort, _)| (target.as_str(), *effort))
     }
 
+    /// Stop syncing this Process's role binds on future global reloads once it makes a local switch.
+    pub(crate) fn detach_from_root_reload(&mut self) {
+        self.root_owned = false;
+    }
+
     pub(crate) fn rebind_default(
         &mut self,
         namespace: &LiveNamespace,

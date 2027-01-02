@@ -57,7 +57,7 @@ impl ProcessConnection {
         let Some(roles) = &self.role_mounts else {
             return Ok(());
         };
-        if !self.persist_profile_switch {
+        if !self.allow_profile_switch && self.profile != "default" {
             return Ok(());
         }
         {
@@ -128,6 +128,14 @@ impl ProcessConnection {
                 }],
             )
         };
+        if pool.is_none()
+            && let Some(candidate) = candidates.first()
+            && !registry
+                .llmfs
+                .supports_account_generation(&candidate.account, &candidate.model)
+        {
+            self.reproject_authorized_account_model(registry, &candidate.account, &candidate.model);
+        }
         let primary = candidates.first().map(|candidate| candidate.model.as_str());
         let Some(candidate) = candidates.iter().find(|candidate| {
             registry
@@ -467,6 +475,72 @@ impl ProcessConnection {
         };
         let mut admitted_roles = role_mounts.lock().unwrap_or_else(|e| e.into_inner());
         admitted_roles.rebind_default(&self.namespace, llmfs, &target);
+        if !self.persist_profile_switch {
+            admitted_roles.detach_from_root_reload();
+        }
+    }
+
+    fn reproject_authorized_account_model(
+        &self,
+        registry: &CallableRegistry,
+        profile_id: &str,
+        model: &str,
+    ) {
+        let raw_connections = self.service.metadata();
+        let Some(original) = raw_connections.profiles.get(profile_id) else {
+            return;
+        };
+        if !original.provider.supports_generation()
+            || registry.published_profiles.get(profile_id) != Some(original)
+        {
+            return;
+        }
+        let packages = self.service.package_service();
+        if provider_packages::validate_provider_package_for_profile(packages.as_deref(), original)
+            .is_err()
+        {
+            return;
+        }
+        let hydrated = provider_packages::hydrate_connections_with_package_defaults(
+            packages.as_deref(),
+            &raw_connections,
+            profile_id,
+        );
+        let published_catalog = registry
+            .published_catalogs
+            .get(profile_id)
+            .and_then(|slot| slot.published());
+        let routed = super::model_driver::connections_for_model_driver(
+            &hydrated,
+            profile_id,
+            model,
+            published_catalog.as_ref(),
+        );
+        let mut config = registry.base_config.clone();
+        if routed
+            .apply_profile_metadata_to_config(Some(profile_id), &mut config)
+            .is_err()
+        {
+            return;
+        }
+        let published =
+            catalog::with_catalog_fallback(config.llm_provider, published_catalog.as_ref());
+        if catalog::apply_published_catalog_to_config(&mut config, published).is_err() {
+            return;
+        }
+        let current_default_model = original.settings.get("model").map(String::as_str);
+        if current_default_model != Some(model)
+            && !catalog::is_model_authorized(&config, model, published)
+        {
+            return;
+        }
+        project::project_models(
+            registry,
+            &hydrated,
+            profile_id,
+            [model],
+            published_catalog.as_ref(),
+        );
     }
 }
 
