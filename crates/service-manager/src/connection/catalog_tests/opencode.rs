@@ -70,6 +70,7 @@ fn authority(service: &Arc<ConnectionService>, profile: &str) -> ProcessConnecti
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: Mutex::new(None),
     }
 }

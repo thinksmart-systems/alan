@@ -621,6 +621,10 @@ impl AgentRuntimeService {
             .connection
             .role_generation_enabled(&launch.template.llm_connection)
             .await;
+        let allow_profile_switch = launch.template.allow_profile_switch
+            && !launch.external_trigger
+            && launch.request.is_none()
+            && launch.parent_for_host_mounts.is_none();
         let mut environment = alan_agent_engine::runtime::NamespaceRuntimeEnvironment::new(
             root.clone(),
             format!("/agent/{}", pid.as_u64()),
@@ -670,8 +674,8 @@ impl AgentRuntimeService {
                 evaluator: evaluator.clone(),
                 guardian_profile: effective_core.guardian_profile,
                 smart_evaluator_profile: effective_core.smart_evaluator_profile,
-                allow_profile_switch: launch.is_primary_root
-                    && launch.template.allow_profile_switch,
+                allow_profile_switch,
+                persist_profile_switch: launch.is_primary_root && allow_profile_switch,
                 selected_profile: std::sync::Mutex::new(None),
             },
         ))

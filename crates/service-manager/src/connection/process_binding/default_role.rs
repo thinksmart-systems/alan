@@ -128,6 +128,14 @@ impl ProcessConnection {
                 }],
             )
         };
+        if pool.is_none()
+            && let Some(candidate) = candidates.first()
+            && !registry
+                .llmfs
+                .supports_account_generation(&candidate.account, &candidate.model)
+        {
+            self.reproject_authorized_account_model(registry, &candidate.account, &candidate.model);
+        }
         let primary = candidates.first().map(|candidate| candidate.model.as_str());
         let Some(candidate) = candidates.iter().find(|candidate| {
             registry
@@ -422,24 +430,27 @@ impl ProcessConnection {
     }
 
     pub(super) async fn persist_role_selection(&self, captured: &mut CapturedCallable) {
-        let existing_effort = self
-            .service
-            .role_bindings()
-            .default
-            .and_then(|role| role.reasoning_effort)
-            .or_else(|| {
-                self.role_mounts.as_ref().and_then(|roles| {
-                    roles
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .default_role()
-                        .and_then(|(_, effort)| effort)
-                })
-            });
+        let existing_effort = if self.persist_profile_switch {
+            self.service
+                .role_bindings()
+                .default
+                .and_then(|role| role.reasoning_effort)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.role_mounts.as_ref().and_then(|roles| {
+                roles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .default_role()
+                    .and_then(|(_, effort)| effort)
+            })
+        });
         let target = if captured.identity.provider == "pool" {
             let target = store::RoleTarget::pool_target(&captured.identity.profile)
                 .with_reasoning_effort(existing_effort);
-            if self.allow_profile_switch {
+            if self.persist_profile_switch {
                 self.service.persist_root_default_role(&target);
             }
             target
@@ -448,7 +459,7 @@ impl ProcessConnection {
             let model = captured.identity.model.clone();
             let target = store::RoleTarget::account_call(&profile, &model)
                 .with_reasoning_effort(existing_effort);
-            if self.allow_profile_switch {
+            if self.persist_profile_switch {
                 let mut persisted = captured.clone();
                 self.service
                     .persist_root_model_selection(&profile, &model, &mut persisted)
@@ -464,6 +475,72 @@ impl ProcessConnection {
         };
         let mut admitted_roles = role_mounts.lock().unwrap_or_else(|e| e.into_inner());
         admitted_roles.rebind_default(&self.namespace, llmfs, &target);
+        if !self.persist_profile_switch {
+            admitted_roles.detach_from_root_reload();
+        }
+    }
+
+    fn reproject_authorized_account_model(
+        &self,
+        registry: &CallableRegistry,
+        profile_id: &str,
+        model: &str,
+    ) {
+        let raw_connections = self.service.metadata();
+        let Some(original) = raw_connections.profiles.get(profile_id) else {
+            return;
+        };
+        if !original.provider.supports_generation()
+            || registry.published_profiles.get(profile_id) != Some(original)
+        {
+            return;
+        }
+        let packages = self.service.package_service();
+        if provider_packages::validate_provider_package_for_profile(packages.as_deref(), original)
+            .is_err()
+        {
+            return;
+        }
+        let hydrated = provider_packages::hydrate_connections_with_package_defaults(
+            packages.as_deref(),
+            &raw_connections,
+            profile_id,
+        );
+        let published_catalog = registry
+            .published_catalogs
+            .get(profile_id)
+            .and_then(|slot| slot.published());
+        let routed = super::model_driver::connections_for_model_driver(
+            &hydrated,
+            profile_id,
+            model,
+            published_catalog.as_ref(),
+        );
+        let mut config = registry.base_config.clone();
+        if routed
+            .apply_profile_metadata_to_config(Some(profile_id), &mut config)
+            .is_err()
+        {
+            return;
+        }
+        let published =
+            catalog::with_catalog_fallback(config.llm_provider, published_catalog.as_ref());
+        if catalog::apply_published_catalog_to_config(&mut config, published).is_err() {
+            return;
+        }
+        let current_default_model = original.settings.get("model").map(String::as_str);
+        if current_default_model != Some(model)
+            && !catalog::is_model_authorized(&config, model, published)
+        {
+            return;
+        }
+        project::project_models(
+            registry,
+            &hydrated,
+            profile_id,
+            [model],
+            published_catalog.as_ref(),
+        );
     }
 }
 
@@ -736,6 +813,7 @@ mod tests {
             guardian_profile: None,
             smart_evaluator_profile: None,
             allow_profile_switch: true,
+            persist_profile_switch: true,
             selected_profile: std::sync::Mutex::new(None),
         };
 

@@ -158,6 +158,14 @@ impl RootAgentTemplate {
             }
             process.memory_store_bound |= self.process.memory_store_bound;
             process.recovery_rollout_path = None;
+            if process
+                .agent_config
+                .core_config
+                .connection_profile
+                .is_some()
+            {
+                template.allow_profile_switch = false;
+            }
             template.process = process;
         } else {
             template.process.recovery_rollout_path = None;
@@ -186,6 +194,10 @@ impl RootAgentTemplate {
         }
         if let Some(connection) = &options.llm_connection {
             template.llm_connection = connection.clone();
+            template.allow_profile_switch = false;
+        }
+        if options.external_trigger {
+            template.allow_profile_switch = false;
         }
 
         Ok(template)
@@ -209,6 +221,12 @@ impl AgentRuntimeService {
         self.ensure_history_service_bound().await;
         let mut template = template.clone();
         template.task_budget_binding = Default::default();
+        if options.external_trigger
+            || options.llm_connection.is_some()
+            || parent_for_host_mounts.is_some()
+        {
+            template.allow_profile_switch = false;
+        }
         for bridge in template.launch_context.mcp_mounts.values_mut() {
             bridge.discovery_only();
         }

@@ -296,6 +296,7 @@ async fn bundled_anthropic_provider_install_bind_invoke_and_uninstall_revokes_av
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let captured = authority.capture_initial().await.unwrap().unwrap();
