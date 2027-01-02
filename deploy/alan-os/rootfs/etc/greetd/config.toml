@@ -1,10 +1,10 @@
 # AlanOS greetd display manager configuration (ADR-0076).
-# Exposes both AlanOS (niri) and AlanOS (alan-comp) via /usr/share/wayland-sessions.
-# Precedence in tuigreet: manual session menu selection > --remember-session > --cmd default.
+# Launches graphical alan-comp --greeter + alan-greeter over GREETD_SOCK when installed,
+# cleanly falling back to tuigreet over /usr/share/wayland-sessions if either binary is absent.
 
 [terminal]
 vt = 1
 
 [default_session]
-command = "tuigreet --time --remember --remember-session --asterisks --sessions /usr/share/wayland-sessions --cmd '/usr/libexec/alan-os/start-session.sh niri'"
+command = "/usr/libexec/alan-os/start-greeter.sh --default-compositor niri"
 user = "greeter"

@@ -1,6 +1,10 @@
 # AlanOS desktop SKU package overlay (SSOT for both fedora-bootc and Fedora Minimal / Asahi Minimal).
 # Installed in addition to `workstation.txt` for the `alan-os-desktop` SKU.
 
+# Flicker-free boot splash (#0c0e11 AlanOS Plymouth theme)
+plymouth
+plymouth-plugin-two-step
+
 # Display manager and pluggable Wayland compositors (Step 2: niri; Steps 3-4: alan-comp)
 greetd
 tuigreet

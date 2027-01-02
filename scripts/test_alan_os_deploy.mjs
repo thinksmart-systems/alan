@@ -18,7 +18,9 @@ const enrollScript = libexec('enroll-disk-and-creds.sh');
 const initWorkstationScript = libexec('init-workstation-config.sh');
 const waitSysfsScript = libexec('wait-for-sysfs-ready.sh');
 const withCredEnvScript = libexec('with-credential-env.sh');
+const startGreeterScript = libexec('start-greeter.sh');
 const startSessionScript = libexec('start-session.sh');
+const lockSessionScript = libexec('lock-session.sh');
 const profileCredScript = path.join(deployDir, 'rootfs', 'etc', 'profile.d', 'alan-os-credentials.sh');
 const containerfilePath = path.join(deployDir, 'Containerfile');
 
@@ -100,6 +102,9 @@ function assembleRoot({
   alanBin,
   guiBin,
   compBin,
+  greeterBin,
+  autoLoginUser,
+  confirmLuksSingleUser = false,
   expectOk = true,
 }) {
   fs.mkdirSync(root, { recursive: true });
@@ -111,6 +116,9 @@ function assembleRoot({
   if (alanBin) args.push('--local-alan-bin', alanBin);
   if (guiBin) args.push('--local-alan-gui-bin', guiBin);
   if (compBin) args.push('--local-alan-comp-bin', compBin);
+  if (greeterBin) args.push('--local-alan-greeter-bin', greeterBin);
+  if (autoLoginUser) args.push('--auto-login-user', autoLoginUser);
+  if (confirmLuksSingleUser) args.push('--confirm-luks-single-user');
   const res = runBash(assembleScript, args);
   if (expectOk) assert.equal(res.status, 0, `assemble failed (${sku}/${mode}):\n${res.stdout}\n${res.stderr}`);
   return res;
@@ -156,7 +164,9 @@ test('all AlanOS bash scripts pass bash -n and have executable permissions', () 
     initWorkstationScript,
     waitSysfsScript,
     withCredEnvScript,
+    startGreeterScript,
     startSessionScript,
+    lockSessionScript,
   ]) {
     assert.notEqual(fs.statSync(script).mode & 0o111, 0, `${script} must be executable`);
     const content = fs.readFileSync(script, 'utf8');
@@ -180,6 +190,7 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
     assert.ok(wsPkgs.includes(pkg), `workstation.txt missing required package: ${pkg}`);
   }
   for (const pkg of [
+    'plymouth', 'plymouth-plugin-two-step',
     'greetd', 'tuigreet', 'niri', 'libseat', 'libinput', 'libdrm',
     'mesa-libgbm', 'mesa-libEGL', 'pixman', 'gtk4', 'wl-clipboard',
   ]) {
@@ -199,6 +210,7 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
     /assemble-alan-os\.sh[\s\S]*--sku workstation[\s\S]*--mode image/,
     /assemble-alan-os\.sh[\s\S]*--sku desktop[\s\S]*--mode image[\s\S]*--compositor/,
     /--local-alan-comp-bin \/run\/alan-os-src\/bin\/alan-comp/,
+    /--local-alan-greeter-bin \/run\/alan-os-src\/bin\/alan-greeter/,
     /test ! -e \/var\/lib\/alan\/credentials\/secrets\.key/,
     /bootc container lint/,
   ]);
@@ -258,12 +270,39 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   ]);
   assertNoMatches(guiService, [/^Wants=.*alan-sys-compositor\.service/m, /ALAN_OS_WORKSTATION_DEFAULTS/]);
 
-  // Dual-session greetd, wayland-sessions, alan-comp.toml, and niri config
-  assertMatches(readText('rootfs/etc/greetd/config.toml'), [
-    /--sessions \/usr\/share\/wayland-sessions/,
-    /--remember-session/,
-    /--cmd '\/usr\/libexec\/alan-os\/start-session\.sh niri'/,
+  // Flicker-free Plymouth splash, greetd handover drop-in, lock unit, wayland-sessions, alan-comp.toml, and niri config
+  assertMatches(readText('rootfs/usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml'), [
+    /^kargs\s*=\s*\["quiet",\s*"splash",\s*"vt\.global_cursor_default=0"\]$/m,
   ]);
+  assertMatches(readText('rootfs/etc/plymouth/plymouthd.conf'), [
+    /^Theme=alan-os$/m,
+    /^ShowDelay=0$/m,
+    /^DeviceTimeout=8$/m,
+  ]);
+  assertMatches(readText('rootfs/usr/share/plymouth/themes/alan-os/alan-os.plymouth'), [
+    /^ModuleName=two-step$/m,
+    /^BackgroundStartColor=0x0c0e11$/m,
+    /^BackgroundEndColor=0x0c0e11$/m,
+  ]);
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  for (const asset of ['watermark.png', 'throbber-0001.png', 'entry.png', 'bullet.png', 'lock.png']) {
+    const buf = fs.readFileSync(path.join(deployDir, 'rootfs/usr/share/plymouth/themes/alan-os', asset));
+    assert.deepEqual(buf.subarray(0, 8), pngSig, `${asset} must be a valid PNG`);
+    assert.ok(buf.length < 8192, `${asset} must remain minimal (<8 KiB)`);
+  }
+  assertMatches(readText('rootfs/usr/lib/systemd/system/greetd.service.d/10-alan-os-plymouth.conf'), [
+    /^Conflicts=plymouth-quit\.service$/m,
+    /^After=plymouth-quit-wait\.service$/m,
+    /^ExecStartPre=-\/usr\/bin\/plymouth deactivate$/m,
+  ]);
+  assertMatches(readText('rootfs/usr/lib/systemd/user/alan-lock.service'), [
+    /^ExecStart=\/usr\/libexec\/alan-os\/lock-session\.sh$/m,
+  ]);
+  assertMatches(readText('rootfs/etc/greetd/config.toml'), [
+    /^command = "\/usr\/libexec\/alan-os\/start-greeter\.sh --default-compositor niri"$/m,
+    /^user = "greeter"$/m,
+  ]);
+  assertNoMatches(readText('rootfs/etc/greetd/config.toml'), [/^\[initial_session\]/m]);
   assertMatches(readText('rootfs/usr/share/wayland-sessions/alan-os-niri.desktop'), [
     /^Name=AlanOS \(niri\)$/m,
     /^Exec=\/usr\/libexec\/alan-os\/start-session\.sh niri$/m,
@@ -352,7 +391,13 @@ echo alan
   ];
   const desktopFiles = [
     'usr/bin/alan-gui', 'etc/greetd/config.toml', 'etc/alan-os/niri/config.kdl',
-    'etc/alan-os/alan-comp.toml', 'usr/libexec/alan-os/start-session.sh',
+    'etc/alan-os/alan-comp.toml', 'usr/libexec/alan-os/start-greeter.sh',
+    'usr/libexec/alan-os/start-session.sh', 'usr/libexec/alan-os/lock-session.sh',
+    'usr/lib/systemd/user/alan-lock.service',
+    'usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml', 'etc/plymouth/plymouthd.conf',
+    'usr/share/plymouth/themes/alan-os/alan-os.plymouth',
+    'usr/share/plymouth/themes/alan-os/watermark.png',
+    'usr/lib/systemd/system/greetd.service.d/10-alan-os-plymouth.conf',
     'usr/share/wayland-sessions/alan-os-niri.desktop', 'usr/share/wayland-sessions/alan-os-comp.desktop',
   ];
 
@@ -378,6 +423,7 @@ echo alan
       if (sku === 'workstation') {
         assert.equal(fs.lstatSync(path.join(stageRoot, 'etc/systemd/system/multi-user.target.wants/alan-workstation.service')).isSymbolicLink(), true);
         assert.equal(fs.existsSync(path.join(stageRoot, 'etc/greetd/config.toml')), false);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml')), false);
         assert.equal(fs.existsSync(path.join(stageRoot, 'usr/bin/alan-gui')), false);
       } else {
         for (const rel of desktopFiles) assert.equal(fs.existsSync(path.join(stageRoot, rel)), true, `missing ${rel}`);
@@ -1148,7 +1194,7 @@ process.exit(0);
   assert.equal(fs.existsSync(path.join(compRoot, 'usr/local/bin/alan-comp')), false);
   assert.equal(fs.existsSync(path.join(legacyWantsDir, 'alan-sys-compositor.service')), false);
   assert.match(fs.readFileSync(path.join(compRoot, 'etc/alan-os/assembly.env'), 'utf8'), /^ALAN_OS_DEFAULT_COMPOSITOR=alan-comp$/m);
-  assert.match(fs.readFileSync(path.join(compRoot, 'etc/greetd/config.toml'), 'utf8'), /--cmd '\/usr\/libexec\/alan-os\/start-session\.sh alan-comp'/);
+  assert.match(fs.readFileSync(path.join(compRoot, 'etc/greetd/config.toml'), 'utf8'), /^command = "\/usr\/libexec\/alan-os\/start-greeter\.sh --default-compositor alan-comp"$/m);
   assert.match(fs.readFileSync(path.join(compRoot, 'usr/lib/systemd/user-preset/80-alan-os.preset'), 'utf8'), /^disable alan-sys-compositor\.service$/m);
 
   verifyHostJson(['--image-check', '--expect-sku', 'desktop', '--root', compRoot], { expectOk: true });
@@ -1203,11 +1249,17 @@ process.exit(0);
   assertMatches(dryComp.stdout, [
     /systemctl --user stop alan-sys-compositor\.service/,
     /unset-environment NIRI_SOCKET WAYLAND_DISPLAY/,
-    /--privileged-shell --config \/etc\/alan-os\/alan-comp\.toml/,
+    /--privileged-shell --plymouth-handover --config \/etc\/alan-os\/alan-comp\.toml/,
     /import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND ALAN_SYSFS_DIR/,
     /dbus-update-activation-environment --systemd WAYLAND_DISPLAY/,
     /systemctl --user start --no-block alan-sys-host\.service alan-host\.service alan-gui\.service/,
   ]);
+
+  const dryCompFlag = runBash(startSessionScript, ['--dry-run', '--alan-comp-bin', fakeComp, '--compositor', 'alan-comp']);
+  assert.equal(dryCompFlag.status, 0, dryCompFlag.stdout + dryCompFlag.stderr);
+  assert.match(dryCompFlag.stdout, /--privileged-shell --plymouth-handover --config \/etc\/alan-os\/alan-comp\.toml/);
+  const dupComp = runBash(startSessionScript, ['--dry-run', '--compositor', 'niri', 'alan-comp']);
+  assert.notEqual(dupComp.status, 0);
 
   // 3c. Live niri session wraps with credential env and passes /etc/alan-os/niri/config.kdl
   const niriConfig = path.join(deployDir, 'rootfs/etc/alan-os/niri/config.kdl');
@@ -1273,7 +1325,7 @@ exit 0
   assert.equal(modeOf(expectedSysfs), 0o700);
   assert.equal(
     liveComp.stdout.trim(),
-    `COMP_ARGS=--privileged-shell --config ${compConfig}|DESK=AlanOS:alan-comp|TYPE=wayland|WD=|NIRI=|SYSFS=${expectedSysfs}|CRED=systemd-creds`,
+    `COMP_ARGS=--privileged-shell --plymouth-handover --config ${compConfig}|DESK=AlanOS:alan-comp|TYPE=wayland|WD=|NIRI=|SYSFS=${expectedSysfs}|CRED=systemd-creds`,
   );
   const expectedEnvSuffix = `WD=wayland-1|DESK=AlanOS:alan-comp|TYPE=wayland|GDK=wayland|SYSFS=${expectedSysfs}|NIRI=`;
   const sysctlLines = fs.readFileSync(systemctlLog, 'utf8').trim().split(/\r?\n/);
@@ -1327,4 +1379,232 @@ exit 0
   );
   assert.notEqual(symRuntimeRes.status, 0);
   assert.match(symRuntimeRes.stderr, /symlinked runtime directory/);
+});
+
+test('start-greeter.sh, lock-session.sh, --local-alan-greeter-bin, and host-only --auto-login-user enforce fail-closed contracts', async (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-boot-greeter-');
+  const binDir = path.join(tmp, 'bins');
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const fakeComp = makeFakeBin(binDir, 'alan-comp', '#!/usr/bin/env bash\nprintf "COMP:%s\\n" "$*"\n');
+  const fakeGreeter = makeFakeBin(binDir, 'alan-greeter', '#!/usr/bin/env bash\nprintf "GREETER:%s\\n" "$*"\n');
+  const fakeTuigreet = makeFakeBin(binDir, 'tuigreet', '#!/usr/bin/env bash\nprintf "TUIGREET:%s\\n" "$*"\n');
+  const absentComp = path.join(tmp, 'absent-alan-comp');
+  const absentGreeter = path.join(tmp, 'absent-alan-greeter');
+
+  // 1. start-greeter.sh launches graphical alan-comp --greeter --plymouth-handover -- alan-greeter when both exist
+  const dryGraphical = runBash(startGreeterScript, [
+    '--dry-run', '--default-compositor', 'alan-comp',
+    '--alan-comp-bin', fakeComp, '--alan-greeter-bin', fakeGreeter, '--tuigreet-bin', fakeTuigreet,
+  ]);
+  assert.equal(dryGraphical.status, 0, dryGraphical.stdout + dryGraphical.stderr);
+  assertMatches(dryGraphical.stdout, [
+    /greeter=alan-greeter exec:/,
+    /--greeter --plymouth-handover --/,
+    /--mode greeter --default-compositor alan-comp --session-launcher \/usr\/libexec\/alan-os\/start-session\.sh/,
+  ]);
+
+  const liveGraphical = runBash(startGreeterScript, [
+    '--default-compositor', 'niri',
+    '--alan-comp-bin', fakeComp, '--alan-greeter-bin', fakeGreeter, '--tuigreet-bin', fakeTuigreet,
+  ]);
+  assert.equal(liveGraphical.status, 0, liveGraphical.stdout + liveGraphical.stderr);
+  assert.equal(
+    liveGraphical.stdout.trim(),
+    `COMP:--greeter --plymouth-handover -- ${fakeGreeter} --mode greeter --default-compositor niri --session-launcher /usr/libexec/alan-os/start-session.sh`,
+  );
+
+  // 2. Fallback to tuigreet ONLY when alan-comp or alan-greeter is absent
+  const fallbackNoGreeter = runBash(startGreeterScript, [
+    '--default-compositor', 'alan-comp',
+    '--alan-comp-bin', fakeComp, '--alan-greeter-bin', absentGreeter, '--tuigreet-bin', fakeTuigreet,
+  ]);
+  assert.equal(fallbackNoGreeter.status, 0, fallbackNoGreeter.stdout + fallbackNoGreeter.stderr);
+  assert.match(
+    fallbackNoGreeter.stdout.trim(),
+    /^TUIGREET:--time --remember --remember-session --asterisks --sessions \/usr\/share\/wayland-sessions --cmd \/usr\/libexec\/alan-os\/start-session\.sh alan-comp$/,
+  );
+
+  const fallbackNoComp = runBash(startGreeterScript, [
+    '--default-compositor', 'alan-comp',
+    '--alan-comp-bin', absentComp, '--alan-greeter-bin', fakeGreeter, '--tuigreet-bin', fakeTuigreet,
+  ]);
+  assert.equal(fallbackNoComp.status, 0, fallbackNoComp.stdout + fallbackNoComp.stderr);
+  assert.match(
+    fallbackNoComp.stdout.trim(),
+    /^TUIGREET:.*--cmd \/usr\/libexec\/alan-os\/start-session\.sh niri$/,
+  );
+
+  // 3. Symlinked alan-greeter or missing tuigreet fails closed (never silently downgrades on symlink)
+  const symGreeter = path.join(tmp, 'sym-greeter');
+  fs.symlinkSync(fakeGreeter, symGreeter);
+  const symGreeterRes = runBash(startGreeterScript, [
+    '--alan-comp-bin', fakeComp, '--alan-greeter-bin', symGreeter, '--tuigreet-bin', fakeTuigreet,
+  ]);
+  assert.notEqual(symGreeterRes.status, 0);
+  assert.match(symGreeterRes.stderr, /non-symlink regular file/);
+
+  const noTuigreet = runBash(startGreeterScript, [
+    '--alan-comp-bin', absentComp, '--alan-greeter-bin', absentGreeter, '--tuigreet-bin', path.join(tmp, 'missing-tuigreet'),
+  ]);
+  assert.notEqual(noTuigreet.status, 0);
+  assert.match(noTuigreet.stderr, /tuigreet fallback binary is not installed/);
+
+  // 4. lock-session.sh dry-run, missing/symlink fail-closed, and single-instance flock concurrency guard
+  const lockRuntime = path.join(tmp, 'lock-runtime');
+  fs.mkdirSync(lockRuntime, { mode: 0o700 });
+  const dryLock = runBash(
+    lockSessionScript,
+    ['--dry-run', '--alan-greeter-bin', fakeGreeter],
+    { XDG_RUNTIME_DIR: lockRuntime },
+  );
+  assert.equal(dryLock.status, 0, dryLock.stdout + dryLock.stderr);
+  assertMatches(dryLock.stdout, [/lock-session flock=.*\/alan\/lock\.flock/, /--mode lock/]);
+
+  const missingLockGreeter = runBash(lockSessionScript, ['--alan-greeter-bin', absentGreeter], { XDG_RUNTIME_DIR: lockRuntime });
+  assert.notEqual(missingLockGreeter.status, 0);
+  assert.match(missingLockGreeter.stderr, /alan-greeter binary is not installed/);
+
+  const symLockFile = path.join(tmp, 'sym-lock.flock');
+  fs.symlinkSync(path.join(tmp, 'target.flock'), symLockFile);
+  const symLockRes = runBash(lockSessionScript, ['--dry-run', '--alan-greeter-bin', fakeGreeter, '--lock-file', symLockFile]);
+  assert.notEqual(symLockRes.status, 0);
+  assert.match(symLockRes.stderr, /symlinked lock file/);
+
+  // Single-instance flock test (uses native flock if present, else a deterministic test stub)
+  const lockLog = path.join(tmp, 'lock-invocations.log');
+  const lockGate = path.join(tmp, 'lock-release.gate');
+  const slowGreeter = makeFakeBin(
+    binDir,
+    'slow-alan-greeter',
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf 'RUN:%s\\n' "$*" >>${JSON.stringify(lockLog)}
+deadline=$((SECONDS + 5))
+while [[ ! -f ${JSON.stringify(lockGate)} && SECONDS -lt deadline ]]; do
+  sleep 0.05
+done
+`,
+  );
+  const nativeFlock = spawnSync('sh', ['-c', 'command -v flock'], { encoding: 'utf8' }).stdout.trim();
+  const busySentinel = path.join(tmp, 'flock-busy.marker');
+  const flockBin = nativeFlock || makeFakeBin(
+    binDir,
+    'mock-flock',
+    `#!/usr/bin/env bash
+set -euo pipefail
+if mkdir ${JSON.stringify(busySentinel)} 2>/dev/null; then
+  exit 0
+fi
+exit 1
+`,
+  );
+  const lockFile = path.join(lockRuntime, 'alan/lock.flock');
+  const firstLock = spawn('bash', [lockSessionScript, '--alan-greeter-bin', slowGreeter, '--lock-file', lockFile, '--flock-bin', flockBin], {
+    cwd: repoRoot, encoding: 'utf8',
+  });
+  const waitStart = Date.now();
+  while (!fs.existsSync(lockLog) && Date.now() - waitStart < 3000) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(fs.existsSync(lockLog), true, 'first lock-session must launch alan-greeter --mode lock');
+
+  const secondLock = runBash(lockSessionScript, ['--alan-greeter-bin', slowGreeter, '--lock-file', lockFile, '--flock-bin', flockBin]);
+  assert.equal(secondLock.status, 0, secondLock.stdout + secondLock.stderr);
+  assert.match(secondLock.stderr, /already active/);
+
+  fs.writeFileSync(lockGate, 'unlock\n');
+  assert.equal(await new Promise((resolve) => firstLock.on('close', (rc) => resolve(rc))), 0);
+  assert.deepEqual(fs.readFileSync(lockLog, 'utf8').trim().split(/\r?\n/), ['RUN:--mode lock']);
+
+  // 5. --local-alan-greeter-bin installs on desktop, ignored on workstation, symlink rejected
+  const greeterImg = path.join(tmp, 'desktop-with-greeter');
+  assembleRoot({ sku: 'desktop', mode: 'image', root: greeterImg, greeterBin: fakeGreeter });
+  assert.equal(modeOf(path.join(greeterImg, 'usr/bin/alan-greeter')), 0o755);
+
+  const wsGreeterImg = path.join(tmp, 'ws-ignores-greeter');
+  assembleRoot({ sku: 'workstation', mode: 'image', root: wsGreeterImg, greeterBin: fakeGreeter });
+  assert.equal(fs.existsSync(path.join(wsGreeterImg, 'usr/bin/alan-greeter')), false);
+
+  const symGreeterInstall = assembleRoot({ sku: 'desktop', mode: 'image', root: path.join(tmp, 'sym-greeter-img'), greeterBin: symGreeter, expectOk: false });
+  assert.notEqual(symGreeterInstall.status, 0);
+  assert.match(symGreeterInstall.stderr, /must not be a symlink/);
+
+  // 6. --auto-login-user + --confirm-luks-single-user fail-closed matrix
+  // 6a. Forbidden in --mode image
+  const imgAutologin = assembleRoot({
+    sku: 'desktop', mode: 'image', root: path.join(tmp, 'img-autologin'),
+    autoLoginUser: 'alice', confirmLuksSingleUser: true, expectOk: false,
+  });
+  assert.notEqual(imgAutologin.status, 0);
+  assert.match(imgAutologin.stderr, /forbidden in --mode image/);
+
+  // 6b. Forbidden on workstation SKU
+  const wsAutologin = assembleRoot({
+    sku: 'workstation', mode: 'host', tpm2: 'disabled', root: path.join(tmp, 'ws-autologin'),
+    autoLoginUser: 'alice', confirmLuksSingleUser: true, expectOk: false,
+  });
+  assert.notEqual(wsAutologin.status, 0);
+  assert.match(wsAutologin.stderr, /only supported for --sku desktop/);
+
+  // 6c. Forbidden without --confirm-luks-single-user
+  const noConfirm = assembleRoot({
+    sku: 'desktop', mode: 'host', tpm2: 'disabled', root: path.join(tmp, 'host-no-confirm'),
+    autoLoginUser: 'alice', confirmLuksSingleUser: false, expectOk: false,
+  });
+  assert.notEqual(noConfirm.status, 0);
+  assert.match(noConfirm.stderr, /--confirm-luks-single-user/);
+
+  // 6d. --confirm-luks-single-user alone fails closed
+  const confirmOnly = assembleRoot({
+    sku: 'desktop', mode: 'host', tpm2: 'disabled', root: path.join(tmp, 'host-confirm-only'),
+    confirmLuksSingleUser: true, expectOk: false,
+  });
+  assert.notEqual(confirmOnly.status, 0);
+  assert.match(confirmOnly.stderr, /requires --auto-login-user/);
+
+  // 6e. Invalid usernames, root, and greeter rejected fail-closed
+  for (const badUser of ['Alice', '-evil', 'bad user', 'root', 'greeter']) {
+    const res = assembleRoot({
+      sku: 'desktop', mode: 'host', tpm2: 'disabled', root: path.join(tmp, `bad-user-${badUser.replace(/[^a-z0-9]/gi, '_')}`),
+      autoLoginUser: badUser, confirmLuksSingleUser: true, dryRun: true, expectOk: false,
+    });
+    assert.notEqual(res.status, 0, `expected --auto-login-user ${badUser} to fail closed`);
+  }
+
+  // 6f. Nonexistent account in staged etc/passwd fails closed in live host assembly
+  const missingUserRoot = path.join(tmp, 'host-missing-user');
+  fs.mkdirSync(path.join(missingUserRoot, 'etc'), { recursive: true });
+  fs.writeFileSync(path.join(missingUserRoot, 'etc/passwd'), 'root:x:0:0:root:/root:/bin/bash\n');
+  const missingUserRes = assembleRoot({
+    sku: 'desktop', mode: 'host', tpm2: 'disabled', root: missingUserRoot,
+    autoLoginUser: 'alice', confirmLuksSingleUser: true, expectOk: false,
+  });
+  assert.notEqual(missingUserRes.status, 0);
+  assert.match(missingUserRes.stderr, /does not exist/);
+
+  // 6g. Valid host-only single-user LUKS2 autologin emits [initial_session] while preserving [default_session]
+  const validAutologinRoot = path.join(tmp, 'host-valid-autologin');
+  fs.mkdirSync(path.join(validAutologinRoot, 'etc'), { recursive: true });
+  fs.writeFileSync(path.join(validAutologinRoot, 'etc/passwd'), 'root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n');
+  assembleRoot({
+    sku: 'desktop', mode: 'host', tpm2: 'disabled', compositor: 'alan-comp', root: validAutologinRoot,
+    autoLoginUser: 'alice', confirmLuksSingleUser: true,
+  });
+  const greetdHostCfg = fs.readFileSync(path.join(validAutologinRoot, 'etc/greetd/config.toml'), 'utf8');
+  assertMatches(greetdHostCfg, [
+    /^\[default_session\]$/m,
+    /^command = "\/usr\/libexec\/alan-os\/start-greeter\.sh --default-compositor alan-comp"$/m,
+    /^user = "greeter"$/m,
+    /^\[initial_session\]$/m,
+    /^command = "\/usr\/libexec\/alan-os\/start-session\.sh alan-comp"$/m,
+    /^user = "alice"$/m,
+  ]);
+  assert.match(fs.readFileSync(path.join(validAutologinRoot, 'etc/alan-os/assembly.env'), 'utf8'), /^ALAN_OS_AUTO_LOGIN_USER=alice$/m);
+  verifyHostJson(['--expect-sku', 'desktop', '--allow-no-tpm2', '--root', validAutologinRoot], { expectOk: true });
+
+  // 6h. verify-host.sh --image-check fails closed if [initial_session] is illegally baked into an image root
+  fs.appendFileSync(path.join(greeterImg, 'etc/greetd/config.toml'), '\n[initial_session]\ncommand = "/usr/libexec/alan-os/start-session.sh niri"\nuser = "alice"\n');
+  const bakedAutologinFail = verifyHostJson(['--image-check', '--expect-sku', 'desktop', '--root', greeterImg], { expectOk: false });
+  assert.equal(bakedAutologinFail.checks.sku_units?.status, 'FAIL');
 });

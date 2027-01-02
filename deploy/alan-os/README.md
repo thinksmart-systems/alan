@@ -9,8 +9,9 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 | Path | Role |
 | --- | --- |
 | `packages/workstation.txt` | Shared base RPM manifest (Btrfs, LUKS2/TPM2, `libkrun` + `libkrunfw`, KVM, `podman`, `bubblewrap`, NetworkManager, UPower, PipeWire/WirePlumber) |
-| `packages/desktop.txt` | Desktop SKU overlay (`greetd`, `tuigreet`, `niri`, `alan-comp` runtime libs `libseat`/`libinput`/`libdrm`/`mesa-libgbm`/`mesa-libEGL`/`pixman`, `gtk4`, `wl-clipboard`, portals, `foot`) |
+| `packages/desktop.txt` | Desktop SKU overlay (`plymouth`, `plymouth-plugin-two-step`, `greetd`, `tuigreet`, `niri`, `alan-comp` runtime libs `libseat`/`libinput`/`libdrm`/`mesa-libgbm`/`mesa-libEGL`/`pixman`, `gtk4`, `wl-clipboard`, portals, `foot`) |
 | `rootfs/usr/lib/bootc/kargs.d/10-alan-os-security.toml` | Immutable `bootc` kernel-args drop-in ensuring Landlock LSM (`lsm=landlock,lockdown,yama,integrity,selinux,bpf`) stays active across updates |
+| `rootfs/usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml`, `etc/plymouth/plymouthd.conf`, `usr/share/plymouth/themes/alan-os/`, & `usr/lib/systemd/system/greetd.service.d/10-alan-os-plymouth.conf` | Flicker-free `#0c0e11` Plymouth boot splash (`quiet splash vt.global_cursor_default=0`), `two-step` dark theme, and `greetd` Plymouth handover drop-in (`plymouth deactivate` -> `alan-comp --plymouth-handover`) |
 | `rootfs/etc/alan-os/storage-layout.toml` & `bootc-image-builder.toml` | Declarative Btrfs (`compress=zstd:1,noatime`, `@`/`@home`/`@var-lib-alan` shared superblock for `FICLONE`) + LUKS2 (`--recovery-key` + TPM2 PCR 7) substrate & image-builder blueprint |
 | `rootfs/usr/lib/systemd/system/alan-os-enroll-creds.service` | First-boot oneshot unit running `enroll-disk-and-creds.sh` before `alan-workstation.service` / `display-manager.service` |
 | `rootfs/usr/lib/systemd/system/alan-workstation.service` | Headless remote `alan host serve` service (`0700` dirs, fail-closed `Requires=alan-os-enroll-creds.service` + `EnvironmentFile=/etc/alan-os/credential.env`) |
@@ -18,7 +19,7 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 | `rootfs/usr/lib/systemd/user/alan-sys-host.service` | System-host fault-domain FileServer (`alan __fileserver-sys-host --privileged-shell`) |
 | `rootfs/usr/lib/systemd/user/alan-host.service` | Independent canonical desktop `alan host serve` (supervises Workstreams separately from `alan-gui`; initializes `Host Store/workstation.toml`) |
 | `rootfs/usr/lib/systemd/user/alan-gui.service` | Isolated desktop shell (`Restart=on-failure`, waits for `/mnt/sys/*` sockets via `wait-for-sysfs-ready.sh`, attaches non-owning to `alan-host.service`) |
-| `rootfs/etc/greetd/config.toml`, `rootfs/etc/alan-os/niri/config.kdl`, `rootfs/etc/alan-os/alan-comp.toml`, `rootfs/usr/share/wayland-sessions/alan-os-{niri,comp}.desktop`, & `rootfs/usr/libexec/alan-os/start-session.sh` | Dual-session `greetd`/`tuigreet` configuration offering `AlanOS (niri)` and `AlanOS (alan-comp)` via `/usr/share/wayland-sessions` with shared credential propagation and zero socket clobbering |
+| `rootfs/etc/greetd/config.toml`, `rootfs/usr/libexec/alan-os/{start-greeter.sh,start-session.sh,lock-session.sh}`, `rootfs/usr/lib/systemd/user/alan-lock.service`, `rootfs/etc/alan-os/{niri/config.kdl,alan-comp.toml}`, & `rootfs/usr/share/wayland-sessions/alan-os-{niri,comp}.desktop` | Unified `#0c0e11` `alan-comp --greeter` + `alan-greeter` login (`GREETD_SOCK`, isolated `greeter` UID, clean `tuigreet` fallback when absent), `flock`-guarded `ext-session-lock-v1` locker (`alan-lock.service`), and dual-session compositor launcher (`AlanOS (alan-comp)` / `AlanOS (niri)`) with Plymouth handover and zero socket clobbering |
 | `rootfs/etc/alan-os/{workstation-defaults.toml,skel-workstation.toml}` | Reference `/mnt/workstation` policy + `/etc/skel/.local/share/Alan/Host Store/workstation.toml` structurally allowlisting `["Projects", "Documents", "Notes"]` (never `$HOME`) |
 | `rootfs/usr/lib/tmpfiles.d/alan-os.conf` & `sysusers.d/alan-os.conf` | `0700` Host state directories and non-root `alan` system account (`m alan kvm` for `/dev/kvm`) |
 | `rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh` | Fail-closed LUKS2 + TPM2 (`HardwareSealed`) vs No-TPM2 (`SessionEnvelope`) enrollment helper (supports optional `--unlock-key-file` for non-interactive provisioning) |
@@ -35,7 +36,7 @@ capability packages and `.nshpkg` Live Apps.
 
 ## 1. Dual-SKU `fedora-bootc` Build, Switch & Rollback
 
-Place prebuilt Linux `alan` (and `alan-gui` / `alan-comp` for desktop) binaries
+Place prebuilt Linux `alan` (and `alan-gui` / `alan-comp` / `alan-greeter` for desktop) binaries
 under `deploy/alan-os/bin/` (ignored by git) if bundling binaries into the
 image, then build either target from the `deploy/alan-os` build context:
 
@@ -54,26 +55,52 @@ podman build -f deploy/alan-os/Containerfile \
   deploy/alan-os
 ```
 
-### Dual-Session Compositor Switching (`niri` & `alan-comp`)
+### Flicker-Free Boot, Unified Greeter (`alan-greeter`), Lock Screen & Dual-Session Switching
 
-`alan-os-desktop` ships both `/usr/share/wayland-sessions/alan-os-niri.desktop`
-(`AlanOS (niri)`) and `/usr/share/wayland-sessions/alan-os-comp.desktop`
-(`AlanOS (alan-comp)`), both launching via `/usr/libexec/alan-os/start-session.sh`:
+`alan-os-desktop` unifies the boot -> greeter -> desktop -> lock-screen visual
+surface on `#0c0e11` while keeping both `AlanOS (alan-comp)` and `AlanOS (niri)`
+available:
 
-- **Build / host default (`--compositor niri|alan-comp`)**: `assemble-alan-os.sh`
-  sets `ALAN_OS_DEFAULT_COMPOSITOR` in `/etc/alan-os/assembly.env` and renders
-  `tuigreet --sessions /usr/share/wayland-sessions --remember-session --cmd '/usr/libexec/alan-os/start-session.sh <default>'`.
-  In `tuigreet`, precedence is: manual `F2`/`F3` session menu selection >
-  `--remember-session` (last chosen session) > `--cmd` initial default (so
-  fresh boots always honor `--compositor` regardless of alphabetical `.desktop`
-  filename sorting).
+- **Flicker-free Plymouth boot**: `20-alan-os-boot-splash.toml` sets
+  `quiet splash vt.global_cursor_default=0`, `plymouthd.conf` selects the
+  minimal `#0c0e11` `two-step` `alan-os` theme, and
+  `greetd.service.d/10-alan-os-plymouth.conf` (`Conflicts=plymouth-quit.service`,
+  `ExecStartPre=-/usr/bin/plymouth deactivate`) keeps the splash frame visible
+  until `alan-comp --plymouth-handover` presents its first DRM frame and calls
+  `plymouth quit --retain-splash`.
+- **Unified graphical greeter + `tuigreet` fallback**: `etc/greetd/config.toml`
+  runs `/usr/libexec/alan-os/start-greeter.sh --default-compositor <niri|alan-comp>`
+  under the unprivileged `greeter` user. When both `alan-comp` and `alan-greeter`
+  are installed (`/usr/bin` -> `/usr/local/bin`), it launches
+  `alan-comp --greeter --plymouth-handover -- alan-greeter --mode greeter --default-compositor <comp> --session-launcher /usr/libexec/alan-os/start-session.sh`
+  (with a discreet `alan-comp` / `niri` session toggle). If either binary is
+  absent, it cleanly falls back to `tuigreet --sessions /usr/share/wayland-sessions`.
+- **Wayland `ext-session-lock-v1` locker**: `/usr/libexec/alan-os/lock-session.sh`
+  (and `alan-lock.service`) guards single-instance execution via `flock` on
+  `$XDG_RUNTIME_DIR/alan/lock.flock` and runs `alan-greeter --mode lock`,
+  failing closed if `alan-greeter` is missing.
+- **Optional single-user No-TPM2 LUKS2 single-password unlock (host-only)**:
+  on a single-user No-TPM2 host where LUKS2 passphrase entry already unlocks
+  the machine at early boot, operators may explicitly opt in during host
+  assembly:
+  ```bash
+  sudo deploy/alan-os/assemble-alan-os.sh \
+    --sku desktop --mode host --tpm2 disabled \
+    --compositor alan-comp \
+    --auto-login-user <user> --confirm-luks-single-user
+  ```
+  This emits `[initial_session]` in `/etc/greetd/config.toml` targeting
+  `/usr/libexec/alan-os/start-session.sh <compositor>` while preserving
+  `[default_session]` (`start-greeter.sh`) for subsequent logouts.
+  `--auto-login-user` is strictly rejected in `--mode image`, without
+  `--confirm-luks-single-user`, or for nonexistent / `root` / `greeter` users.
 - **Zero socket clobbering across session switches**: `alan-sys-compositor.service`
   is gated on `ConditionEnvironment=NIRI_SOCKET` and is NOT globally enabled in
   `graphical-session.target.wants/` (nor pulled by `Wants=` from `alan-host.service`
   or `alan-gui.service`). On `AlanOS (alan-comp)` login, `start-session.sh alan-comp`
   stops any lingering `alan-sys-compositor.service`, unsets `NIRI_SOCKET` and
   `WAYLAND_DISPLAY` in `systemd --user`, ensures `0700` `$XDG_RUNTIME_DIR/alan/sys`,
-  and supervises `/usr/bin/alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
+  and supervises `/usr/bin/alan-comp --privileged-shell --plymouth-handover --config /etc/alan-os/alan-comp.toml`
   (falling back to `/usr/local/bin/alan-comp` for local dev builds, and failing
   closed with a clear message if `alan-comp` is not yet installed). Once
   `sys-win.sock`, `sys-security.sock`, and `alan-comp`'s Wayland socket bind,
@@ -85,9 +112,10 @@ podman build -f deploy/alan-os/Containerfile \
   returns `alan-comp`'s exact exit code. `alan-sys-host.service`,
   `alan-host.service`, and `alan-gui.service` remain 100% identical across both
   compositors.
-- **Bundling `alan-comp`**: pass `--local-alan-comp-bin /path/to/alan-comp` to
-  `assemble-alan-os.sh` (or place an executable binary at `deploy/alan-os/bin/alan-comp`
-  before `podman build`) to install immutable `/usr/bin/alan-comp`.
+- **Bundling `alan-comp` & `alan-greeter`**: pass `--local-alan-comp-bin` /
+  `--local-alan-greeter-bin` to `assemble-alan-os.sh` (or place executable
+  binaries at `deploy/alan-os/bin/{alan-comp,alan-greeter}` before
+  `podman build`) to install immutable `/usr/bin/{alan-comp,alan-greeter}`.
 
 > **Security invariant:** `--mode image` never bakes a static `secrets.key` into
 > container layers. On first boot, `alan-os-enroll-creds.service` runs

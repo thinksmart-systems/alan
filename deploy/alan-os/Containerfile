@@ -9,7 +9,7 @@
 #   podman build -f deploy/alan-os/Containerfile --target alan-os-workstation -t alan-os-workstation:latest deploy/alan-os
 #   podman build -f deploy/alan-os/Containerfile --target alan-os-desktop     -t alan-os-desktop:latest     deploy/alan-os
 #
-# Optional prebuilt binaries placed in `deploy/alan-os/bin/{alan,alan-gui,alan-comp}` are
+# Optional prebuilt binaries placed in `deploy/alan-os/bin/{alan,alan-gui,alan-comp,alan-greeter}` are
 # installed automatically when executable; static secrets.key files are NEVER baked.
 
 ARG FEDORA_BOOTC_IMAGE=quay.io/fedora/fedora-bootc:42
@@ -62,6 +62,9 @@ RUN --mount=type=bind,source=.,target=/run/alan-os-src \
       fi; \
       if [[ -f /run/alan-os-src/bin/alan-comp && ! -L /run/alan-os-src/bin/alan-comp && -x /run/alan-os-src/bin/alan-comp ]]; then \
         extra_args+=(--local-alan-comp-bin /run/alan-os-src/bin/alan-comp); \
+      fi; \
+      if [[ -f /run/alan-os-src/bin/alan-greeter && ! -L /run/alan-os-src/bin/alan-greeter && -x /run/alan-os-src/bin/alan-greeter ]]; then \
+        extra_args+=(--local-alan-greeter-bin /run/alan-os-src/bin/alan-greeter); \
       fi; \
       /run/alan-os-src/assemble-alan-os.sh \
         --sku desktop \

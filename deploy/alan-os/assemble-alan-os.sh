@@ -16,6 +16,8 @@ set -euo pipefail
 #     [--local-alan-bin /path/to/alan] \
 #     [--local-alan-gui-bin /path/to/alan-gui] \
 #     [--local-alan-comp-bin /path/to/alan-comp] \
+#     [--local-alan-greeter-bin /path/to/alan-greeter] \
+#     [--auto-login-user <user> --confirm-luks-single-user] \
 #     [--dry-run]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,10 +33,13 @@ SKIP_PACKAGES=0
 LOCAL_ALAN_BIN=""
 LOCAL_ALAN_GUI_BIN=""
 LOCAL_ALAN_COMP_BIN=""
+LOCAL_ALAN_GREETER_BIN=""
+AUTO_LOGIN_USER=""
+CONFIRM_LUKS_SINGLE_USER=0
 DRY_RUN=0
 
 usage() {
-  sed -n '3,18p' "$0"
+  sed -n '3,20p' "$0"
 }
 
 die() {
@@ -131,6 +136,18 @@ while [[ $# -gt 0 ]]; do
       LOCAL_ALAN_COMP_BIN="${2:?missing value for --local-alan-comp-bin}"
       shift 2
       ;;
+    --local-alan-greeter-bin)
+      LOCAL_ALAN_GREETER_BIN="${2:?missing value for --local-alan-greeter-bin}"
+      shift 2
+      ;;
+    --auto-login-user)
+      AUTO_LOGIN_USER="${2:?missing value for --auto-login-user}"
+      shift 2
+      ;;
+    --confirm-luks-single-user)
+      CONFIRM_LUKS_SINGLE_USER=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -178,6 +195,46 @@ if [[ -n "$LOCAL_ALAN_GUI_BIN" ]]; then
 fi
 if [[ -n "$LOCAL_ALAN_COMP_BIN" ]]; then
   validate_local_bin "--local-alan-comp-bin" "$LOCAL_ALAN_COMP_BIN"
+fi
+if [[ -n "$LOCAL_ALAN_GREETER_BIN" ]]; then
+  validate_local_bin "--local-alan-greeter-bin" "$LOCAL_ALAN_GREETER_BIN"
+fi
+
+# Fail-closed validation for optional single-user No-TPM2 LUKS2 initial_session autologin.
+if [[ "$CONFIRM_LUKS_SINGLE_USER" -eq 1 && -z "$AUTO_LOGIN_USER" ]]; then
+  die "--confirm-luks-single-user requires --auto-login-user <user>"
+fi
+if [[ -n "$AUTO_LOGIN_USER" ]]; then
+  if [[ "$MODE" == "image" ]]; then
+    die "--auto-login-user is forbidden in --mode image; container images must never bake autologin"
+  fi
+  if [[ "$SKU" != "desktop" ]]; then
+    die "--auto-login-user is only supported for --sku desktop"
+  fi
+  if [[ "$CONFIRM_LUKS_SINGLE_USER" -ne 1 ]]; then
+    die "--auto-login-user requires explicit --confirm-luks-single-user acknowledgment (single-user LUKS2 passphrase unlock only)"
+  fi
+  if ! [[ "$AUTO_LOGIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    die "invalid --auto-login-user '${AUTO_LOGIN_USER}' (must match POSIX ^[a-z_][a-z0-9_-]{0,31}$)"
+  fi
+  case "$AUTO_LOGIN_USER" in
+    root|greeter)
+      die "refusing to enable --auto-login-user for privileged or greeter account '${AUTO_LOGIN_USER}'"
+      ;;
+  esac
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    if [[ -n "$ROOT_DIR" ]]; then
+      staged_passwd="${ROOT_DIR}/etc/passwd"
+      [[ -f "$staged_passwd" && ! -L "$staged_passwd" ]] \
+        || die "--auto-login-user '${AUTO_LOGIN_USER}' requires an existing account in ${staged_passwd}"
+      awk -F: -v u="$AUTO_LOGIN_USER" '$1 == u { found = 1 } END { exit(found ? 0 : 1) }' "$staged_passwd" \
+        || die "--auto-login-user '${AUTO_LOGIN_USER}' does not exist in ${staged_passwd}"
+    else
+      if ! id -u "$AUTO_LOGIN_USER" >/dev/null 2>&1; then
+        die "--auto-login-user '${AUTO_LOGIN_USER}' does not exist on this host"
+      fi
+    fi
+  fi
 fi
 
 # Detect architecture, host page size (16384 vs 4096), TPM2, and Apple Silicon Asahi stack.
@@ -307,25 +364,39 @@ enable alan-workstation.service
 EOF
   fi
 else
-  # Desktop SKU: install dual-session greetd + niri + alan-comp config/sessions +
-  # isolated user units + /etc/skel workstation config; disable headless workstation default.
+  # Desktop SKU: install flicker-free Plymouth boot splash + kargs + greetd handover drop-in,
+  # dual-session greetd + alan-greeter + niri + alan-comp config/sessions +
+  # isolated user units + lock screen + /etc/skel workstation config; disable headless default.
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml" "usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml"
+  install_file 0644 "${ROOTFS_DIR}/etc/plymouth/plymouthd.conf" "etc/plymouth/plymouthd.conf"
+  install_file 0644 "${ROOTFS_DIR}/usr/share/plymouth/themes/alan-os/alan-os.plymouth" "usr/share/plymouth/themes/alan-os/alan-os.plymouth"
+  for ply_asset in watermark.png throbber-0001.png entry.png bullet.png lock.png; do
+    install_file 0644 "${ROOTFS_DIR}/usr/share/plymouth/themes/alan-os/${ply_asset}" "usr/share/plymouth/themes/alan-os/${ply_asset}"
+  done
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/system/greetd.service.d/10-alan-os-plymouth.conf" "usr/lib/systemd/system/greetd.service.d/10-alan-os-plymouth.conf"
+
   install_file 0644 "${ROOTFS_DIR}/etc/alan-os/niri/config.kdl" "etc/alan-os/niri/config.kdl"
   install_file 0644 "${ROOTFS_DIR}/etc/alan-os/alan-comp.toml" "etc/alan-os/alan-comp.toml"
+  install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/start-greeter.sh" "usr/libexec/alan-os/start-greeter.sh"
   install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/start-session.sh" "usr/libexec/alan-os/start-session.sh"
+  install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/lock-session.sh" "usr/libexec/alan-os/lock-session.sh"
   install_file 0644 "${ROOTFS_DIR}/usr/share/wayland-sessions/alan-os-niri.desktop" "usr/share/wayland-sessions/alan-os-niri.desktop"
   install_file 0644 "${ROOTFS_DIR}/usr/share/wayland-sessions/alan-os-comp.desktop" "usr/share/wayland-sessions/alan-os-comp.desktop"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-compositor.service" "usr/lib/systemd/user/alan-sys-compositor.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-host.service" "usr/lib/systemd/user/alan-sys-host.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-host.service" "usr/lib/systemd/user/alan-host.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-gui.service" "usr/lib/systemd/user/alan-gui.service"
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-lock.service" "usr/lib/systemd/user/alan-lock.service"
 
-  # Render /etc/greetd/config.toml directly from SSOT rootfs template, pinning the initial
-  # default compositor via --cmd (tuigreet precedence: manual F2/F3 > --remember-session > --cmd).
+  # Render /etc/greetd/config.toml directly from SSOT rootfs template:
+  #   - [default_session] always launches start-greeter.sh as `greeter` with --default-compositor
+  #   - Optional host-only [initial_session] emitted strictly when --auto-login-user + --confirm-luks-single-user are set
   greetd_src="${ROOTFS_DIR}/etc/greetd/config.toml"
   greetd_dst="${ROOT_DIR}/etc/greetd/config.toml"
   [[ -f "$greetd_src" && ! -L "$greetd_src" ]] || die "missing greetd template: ${greetd_src}"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] install -m 0644 %s -> %s (default_compositor=%s)\n' "$greetd_src" "$greetd_dst" "$DEFAULT_COMPOSITOR"
+    printf '[dry-run] install -m 0644 %s -> %s (default_compositor=%s auto_login_user=%s)\n' \
+      "$greetd_src" "$greetd_dst" "$DEFAULT_COMPOSITOR" "${AUTO_LOGIN_USER:-none}"
   else
     greetd_dir="$(dirname "$greetd_dst")"
     [[ ! -L "$greetd_dir" ]] || die "refusing to write greetd config inside symlinked directory: ${greetd_dir}"
@@ -333,10 +404,22 @@ else
     install -d -m 0755 "$greetd_dir"
     tmp_greetd="$(mktemp "${greetd_dir}/.config.toml.XXXXXX")"
     trap 'rm -f "${tmp_greetd:-}"' EXIT
-    sed "s|start-session\.sh niri|start-session.sh ${DEFAULT_COMPOSITOR}|g" "$greetd_src" >"$tmp_greetd"
+    sed "s|--default-compositor niri|--default-compositor ${DEFAULT_COMPOSITOR}|g" "$greetd_src" >"$tmp_greetd"
+    if [[ -n "$AUTO_LOGIN_USER" ]]; then
+      cat >>"$tmp_greetd" <<EOF
+
+[initial_session]
+command = "/usr/libexec/alan-os/start-session.sh ${DEFAULT_COMPOSITOR}"
+user = "${AUTO_LOGIN_USER}"
+EOF
+    fi
     chmod 0644 "$tmp_greetd"
     mv "$tmp_greetd" "$greetd_dst"
     trap - EXIT
+  fi
+
+  if [[ "$DRY_RUN" -eq 0 && -z "$ROOT_DIR" ]] && command -v plymouth-set-default-theme >/dev/null 2>&1; then
+    plymouth-set-default-theme alan-os || true
   fi
 
   # Pre-populate /etc/skel so newly created desktop accounts allowlist ~/Projects, ~/Documents, ~/Notes.
@@ -419,6 +502,13 @@ if [[ -n "$LOCAL_ALAN_COMP_BIN" ]]; then
     install_file 0755 "$LOCAL_ALAN_COMP_BIN" "usr/bin/alan-comp"
   fi
 fi
+if [[ -n "$LOCAL_ALAN_GREETER_BIN" ]]; then
+  if [[ "$SKU" != "desktop" ]]; then
+    printf 'Note: ignoring --local-alan-greeter-bin for headless workstation SKU.\n'
+  else
+    install_file 0755 "$LOCAL_ALAN_GREETER_BIN" "usr/bin/alan-greeter"
+  fi
+fi
 
 # 5. Record non-secret assembly metadata.
 ASSEMBLY_ENV_BODY="$(cat <<EOF
@@ -429,6 +519,7 @@ ALAN_OS_ARCH=${ARCH}
 ALAN_OS_PAGESIZE=${PAGESIZE}
 ALAN_OS_TPM2_POLICY=${TPM2_MODE}
 ALAN_OS_DEFAULT_COMPOSITOR=${DEFAULT_COMPOSITOR}
+ALAN_OS_AUTO_LOGIN_USER=${AUTO_LOGIN_USER}
 ALAN_OS_ASAHI_PRESERVED=${ASAHI_PRESERVED}
 EOF
 )"

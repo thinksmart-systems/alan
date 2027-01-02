@@ -1,0 +1,14 @@
+[Unit]
+Description=AlanOS Wayland Session Lock (ext-session-lock-v1)
+Documentation=https://github.com/thinksmart-systems/alan
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=/usr/libexec/alan-os/lock-session.sh
+Restart=no
+StandardInput=null
+StandardOutput=journal
+StandardError=journal

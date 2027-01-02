@@ -22,6 +22,7 @@ set -euo pipefail
 # Usage:
 #   start-session.sh \
 #     [--dry-run] \
+#     [--compositor <niri|alan-comp>] \
 #     [--niri-bin <abs-path>] \
 #     [--niri-config <abs-path>] \
 #     [--alan-comp-bin <abs-path>] \
@@ -81,6 +82,13 @@ while [[ $# -gt 0 ]]; do
     --dry-run)
       DRY_RUN=1
       shift
+      ;;
+    --compositor)
+      if [[ -n "$SESSION" ]]; then
+        die "session specified multiple times"
+      fi
+      SESSION="${2:?missing value for --compositor}"
+      shift 2
       ;;
     --niri-bin)
       NIRI_BIN="${2:?missing value for --niri-bin}"
@@ -355,7 +363,7 @@ fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   printf '[dry-run] session=alan-comp preflight: systemctl --user stop alan-sys-compositor.service; systemctl --user unset-environment NIRI_SOCKET WAYLAND_DISPLAY\n'
-  printf '[dry-run] session=alan-comp exec: %q %q --privileged-shell --config %q\n' \
+  printf '[dry-run] session=alan-comp exec: %q %q --privileged-shell --plymouth-handover --config %q\n' \
     "$WITH_CRED_BIN" "$resolved_alan_comp" "$ALAN_COMP_CONFIG"
   printf '[dry-run] session=alan-comp bootstrap (timeout=%sms interval=%sms): wait for sys-win.sock + sys-security.sock + Wayland socket; systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND ALAN_SYSFS_DIR; dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND ALAN_SYSFS_DIR; systemctl --user start --no-block alan-sys-host.service alan-host.service alan-gui.service\n' \
     "$READY_TIMEOUT_MS" "$READY_INTERVAL_MS"
@@ -427,7 +435,7 @@ trap cleanup_helper EXIT
 trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 
-"$WITH_CRED_BIN" "$resolved_alan_comp" --privileged-shell --config "$ALAN_COMP_CONFIG" &
+"$WITH_CRED_BIN" "$resolved_alan_comp" --privileged-shell --plymouth-handover --config "$ALAN_COMP_CONFIG" &
 comp_pid=$!
 
 if [[ -n "${ALAN_SYSFS_DIR:-}" && -n "$runtime_base" ]]; then

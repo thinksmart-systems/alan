@@ -353,6 +353,14 @@ check_sku_and_defaults() {
       ;;
     desktop)
       local greetd="${ROOT_DIR}/etc/greetd/config.toml"
+      local boot_kargs="${ROOT_DIR}/usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml"
+      local plymouth_conf="${ROOT_DIR}/etc/plymouth/plymouthd.conf"
+      local plymouth_theme="${ROOT_DIR}/usr/share/plymouth/themes/alan-os/alan-os.plymouth"
+      local plymouth_mark="${ROOT_DIR}/usr/share/plymouth/themes/alan-os/watermark.png"
+      local greetd_dropin="${ROOT_DIR}/usr/lib/systemd/system/greetd.service.d/10-alan-os-plymouth.conf"
+      local start_greeter="${ROOT_DIR}/usr/libexec/alan-os/start-greeter.sh"
+      local lock_script="${ROOT_DIR}/usr/libexec/alan-os/lock-session.sh"
+      local lock_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-lock.service"
       local niri_cfg="${ROOT_DIR}/etc/alan-os/niri/config.kdl"
       local comp_cfg="${ROOT_DIR}/etc/alan-os/alan-comp.toml"
       local start_sess="${ROOT_DIR}/usr/libexec/alan-os/start-session.sh"
@@ -365,7 +373,51 @@ check_sku_and_defaults() {
       local skel_ws="${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store/workstation.toml"
       local expected_comp="${ASSEMBLY_DEFAULT_COMPOSITOR:-niri}"
 
-      [[ -x "$start_sess" && ! -L "$start_sess" ]] || issues+=("missing executable usr/libexec/alan-os/start-session.sh")
+      if [[ ! -f "$boot_kargs" || -L "$boot_kargs" ]]; then
+        issues+=("missing usr/lib/bootc/kargs.d/20-alan-os-boot-splash.toml")
+      else
+        grep -q '"quiet"' "$boot_kargs" || issues+=("20-alan-os-boot-splash.toml missing quiet karg")
+        grep -q '"splash"' "$boot_kargs" || issues+=("20-alan-os-boot-splash.toml missing splash karg")
+        grep -q '"vt.global_cursor_default=0"' "$boot_kargs" || issues+=("20-alan-os-boot-splash.toml missing vt.global_cursor_default=0 karg")
+      fi
+
+      if [[ ! -f "$plymouth_conf" || -L "$plymouth_conf" ]]; then
+        issues+=("missing etc/plymouth/plymouthd.conf")
+      else
+        grep -q '^Theme=alan-os$' "$plymouth_conf" || issues+=("plymouthd.conf missing Theme=alan-os")
+        grep -q '^ShowDelay=0$' "$plymouth_conf" || issues+=("plymouthd.conf missing ShowDelay=0")
+      fi
+
+      if [[ ! -f "$plymouth_theme" || -L "$plymouth_theme" ]]; then
+        issues+=("missing usr/share/plymouth/themes/alan-os/alan-os.plymouth")
+      else
+        grep -q '^ModuleName=two-step$' "$plymouth_theme" || issues+=("alan-os.plymouth missing ModuleName=two-step")
+        grep -q '^BackgroundStartColor=0x0c0e11$' "$plymouth_theme" || issues+=("alan-os.plymouth missing BackgroundStartColor=0x0c0e11")
+        grep -q '^BackgroundEndColor=0x0c0e11$' "$plymouth_theme" || issues+=("alan-os.plymouth missing BackgroundEndColor=0x0c0e11")
+      fi
+      [[ -f "$plymouth_mark" && ! -L "$plymouth_mark" ]] || issues+=("missing usr/share/plymouth/themes/alan-os/watermark.png")
+
+      if [[ ! -f "$greetd_dropin" || -L "$greetd_dropin" ]]; then
+        issues+=("missing usr/lib/systemd/system/greetd.service.d/10-alan-os-plymouth.conf")
+      else
+        grep -q '^Conflicts=plymouth-quit\.service$' "$greetd_dropin" || issues+=("10-alan-os-plymouth.conf missing Conflicts=plymouth-quit.service")
+        grep -q '^After=plymouth-quit-wait\.service$' "$greetd_dropin" || issues+=("10-alan-os-plymouth.conf missing After=plymouth-quit-wait.service")
+        grep -q '^ExecStartPre=-/usr/bin/plymouth deactivate$' "$greetd_dropin" || issues+=("10-alan-os-plymouth.conf missing ExecStartPre=-/usr/bin/plymouth deactivate")
+      fi
+
+      [[ -x "$start_greeter" && ! -L "$start_greeter" ]] || issues+=("missing executable usr/libexec/alan-os/start-greeter.sh")
+      [[ -x "$lock_script" && ! -L "$lock_script" ]] || issues+=("missing executable usr/libexec/alan-os/lock-session.sh")
+      if [[ ! -f "$lock_unit" || -L "$lock_unit" ]]; then
+        issues+=("missing usr/lib/systemd/user/alan-lock.service")
+      else
+        grep -q '^ExecStart=/usr/libexec/alan-os/lock-session\.sh$' "$lock_unit" || issues+=("alan-lock.service missing ExecStart=/usr/libexec/alan-os/lock-session.sh")
+      fi
+
+      if [[ ! -x "$start_sess" || -L "$start_sess" ]]; then
+        issues+=("missing executable usr/libexec/alan-os/start-session.sh")
+      else
+        grep -q -- '--plymouth-handover' "$start_sess" || issues+=("start-session.sh missing --plymouth-handover for alan-comp")
+      fi
 
       if [[ ! -f "$comp_cfg" || -L "$comp_cfg" ]]; then
         issues+=("missing etc/alan-os/alan-comp.toml")
@@ -389,12 +441,14 @@ check_sku_and_defaults() {
         grep -q '^Exec=/usr/libexec/alan-os/start-session.sh alan-comp$' "$comp_desktop" || issues+=("alan-os-comp.desktop missing start-session.sh alan-comp Exec")
       fi
 
-      if [[ ! -f "$greetd" ]]; then
+      if [[ ! -f "$greetd" || -L "$greetd" ]]; then
         issues+=("missing etc/greetd/config.toml")
       else
-        grep -q -- '--sessions /usr/share/wayland-sessions' "$greetd" || issues+=("greetd config must pass --sessions /usr/share/wayland-sessions")
-        grep -q -- '--remember-session' "$greetd" || issues+=("greetd config must pass --remember-session")
-        grep -q -- "--cmd '/usr/libexec/alan-os/start-session.sh ${expected_comp}'" "$greetd" || issues+=("greetd config --cmd must match default compositor (${expected_comp})")
+        grep -q "^command = \"/usr/libexec/alan-os/start-greeter.sh --default-compositor ${expected_comp}\"$" "$greetd" || issues+=("greetd config must run start-greeter.sh --default-compositor ${expected_comp}")
+        grep -q '^user = "greeter"$' "$greetd" || issues+=("greetd config [default_session] must run as user = \"greeter\"")
+        if [[ "$IMAGE_CHECK" -eq 1 || "$ASSEMBLY_MODE" == "image" ]] && grep -Eq '^\[initial_session\]' "$greetd"; then
+          issues+=("greetd config must never bake [initial_session] autologin into --mode image")
+        fi
       fi
       if [[ ! -f "$niri_cfg" ]]; then
         issues+=("missing etc/alan-os/niri/config.kdl")
