@@ -167,10 +167,10 @@ fn sanitize_rustc(raw: &str, preamble: usize, typed: bool, paths: &[&Path]) -> S
         let Ok(d) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let Some(m) = (d["level"] == "error")
-            .then(|| d["message"].as_str())
-            .flatten()
-        else {
+        let is_err = d["level"]
+            .as_str()
+            .is_some_and(|l| l == "error" || l.starts_with("error:"));
+        let Some(m) = is_err.then(|| d["message"].as_str()).flatten() else {
             continue;
         };
         if out.len() >= 2 || m.starts_with("aborting due to ") || m.starts_with("For more ") {
@@ -230,7 +230,12 @@ fn sanitize_rustc(raw: &str, preamble: usize, typed: bool, paths: &[&Path]) -> S
         }
     }
     let summary = if out.is_empty() {
-        let fb = strip_host_paths(raw, paths);
+        let non_json: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('{'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fb = strip_host_paths(&non_json, paths);
         if fb.is_empty() {
             "Rust build failed".into()
         } else {
@@ -248,12 +253,13 @@ fn strip_host_paths(text: &str, paths: &[&Path]) -> String {
         .split_inclusive(delim)
         .map(|seg| {
             let (tok, tail) = seg.split_at(seg.trim_end_matches(delim).len());
+            let rest = tok.trim_start_matches('/');
             let unix = tok.starts_with('/')
-                && tok
+                && rest
                     .as_bytes()
-                    .get(1)
+                    .first()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
-                && (tok[1..].contains('/') || ROOTS.contains(&tok));
+                && (rest.contains('/') || ROOTS.iter().any(|r| r.strip_prefix('/') == Some(rest)));
             let win = tok.starts_with('\\') && tok[1..].contains('\\');
             if unix || win {
                 format!("<path>{tail}")
@@ -339,6 +345,17 @@ mod tests {
             s.contains("Operation not permitted")
                 && s.contains("line 1, column 30")
                 && !s.contains("/private/tmp")
+        );
+        let note = json!({"level":"failure-note","message":"see source","spans":[{"text":[{"text":"PRIVATE_STRING"}]}],"rendered":"PRIVATE_STRING"}).to_string();
+        assert_eq!(sanitize_rustc(&note, 144, true, &[]), "Rust build failed");
+        let ice = json!({"level":"error: internal compiler error","message":"ice at file:///Users/bob/secret.rs","spans":[{"text":[{"text":"PRIVATE_STRING"}]}],"rendered":"PRIVATE_STRING"}).to_string();
+        let s = sanitize_rustc(&ice, 144, true, &[]);
+        assert!(
+            s.contains("ice at file:<path>")
+                && !s.contains("PRIVATE_STRING")
+                && !s.contains("bob")
+                && !s.contains("secret.rs"),
+            "{s}"
         );
     }
 }
