@@ -1,7 +1,7 @@
 //! Tiered Host Mount write isolation: `read_only` concurrency, per-grant FIFO
 //! `shared_queue` serialization, and explicit `cow_workspace` / `worktree` isolation port.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -90,10 +90,46 @@ pub struct WorkspaceMergeHandoff {
     pub conflicts: Vec<WorkspaceSyncConflict>,
 }
 
+/// Opaque canonical resource ancestry path identifying a writable Host directory
+/// without exposing raw Host filesystem paths above `alan-os-host` (`ADR-0050`).
+///
+/// Two resource paths overlap iff one is a prefix of the other (identical path,
+/// symlink/grant alias, or parent/child nesting). Disjoint sibling paths never overlap.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OpaqueResourcePath(Vec<String>);
+
+impl OpaqueResourcePath {
+    /// Construct an opaque resource path from ordered root-to-leaf identity tokens.
+    pub fn from_tokens(tokens: Vec<String>) -> Self {
+        Self(tokens)
+    }
+
+    /// Fallback resource key scoped to a single grant identifier when no Host
+    /// path resolver is attached.
+    pub fn from_grant_id(grant_id: &str) -> Self {
+        Self(vec![format!("grant:{grant_id}")])
+    }
+
+    /// Returns true when `self` and `other` target the same directory, an alias,
+    /// or a parent/child nested directory.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if self.0.is_empty() || other.0.is_empty() {
+            return false;
+        }
+        let shared = self.0.len().min(other.0.len());
+        self.0[..shared] == other.0[..shared]
+    }
+}
+
 /// Host-agnostic port for allocating, inspecting, syncing back, and discarding isolated
 /// `cow_workspace` / `worktree` clones (`Task 3.1` / `@cow-substrate` integration seam).
 #[async_trait]
 pub trait WorkspaceIsolationPort: Send + Sync + std::fmt::Debug {
+    /// Resolve `grant_id` into an opaque canonical Host resource path so coupled writes
+    /// serialize even when different grants alias or nest the same directory.
+    fn resolve_write_resource(&self, _grant_id: &str) -> Option<OpaqueResourcePath> {
+        None
+    }
     /// Execute an explicit offline check. Only the supplied files may enter the
     /// disposable guest. A missing Host implementation must never run it locally.
     async fn check_in_guest(
@@ -136,76 +172,122 @@ pub trait WorkspaceIsolationPort: Send + Sync + std::fmt::Debug {
 }
 
 #[derive(Debug)]
-struct FifoWaiter {
+struct ActiveResourceLock {
+    lock_id: u64,
     owner: String,
-    tx: oneshot::Sender<()>,
+    resources: Vec<OpaqueResourcePath>,
+}
+
+#[derive(Debug)]
+struct ResourceWaiter {
+    waiter_id: u64,
+    owner: String,
+    resources: Vec<OpaqueResourcePath>,
+    tx: oneshot::Sender<u64>,
 }
 
 #[derive(Default, Debug)]
-struct GrantQueueState {
-    active_owner: Option<String>,
-    waiters: VecDeque<FifoWaiter>,
+struct SharedWriteQueueState {
+    next_id: u64,
+    active: Vec<ActiveResourceLock>,
+    waiters: VecDeque<ResourceWaiter>,
 }
 
-/// In-instance per-grant strict FIFO queue serializing routine `shared_queue` writers.
+impl SharedWriteQueueState {
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id = self.next_id.saturating_add(1);
+        self.next_id
+    }
+
+    fn resources_overlap(a: &[OpaqueResourcePath], b: &[OpaqueResourcePath]) -> bool {
+        a.iter().any(|ra| b.iter().any(|rb| ra.overlaps(rb)))
+    }
+
+    fn promote_waiters(&mut self) {
+        let mut remaining = VecDeque::with_capacity(self.waiters.len());
+        let mut blocked_resources: Vec<OpaqueResourcePath> = Vec::new();
+        while let Some(waiter) = self.waiters.pop_front() {
+            if waiter.tx.is_closed() {
+                continue;
+            }
+            let conflicts_active = self
+                .active
+                .iter()
+                .any(|lock| Self::resources_overlap(&lock.resources, &waiter.resources));
+            let conflicts_earlier_waiter =
+                Self::resources_overlap(&blocked_resources, &waiter.resources);
+            if !conflicts_active && !conflicts_earlier_waiter {
+                let lock_id = self.alloc_id();
+                let owner = waiter.owner;
+                let resources = waiter.resources;
+                if waiter.tx.send(lock_id).is_ok() {
+                    self.active.push(ActiveResourceLock {
+                        lock_id,
+                        owner,
+                        resources,
+                    });
+                }
+            } else {
+                blocked_resources.extend(waiter.resources.iter().cloned());
+                remaining.push_back(waiter);
+            }
+        }
+        self.waiters = remaining;
+    }
+
+    fn release_lock(&mut self, lock_id: u64) {
+        let before = self.active.len();
+        self.active.retain(|lock| lock.lock_id != lock_id);
+        if self.active.len() != before {
+            self.promote_waiters();
+        }
+    }
+}
+
+/// In-instance strict FIFO queue serializing coupled `shared_queue` writers across
+/// identical, aliased, and parent/child overlapping Host resources.
 #[derive(Clone, Default, Debug)]
 pub struct SharedWriteQueueRegistry {
-    queues: Arc<Mutex<HashMap<String, GrantQueueState>>>,
+    state: Arc<Mutex<SharedWriteQueueState>>,
 }
 
-/// RAII permit holding exclusive `shared_queue` access for one grant.
-#[derive(Debug)]
-struct SingleGrantWritePermit {
-    queues: Arc<Mutex<HashMap<String, GrantQueueState>>>,
-    grant_id: String,
+/// Composite RAII guard holding exclusive FIFO permits across all target write resources.
+#[derive(Debug, Default)]
+pub struct SharedWriteGuard {
+    state: Option<Arc<Mutex<SharedWriteQueueState>>>,
+    lock_id: u64,
+    resource_count: usize,
     released: bool,
 }
 
-impl SingleGrantWritePermit {
+impl SharedWriteGuard {
+    /// Returns the number of serialized write resources held.
+    pub fn len(&self) -> usize {
+        self.resource_count
+    }
+
+    /// Returns true when no write resources are held.
+    pub fn is_empty(&self) -> bool {
+        self.resource_count == 0
+    }
+
     fn release_now(&mut self) {
         if self.released {
             return;
         }
         self.released = true;
-        let mut queues = self
-            .queues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(state) = queues.get_mut(&self.grant_id) else {
-            return;
-        };
-        while let Some(waiter) = state.waiters.pop_front() {
-            let next_owner = waiter.owner.clone();
-            if waiter.tx.send(()).is_ok() {
-                state.active_owner = Some(next_owner);
-                return;
-            }
+        if let Some(state) = &self.state {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.release_lock(self.lock_id);
         }
-        state.active_owner = None;
     }
 }
 
-impl Drop for SingleGrantWritePermit {
+impl Drop for SharedWriteGuard {
     fn drop(&mut self) {
         self.release_now();
-    }
-}
-
-/// Composite RAII guard holding per-grant FIFO permits across all target write grants.
-#[derive(Debug, Default)]
-pub struct SharedWriteGuard {
-    permits: Vec<SingleGrantWritePermit>,
-}
-
-impl SharedWriteGuard {
-    /// Returns the number of serialized grant permits held.
-    pub fn len(&self) -> usize {
-        self.permits.len()
-    }
-
-    /// Returns true when no grant permits are held.
-    pub fn is_empty(&self) -> bool {
-        self.permits.is_empty()
     }
 }
 
@@ -216,24 +298,49 @@ impl SharedWriteQueueRegistry {
 
     /// Returns true if `grant_id` currently has an active `shared_queue` writer.
     pub fn is_grant_busy(&self, grant_id: &str) -> bool {
-        let queues = self
-            .queues
+        self.is_resource_busy(&OpaqueResourcePath::from_grant_id(grant_id))
+    }
+
+    /// Returns true if any active `shared_queue` writer overlaps `resource`.
+    pub fn is_resource_busy(&self, resource: &OpaqueResourcePath) -> bool {
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queues
-            .get(grant_id)
-            .is_some_and(|state| state.active_owner.is_some())
+        state
+            .active
+            .iter()
+            .any(|lock| lock.resources.iter().any(|r| r.overlaps(resource)))
+    }
+
+    /// Returns true if any active `shared_queue` writer overlaps any item in `resources`.
+    pub fn is_any_resource_busy(&self, resources: &[OpaqueResourcePath]) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .active
+            .iter()
+            .any(|lock| SharedWriteQueueState::resources_overlap(&lock.resources, resources))
     }
 
     /// Returns the current active writer label for `grant_id`, if any.
     pub fn active_writer(&self, grant_id: &str) -> Option<String> {
-        let queues = self
-            .queues
+        self.active_writer_for_resource(&OpaqueResourcePath::from_grant_id(grant_id))
+    }
+
+    /// Returns the current active writer label overlapping `resource`, if any.
+    pub fn active_writer_for_resource(&self, resource: &OpaqueResourcePath) -> Option<String> {
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queues
-            .get(grant_id)
-            .and_then(|state| state.active_owner.clone())
+        state
+            .active
+            .iter()
+            .find(|lock| lock.resources.iter().any(|r| r.overlaps(resource)))
+            .map(|lock| lock.owner.clone())
     }
 
     /// Acquire exclusive FIFO `shared_queue` permits for all `grant_ids` in sorted order.
@@ -244,70 +351,126 @@ impl SharedWriteQueueRegistry {
         cancel: &CancellationToken,
     ) -> Result<SharedWriteGuard> {
         let unique_sorted: BTreeSet<String> = grant_ids.iter().cloned().collect();
-        let mut permits = Vec::with_capacity(unique_sorted.len());
-        for grant_id in unique_sorted {
-            let permit = self.acquire_single(&grant_id, owner_label, cancel).await?;
-            permits.push(permit);
-        }
-        Ok(SharedWriteGuard { permits })
+        let resources: Vec<OpaqueResourcePath> = unique_sorted
+            .into_iter()
+            .map(|id| OpaqueResourcePath::from_grant_id(&id))
+            .collect();
+        self.acquire_resources_fifo(&resources, owner_label, cancel)
+            .await
     }
 
-    async fn acquire_single(
+    /// Acquire exclusive FIFO `shared_queue` permits for all `resources`, serializing
+    /// identical, aliased, and parent/child overlapping directories atomically.
+    pub async fn acquire_resources_fifo(
         &self,
-        grant_id: &str,
+        resources: &[OpaqueResourcePath],
         owner_label: &str,
         cancel: &CancellationToken,
-    ) -> Result<SingleGrantWritePermit> {
-        if cancel.is_cancelled() {
-            bail!("Shared write queue acquisition cancelled for grant `{grant_id}`");
+    ) -> Result<SharedWriteGuard> {
+        let unique: Vec<OpaqueResourcePath> = resources
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.is_empty() {
+            return Ok(SharedWriteGuard::default());
         }
-        let maybe_rx = {
-            let mut queues = self
-                .queues
+        if cancel.is_cancelled() {
+            bail!("Shared write queue acquisition cancelled for `{owner_label}`");
+        }
+
+        let resource_count = unique.len();
+        let queued = {
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let state = queues.entry(grant_id.to_string()).or_default();
-            if state.active_owner.is_none() && state.waiters.is_empty() {
-                state.active_owner = Some(owner_label.to_string());
-                None
-            } else {
-                let (tx, rx) = oneshot::channel();
-                state.waiters.push_back(FifoWaiter {
+            let conflicts_active = state
+                .active
+                .iter()
+                .any(|lock| SharedWriteQueueState::resources_overlap(&lock.resources, &unique));
+            let conflicts_waiters = state
+                .waiters
+                .iter()
+                .any(|w| SharedWriteQueueState::resources_overlap(&w.resources, &unique));
+            if !conflicts_active && !conflicts_waiters {
+                let lock_id = state.alloc_id();
+                state.active.push(ActiveResourceLock {
+                    lock_id,
                     owner: owner_label.to_string(),
+                    resources: unique,
+                });
+                Ok(lock_id)
+            } else {
+                let waiter_id = state.alloc_id();
+                let (tx, rx) = oneshot::channel();
+                state.waiters.push_back(ResourceWaiter {
+                    waiter_id,
+                    owner: owner_label.to_string(),
+                    resources: unique,
                     tx,
                 });
-                Some(rx)
+                Err((waiter_id, rx))
             }
         };
 
-        let Some(mut rx) = maybe_rx else {
-            return Ok(SingleGrantWritePermit {
-                queues: Arc::clone(&self.queues),
-                grant_id: grant_id.to_string(),
-                released: false,
-            });
+        struct PendingWaiter {
+            state: Arc<Mutex<SharedWriteQueueState>>,
+            waiter_id: u64,
+            rx: oneshot::Receiver<u64>,
+            disarmed: bool,
+        }
+
+        impl Drop for PendingWaiter {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Ok(lock_id) = self.rx.try_recv() {
+                    state.release_lock(lock_id);
+                } else {
+                    state.waiters.retain(|w| w.waiter_id != self.waiter_id);
+                    state.promote_waiters();
+                }
+            }
+        }
+
+        let (waiter_id, rx) = match queued {
+            Ok(lock_id) => {
+                return Ok(SharedWriteGuard {
+                    state: Some(Arc::clone(&self.state)),
+                    lock_id,
+                    resource_count,
+                    released: false,
+                });
+            }
+            Err(pair) => pair,
+        };
+        let mut pending = PendingWaiter {
+            state: Arc::clone(&self.state),
+            waiter_id,
+            rx,
+            disarmed: false,
         };
 
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                // If ownership was handed to us concurrently with cancellation, release it so
-                // subsequent FIFO waiters are never starved.
-                if rx.try_recv().is_ok() {
-                    let permit = SingleGrantWritePermit {
-                        queues: Arc::clone(&self.queues),
-                        grant_id: grant_id.to_string(),
-                        released: false,
-                    };
-                    drop(permit);
-                }
-                bail!("Shared write queue acquisition cancelled for grant `{grant_id}`");
+                drop(pending);
+                bail!("Shared write queue acquisition cancelled for `{owner_label}`");
             }
-            res = &mut rx => {
-                res.context("shared write queue waiter dropped unexpectedly")?;
-                Ok(SingleGrantWritePermit {
-                    queues: Arc::clone(&self.queues),
-                    grant_id: grant_id.to_string(),
+            res = &mut pending.rx => {
+                pending.disarmed = true;
+                let lock_id = res.context("shared write queue waiter dropped unexpectedly")?;
+                Ok(SharedWriteGuard {
+                    state: Some(Arc::clone(&self.state)),
+                    lock_id,
+                    resource_count,
                     released: false,
                 })
             }
@@ -315,7 +478,26 @@ impl SharedWriteQueueRegistry {
     }
 }
 
+/// Resolve opaque writable resource keys for `host_mounts` using `port` when available.
+pub(crate) fn resolve_write_resources(
+    host_mounts: &[SpawnHostMount],
+    port: Option<&Arc<dyn WorkspaceIsolationPort>>,
+) -> Vec<OpaqueResourcePath> {
+    let mut resources: BTreeSet<OpaqueResourcePath> = BTreeSet::new();
+    for mount in host_mounts
+        .iter()
+        .filter(|m| m.access == SpawnMountAccess::ReadWrite)
+    {
+        let resolved = port
+            .and_then(|p| p.resolve_write_resource(&mount.grant))
+            .unwrap_or_else(|| OpaqueResourcePath::from_grant_id(&mount.grant));
+        resources.insert(resolved);
+    }
+    resources.into_iter().collect()
+}
+
 /// Resolve the effective [`WorkstreamWriteMode`] from request flags and active grant contention.
+#[cfg(test)]
 pub(crate) fn resolve_effective_write_mode(
     read_only: bool,
     requested_mode: Option<WorkstreamWriteMode>,
@@ -323,11 +505,30 @@ pub(crate) fn resolve_effective_write_mode(
     host_mounts: &[SpawnHostMount],
     queue: &SharedWriteQueueRegistry,
 ) -> std::result::Result<WorkstreamWriteMode, String> {
-    let rw_grants: Vec<&str> = host_mounts
+    let resources = resolve_write_resources(host_mounts, None);
+    resolve_effective_write_mode_with_resources(
+        read_only,
+        requested_mode,
+        escalate_on_contention,
+        host_mounts,
+        &resources,
+        queue,
+    )
+}
+
+/// Resolve the effective [`WorkstreamWriteMode`] from request flags and resolved
+/// canonical Host resource contention (covering aliased and nested grants).
+pub(crate) fn resolve_effective_write_mode_with_resources(
+    read_only: bool,
+    requested_mode: Option<WorkstreamWriteMode>,
+    escalate_on_contention: bool,
+    host_mounts: &[SpawnHostMount],
+    rw_resources: &[OpaqueResourcePath],
+    queue: &SharedWriteQueueRegistry,
+) -> std::result::Result<WorkstreamWriteMode, String> {
+    let has_rw_mounts = host_mounts
         .iter()
-        .filter(|m| m.access == SpawnMountAccess::ReadWrite)
-        .map(|m| m.grant.as_str())
-        .collect();
+        .any(|m| m.access == SpawnMountAccess::ReadWrite);
 
     if read_only {
         if matches!(
@@ -344,7 +545,7 @@ pub(crate) fn resolve_effective_write_mode(
 
     match requested_mode {
         Some(WorkstreamWriteMode::ReadOnly) => {
-            if !rw_grants.is_empty() {
+            if has_rw_mounts {
                 return Err(
                     "Workstream with `write_mode = \"read_only\"` cannot request `read_write` host_mounts."
                         .to_string(),
@@ -353,7 +554,7 @@ pub(crate) fn resolve_effective_write_mode(
             Ok(WorkstreamWriteMode::ReadOnly)
         }
         Some(WorkstreamWriteMode::Worktree) => {
-            if rw_grants.is_empty() {
+            if !has_rw_mounts {
                 return Err(
                     "Workstream with `write_mode = \"worktree\"` requires at least one `read_write` host_mount."
                         .to_string(),
@@ -361,23 +562,10 @@ pub(crate) fn resolve_effective_write_mode(
             }
             Ok(WorkstreamWriteMode::Worktree)
         }
-        Some(WorkstreamWriteMode::SharedQueue) => {
-            if rw_grants.is_empty() {
+        Some(WorkstreamWriteMode::SharedQueue) | None => {
+            if !has_rw_mounts {
                 Ok(WorkstreamWriteMode::ReadOnly)
-            } else if escalate_on_contention
-                && rw_grants.iter().any(|grant| queue.is_grant_busy(grant))
-            {
-                Ok(WorkstreamWriteMode::Worktree)
-            } else {
-                Ok(WorkstreamWriteMode::SharedQueue)
-            }
-        }
-        None => {
-            if rw_grants.is_empty() {
-                Ok(WorkstreamWriteMode::ReadOnly)
-            } else if escalate_on_contention
-                && rw_grants.iter().any(|grant| queue.is_grant_busy(grant))
-            {
+            } else if escalate_on_contention && queue.is_any_resource_busy(rw_resources) {
                 Ok(WorkstreamWriteMode::Worktree)
             } else {
                 Ok(WorkstreamWriteMode::SharedQueue)

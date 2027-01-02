@@ -551,6 +551,15 @@ impl CowWorkspaceIsolationAdapter {
 
 #[async_trait]
 impl WorkspaceIsolationPort for CowWorkspaceIsolationAdapter {
+    fn resolve_write_resource(
+        &self,
+        grant_id: &str,
+    ) -> Option<alan_agent_engine::OpaqueResourcePath> {
+        let host_mount = self.host_mount.get()?;
+        let host_root = resolve_grant_host_root(host_mount, grant_id).ok()?;
+        super::git_base::opaque_resource_path(&host_root)
+    }
+
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     async fn check_in_guest(
         &self,

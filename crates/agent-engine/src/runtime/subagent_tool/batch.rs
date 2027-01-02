@@ -433,11 +433,11 @@ pub(in crate::runtime) async fn execute_prepared_slot_with_async(
                 let request = &slot.kind.request;
                 let owner_label = request.stream_name.as_deref().unwrap_or(&request.role);
                 let _write_guard = if let Some(iso) = write_isolation
-                    && !iso.shared_write_grants.is_empty()
+                    && !iso.shared_write_resources.is_empty()
                 {
                     match iso
                         .queue
-                        .acquire_grants_fifo(&iso.shared_write_grants, owner_label, &cancel)
+                        .acquire_resources_fifo(&iso.shared_write_resources, owner_label, &cancel)
                         .await
                     {
                         Ok(guard) => Some(guard),

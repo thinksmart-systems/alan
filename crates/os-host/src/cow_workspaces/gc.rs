@@ -29,6 +29,10 @@ pub(crate) struct WorkspaceMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sibling_root: Option<PathBuf>,
     pub(crate) source_is_git: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_git_head: Option<String>,
+    #[serde(default)]
+    pub(crate) source_was_dirty: bool,
     pub(crate) created_at_ms: u128,
     pub(crate) applied_to_host: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,12 +120,21 @@ pub(crate) fn gc_orphaned_instances(
             }
             if ws_dir.join(super::evidence::PENDING).try_exists()? {
                 retained = true;
+                report.retained_unsafe_workspaces += 1;
                 continue;
             }
             let ws_meta_path = ws_dir.join(WORKSPACE_META_FILE);
-            if let Ok(ws_raw) = fs::read(&ws_meta_path)
-                && let Ok(ws_meta) = serde_json::from_slice::<WorkspaceMetadata>(&ws_raw)
+            let parsed_meta = fs::read(&ws_meta_path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<WorkspaceMetadata>(&raw).ok());
+            if let Some(ws_meta) = parsed_meta.as_ref()
+                && should_retain_orphan_workspace(&ws_dir, ws_meta)
             {
+                retained = true;
+                report.retained_unsafe_workspaces += 1;
+                continue;
+            }
+            if let Some(ws_meta) = parsed_meta.as_ref() {
                 let _ = remove_cloned_tree(
                     &ws_meta.host_root,
                     &ws_meta.tree_path,
@@ -175,4 +188,25 @@ pub(crate) fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+fn should_retain_orphan_workspace(ws_dir: &Path, ws_meta: &WorkspaceMetadata) -> bool {
+    if ws_meta.applied_to_host {
+        return false;
+    }
+    let manifest_path = ws_dir.join(super::BASE_MANIFEST_FILE);
+    let Ok(raw_manifest) = fs::read(&manifest_path) else {
+        return false;
+    };
+    let Ok(base_manifest) = serde_json::from_slice::<super::manifest::TreeManifest>(&raw_manifest)
+    else {
+        return false;
+    };
+    if !ws_meta.tree_path.is_dir() {
+        return false;
+    }
+    match super::manifest::TreeManifest::scan(&ws_meta.tree_path, &ws_meta.excludes) {
+        Ok(current) => !super::manifest::compute_diff_summary(&base_manifest, &current).is_empty(),
+        Err(_) => true,
+    }
 }

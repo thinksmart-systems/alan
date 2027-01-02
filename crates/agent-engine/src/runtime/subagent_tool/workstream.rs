@@ -20,8 +20,9 @@ use super::super::project_workstreams::{
     resume_workstream, upsert_workstream,
 };
 use super::super::write_isolation::{
-    IsolatedWorkspaceAllocation, IsolatedWorkspaceRequest, SharedWriteQueueRegistry,
-    WorkspaceIsolationPort, WorkspaceMergeHandoff, resolve_effective_write_mode,
+    IsolatedWorkspaceAllocation, IsolatedWorkspaceRequest, OpaqueResourcePath,
+    SharedWriteQueueRegistry, WorkspaceIsolationPort, WorkspaceMergeHandoff,
+    resolve_effective_write_mode_with_resources, resolve_write_resources,
 };
 use super::SubagentSpawnRequest;
 use super::batch::PrelaunchFailure;
@@ -100,7 +101,7 @@ impl IsolatedWorkspaceContext {
 pub(in crate::runtime) struct PreparedWriteIsolation {
     pub(in crate::runtime) write_mode: WorkstreamWriteMode,
     pub(in crate::runtime) queue: SharedWriteQueueRegistry,
-    pub(in crate::runtime) shared_write_grants: Vec<String>,
+    pub(in crate::runtime) shared_write_resources: Vec<OpaqueResourcePath>,
     pub(in crate::runtime) isolated_workspace: Option<IsolatedWorkspaceContext>,
 }
 
@@ -661,36 +662,29 @@ async fn prepare_write_isolation(
     rollout_ref: Option<&str>,
 ) -> std::result::Result<PreparedWriteIsolation, Box<PrelaunchFailure>> {
     let queue = runtime.write_isolation_queue().clone();
+    let rw_resources = resolve_write_resources(&request.host_mounts, runtime.workspace_isolation());
     let requested_write_mode = request.write_mode.or(default_write_mode);
-    let write_mode = resolve_effective_write_mode(
+    let write_mode = resolve_effective_write_mode_with_resources(
         request.read_only,
         requested_write_mode,
         request.long_running,
         &request.host_mounts,
+        &rw_resources,
         &queue,
     )
     .map_err(|msg| prelaunch_err("write_mode_conflict", msg))?;
-
-    let mut rw_grants: Vec<String> = request
-        .host_mounts
-        .iter()
-        .filter(|m| m.access == SpawnMountAccess::ReadWrite)
-        .map(|m| m.grant.clone())
-        .collect();
-    rw_grants.sort();
-    rw_grants.dedup();
 
     match write_mode {
         WorkstreamWriteMode::ReadOnly => Ok(PreparedWriteIsolation {
             write_mode,
             queue,
-            shared_write_grants: Vec::new(),
+            shared_write_resources: Vec::new(),
             isolated_workspace: None,
         }),
         WorkstreamWriteMode::SharedQueue => Ok(PreparedWriteIsolation {
             write_mode,
             queue,
-            shared_write_grants: rw_grants,
+            shared_write_resources: rw_resources,
             isolated_workspace: None,
         }),
         WorkstreamWriteMode::Worktree => {
@@ -700,16 +694,26 @@ async fn prepare_write_isolation(
                     "Requested `worktree` / `cow_workspace` write isolation, but no WorkspaceIsolationPort is configured.",
                 ));
             };
-            let primary_rw = request
+            let rw_mounts: Vec<_> = request
                 .host_mounts
                 .iter()
-                .find(|m| m.access == SpawnMountAccess::ReadWrite)
-                .ok_or_else(|| {
-                    prelaunch_err(
+                .filter(|m| m.access == SpawnMountAccess::ReadWrite)
+                .collect();
+            let primary_rw = match rw_mounts.as_slice() {
+                [only] => *only,
+                [] => {
+                    return Err(prelaunch_err(
                         "write_mode_conflict",
                         "Worktree write isolation requires a read_write host_mount.",
-                    )
-                })?;
+                    ));
+                }
+                _ => {
+                    return Err(prelaunch_err(
+                        "write_mode_conflict",
+                        "Worktree write isolation supports only one read_write host_mount; use shared_queue for multiple writable mounts.",
+                    ));
+                }
+            };
             let workstream_name = request
                 .stream_name
                 .clone()
@@ -736,7 +740,7 @@ async fn prepare_write_isolation(
             Ok(PreparedWriteIsolation {
                 write_mode,
                 queue,
-                shared_write_grants: Vec::new(),
+                shared_write_resources: Vec::new(),
                 isolated_workspace: Some(IsolatedWorkspaceContext {
                     port,
                     allocation,

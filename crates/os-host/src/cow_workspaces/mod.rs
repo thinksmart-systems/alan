@@ -15,6 +15,7 @@ mod evidence;
 #[cfg(test)]
 mod evidence_tests;
 mod gc;
+mod git_base;
 mod git_export;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod guest;
@@ -29,10 +30,13 @@ mod journal_tests;
 mod linux_guest;
 mod manifest;
 mod patch;
+mod reclaim;
 mod sync;
 pub use journal::SyncInspection;
 pub mod types;
 
+#[cfg(test)]
+mod isolation_p9_4_tests;
 #[cfg(test)]
 mod tests;
 
@@ -69,9 +73,10 @@ pub use adapters::{
 pub use types::{
     CloneFallbackPolicy, ConflictReason, CowWorkspaceConfig, CowWorkspaceError,
     CowWorkspaceSummary, CreateWorkspaceOptions, DEFAULT_COW_EXCLUDES,
-    DEFAULT_MAX_ACTIVE_COW_WORKSPACES, DiffPathEntry, DiffSummary, ExitFlushReport, FileChangeKind,
-    FlushedWorkspaceEvidence, GcReport, GitBranchExportReport, IntentProvenance, PatchExportReport,
-    SyncBackReport, SyncConflict, WorkspaceBacking, WorkspaceRef,
+    DEFAULT_MAX_ACTIVE_COW_WORKSPACES, DEFAULT_MIN_FREE_DISK_BYTES, DiffPathEntry, DiffSummary,
+    ExitFlushReport, FileChangeKind, FlushedWorkspaceEvidence, GcReport, GitBranchExportReport,
+    IntentProvenance, PatchExportReport, ReclaimPolicy, SourceIsolationMode, SyncBackReport,
+    SyncConflict, WorkspaceBacking, WorkspaceRef,
 };
 
 pub(crate) fn embedded_guest_mount_helper() -> &'static [u8] {
@@ -106,8 +111,14 @@ struct WorkspaceRecord {
     tree_path: PathBuf,
     sibling_root: Option<PathBuf>,
     source_is_git: bool,
+    source_git_head: Option<String>,
+    source_was_dirty: bool,
+    allow_commit: bool,
     created_at_ms: u128,
     applied_to_host: bool,
+    exported_branch: Option<(String, String)>,
+    verified_delivered_manifest: Option<TreeManifest>,
+    verified_flushed_manifest: Option<TreeManifest>,
     excludes: Vec<String>,
     base_manifest: TreeManifest,
     base_blob_path: PathBuf,
@@ -121,6 +132,9 @@ impl WorkspaceRecord {
             workspace_ref: self.workspace_ref.clone(),
             backing_kind: self.backing_kind,
             source_is_git: self.source_is_git,
+            source_git_head: self.source_git_head.clone(),
+            source_was_dirty: self.source_was_dirty,
+            allow_commit: self.allow_commit,
             created_at_ms: self.created_at_ms,
             applied_to_host: self.applied_to_host,
             projected_grant_id: self.projected_grant_ids.last().cloned(),
@@ -136,6 +150,8 @@ impl WorkspaceRecord {
             tree_path: self.tree_path.clone(),
             sibling_root: self.sibling_root.clone(),
             source_is_git: self.source_is_git,
+            source_git_head: self.source_git_head.clone(),
+            source_was_dirty: self.source_was_dirty,
             created_at_ms: self.created_at_ms,
             applied_to_host: self.applied_to_host,
             projected_grant_id: self.projected_grant_ids.last().cloned(),
@@ -341,25 +357,70 @@ impl CowWorkspaceManager {
         }
         let canonical_host_root = dunce::canonicalize(host_root)?;
 
+        // Fail closed before staging if free disk space is below the configured floor.
+        git_base::check_disk_space(&instance_dir, config.min_free_disk_bytes)?;
+
+        let git_snapshot = git_base::inspect_git_base(&canonical_host_root);
+        let clean_git_base = match &options.source_mode {
+            SourceIsolationMode::WorkingTreeSnapshot => None,
+            SourceIsolationMode::CleanGitBase {
+                expected_rev,
+                require_clean_host_tree,
+            } => Some(git_base::verify_clean_git_base(
+                &canonical_host_root,
+                expected_rev.as_deref(),
+                *require_clean_host_tree,
+            )?),
+        };
+
         let workspace_id = format!("cow-ws-{}", uuid::Uuid::new_v4());
         let workspace_ref = WorkspaceRef::parse(&workspace_id)?;
         let workspace_dir = instance_dir.join(&workspace_id);
-        fs::create_dir_all(&workspace_dir)?;
+        fs::create_dir_all(&workspace_dir)
+            .map_err(|err| git_base::classify_io_error(err, config.min_free_disk_bytes))?;
 
-        let materialized = match materialize_clone(
-            &config,
-            &canonical_host_root,
-            source,
-            &workspace_dir,
-            &workspace_id,
-            options.fallback_policy,
-        ) {
-            Ok(m) => m,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&workspace_dir);
-                return Err(err);
-            }
-        };
+        let (materialized, source_git_head, source_was_dirty) =
+            if let Some(verified) = clean_git_base {
+                let tree_path = workspace_dir.join("tree");
+                if let Err(err) = git_base::materialize_clean_git_worktree(
+                    &canonical_host_root,
+                    &tree_path,
+                    &verified.commit_oid,
+                ) {
+                    let _ = fs::remove_dir_all(&workspace_dir);
+                    return Err(err);
+                }
+                (
+                    clone::MaterializedClone {
+                        tree_path,
+                        backing_kind: WorkspaceBacking::GitWorktree,
+                        source_is_git: true,
+                        sibling_root: None,
+                    },
+                    Some(verified.commit_oid),
+                    false,
+                )
+            } else {
+                let m = match materialize_clone(
+                    &config,
+                    &canonical_host_root,
+                    source,
+                    &workspace_dir,
+                    &workspace_id,
+                    options.fallback_policy,
+                ) {
+                    Ok(m) => m,
+                    Err(CowWorkspaceError::Io(err)) => {
+                        let _ = fs::remove_dir_all(&workspace_dir);
+                        return Err(git_base::classify_io_error(err, config.min_free_disk_bytes));
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&workspace_dir);
+                        return Err(err);
+                    }
+                };
+                (m, git_snapshot.head_oid, git_snapshot.dirty)
+            };
 
         let mut excludes = config.default_excludes.clone();
         for extra in options.extra_excludes {
@@ -430,8 +491,14 @@ impl CowWorkspaceManager {
             tree_path: materialized.tree_path,
             sibling_root: materialized.sibling_root,
             source_is_git: materialized.source_is_git,
+            source_git_head,
+            source_was_dirty,
+            allow_commit: options.allow_commit,
             created_at_ms,
             applied_to_host: false,
+            exported_branch: None,
+            verified_delivered_manifest: None,
+            verified_flushed_manifest: None,
             excludes,
             base_manifest,
             base_blob_path,
@@ -607,6 +674,11 @@ impl CowWorkspaceManager {
         };
         let outcome =
             perform_sync_back(&record, &store, provenance, expected, authorize, |_| Ok(()));
+        let synced_manifest = if outcome.is_ok() {
+            TreeManifest::scan(&record.tree_path, &record.excludes).ok()
+        } else {
+            None
+        };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = state.workspaces.get_mut(id) {
             record.syncing = false;
@@ -617,6 +689,7 @@ impl CowWorkspaceManager {
             });
             if outcome.is_ok() {
                 record.applied_to_host = true;
+                record.verified_delivered_manifest = synced_manifest;
                 write_workspace_metadata(&record.workspace_dir, &record.disk_metadata())?;
             }
         }
@@ -654,28 +727,28 @@ impl CowWorkspaceManager {
         branch_name: &str,
         provenance: &IntentProvenance,
     ) -> std::result::Result<GitBranchExportReport, CowWorkspaceError> {
-        let (base_manifest, tree_path, host_root, excludes) = {
+        let record = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let record = guard
+            guard
                 .workspaces
                 .get(workspace_ref)
-                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?;
-            (
-                record.base_manifest.clone(),
-                record.tree_path.clone(),
-                record.host_root.clone(),
-                record.excludes.clone(),
-            )
+                .cloned()
+                .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(workspace_ref.to_string()))?
         };
-        export_workspace_to_git_branch(
-            workspace_ref,
-            &base_manifest,
-            &tree_path,
-            &host_root,
-            &excludes,
-            branch_name,
-            provenance,
-        )
+        if !record.allow_commit {
+            return Err(CowWorkspaceError::CommitProhibited);
+        }
+        if record.source_was_dirty {
+            return Err(CowWorkspaceError::DirtySourceForCleanBranch);
+        }
+        let (report, exported_manifest) =
+            export_workspace_to_git_branch(&record, branch_name, provenance)?;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = guard.workspaces.get_mut(workspace_ref) {
+            record.exported_branch = Some((report.branch_name.clone(), report.commit_oid.clone()));
+            record.verified_delivered_manifest = Some(exported_manifest);
+        }
+        Ok(report)
     }
 
     /// Revoke any active `HostMountService` projections for `workspace_ref` and delete the clone.

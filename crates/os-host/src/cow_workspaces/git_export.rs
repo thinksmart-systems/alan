@@ -11,21 +11,22 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
+use super::WorkspaceRecord;
 use super::clone::is_git_repo_root;
 use super::manifest::{ManifestEntry, TreeManifest, compute_diff_summary};
-use super::types::{
-    CowWorkspaceError, FileChangeKind, GitBranchExportReport, IntentProvenance, WorkspaceRef,
-};
+use super::types::{CowWorkspaceError, FileChangeKind, GitBranchExportReport, IntentProvenance};
 
 pub(crate) fn export_workspace_to_git_branch(
-    workspace_ref: &WorkspaceRef,
-    base: &TreeManifest,
-    workspace_tree: &Path,
-    host_root: &Path,
-    excludes: &[String],
+    record: &WorkspaceRecord,
     branch_name: &str,
     provenance: &IntentProvenance,
-) -> std::result::Result<GitBranchExportReport, CowWorkspaceError> {
+) -> std::result::Result<(GitBranchExportReport, TreeManifest), CowWorkspaceError> {
+    let workspace_ref = &record.workspace_ref;
+    let base = &record.base_manifest;
+    let workspace_tree = &record.tree_path;
+    let host_root = &record.host_root;
+    let excludes = &record.excludes;
+    let expected_base_oid = record.source_git_head.as_deref();
     if !is_git_repo_root(host_root) {
         return Err(CowWorkspaceError::NotAGitRepository);
     }
@@ -72,6 +73,20 @@ pub(crate) fn export_workspace_to_git_branch(
     if !head_check.status.success() {
         return Err(CowWorkspaceError::UnbornGitHead);
     }
+    let current_head = String::from_utf8_lossy(&head_check.stdout)
+        .trim()
+        .to_string();
+    let base_commit = if let Some(expected) = expected_base_oid {
+        if current_head != expected {
+            return Err(CowWorkspaceError::BaseRevisionMismatch {
+                expected: expected.to_string(),
+                actual: current_head,
+            });
+        }
+        expected
+    } else {
+        current_head.as_str()
+    };
 
     let workspace_now = TreeManifest::scan(workspace_tree, excludes)?;
     let diff_summary = compute_diff_summary(base, &workspace_now);
@@ -86,7 +101,7 @@ pub(crate) fn export_workspace_to_git_branch(
         .arg(host_root)
         .args(["worktree", "add", "--detach"])
         .arg(&temp_wt)
-        .arg("HEAD")
+        .arg(base_commit)
         .output()?;
     if !add_out.status.success() {
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
@@ -118,13 +133,16 @@ pub(crate) fn export_workspace_to_git_branch(
         .output();
 
     let commit_oid = result?;
-    Ok(GitBranchExportReport {
-        workspace_ref: workspace_ref.clone(),
-        branch_name: branch_name.to_string(),
-        commit_oid,
-        diff_summary,
-        provenance: provenance.clone(),
-    })
+    Ok((
+        GitBranchExportReport {
+            workspace_ref: workspace_ref.clone(),
+            branch_name: branch_name.to_string(),
+            commit_oid,
+            diff_summary,
+            provenance: provenance.clone(),
+        },
+        workspace_now,
+    ))
 }
 
 fn apply_commit_and_branch(

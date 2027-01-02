@@ -169,8 +169,8 @@ pub use transition::{
 };
 pub use write_isolation::{
     IsolatedWorkspaceAllocation, IsolatedWorkspaceBacking, IsolatedWorkspaceRequest,
-    SharedWriteGuard, SharedWriteQueueRegistry, WorkspaceIsolationPort, WorkspaceMergeHandoff,
-    WorkspaceSyncConflict, WorkspaceSyncStatus,
+    OpaqueResourcePath, SharedWriteGuard, SharedWriteQueueRegistry, WorkspaceIsolationPort,
+    WorkspaceMergeHandoff, WorkspaceSyncConflict, WorkspaceSyncStatus,
 };
 
 // Re-export the memory-promotion job for internal runtime modules.
