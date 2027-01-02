@@ -2,10 +2,14 @@
 
 ## Purpose
 
-Defines the Phase 1 read-only `codemode` tool contract over `aP`, the
-zero-authority OS-confined native nshs interpreter, Host `aP` broker least-privilege enforcement, narrowing-only
-resource and cancellation limits, structured diagnostics, unforgeable Host
-envelopes, and standalone TUI presentation.
+Defines the `codemode` tool contract over `aP`, including the zero-authority
+OS-confined native `nshs` TypeScript VM worker, Host `aP` broker
+least-privilege enforcement, narrowing-only resource and cancellation limits,
+structured diagnostics, unforgeable Host envelopes, standalone TUI
+presentation, non-mutating `Compute -> Propose` (`alan.propose`) with
+taint-flush-before-dispatch and protected replay payloads, budgeted System 1
+decisions (`alan.llm.decide`), strictly read-only MCP queries
+(`alan.mcp.callReadOnly`), and checked pure-function reuse.
 
 ## Requirements
 
@@ -146,3 +150,100 @@ source and input and distinguish an observed result from a user decision.
 - **WHEN** a request depends on ambient reads, effects, a failed run or an unsupported value
 - **THEN** no reusable proposal is produced
 - **AND** ordinary evaluation without a reuse request retains its existing contract
+
+### Requirement: `codemode` emits validated side-effect proposals without mutating inside the worker
+Inside async scripts on the confined native `nshs` TypeScript VM worker (never
+pure `file` mode), `codemode` SHALL expose type-checked, frozen
+`alan.propose(action)` for bounded, non-mutating `edit_file`, `write_file`, and
+`mcp_call` proposals under a narrowing-only `max_proposals` ceiling. The worker
+SHALL NOT write files, run shells, or call mutating MCP tools. Aborted runs
+SHALL discard all proposals fail-closed while preserving Host-observed taint.
+
+#### Scenario: Successful script returns validated proposals in preview mode
+- **WHEN** a `codemode` script reads multiple project files, calls `alan.propose` for two `edit_file` operations with default preview mode (`dispatch_proposals: false`), and completes cleanly
+- **THEN** no project files are modified during execution
+- **AND** the returned envelope contains the two schema-validated proposals marked `dispatched: false`
+
+#### Scenario: Aborted script discards all pending proposals
+- **WHEN** a `codemode` script calls `alan.propose` once and subsequently throws an unhandled exception or hits `CODEMODE_TIMEOUT`
+- **THEN** zero proposals are dispatched or persisted as executable actions
+- **AND** any taint observed before the abort remains durably recorded
+
+#### Scenario: Proposal count or payload beyond ceiling fails closed
+- **WHEN** a `codemode` script invokes `alan.propose` more times than `max_proposals` (default `16`, hard Host cap `32`) or exceeds per-proposal (`256 KiB`) or cumulative (`1 MiB`) payload limits
+- **THEN** the broker rejects the excess proposal with `CODEMODE_PROPOSAL_LIMIT` (or `CODEMODE_INVALID_ARGS` for a single oversized payload)
+
+#### Scenario: Disallowed kinds fail closed and previews separate secrets from execution
+- **WHEN** a `codemode` script submits a `bash` proposal, a path escape, a guest-supplied `effect_id`, or a valid `write_file` proposal containing a secret token
+- **THEN** `bash` fails closed with `CODEMODE_INVALID_ARGS`, path escapes fail closed with `CODEMODE_PATH_DENIED`, and guest `effect_id`/`effectId` fields are stripped
+- **AND** the preview envelope returned to the Tape projects paths and redacts secrets while the Host-owned unredacted executable proposal side-channel (`ToolExecutionObservations`) remains uncorrupted
+
+### Requirement: Host flushes observed taint before evaluating or dispatching any proposal
+When `dispatch_proposals: true` on a completed script, Alan SHALL durably flush
+`ToolExecutionObservations` into `AgentMachine::mark_context_tainted_durable`
+before staging proposals into `orchestrate_tool_batch_internal`. Dispatched
+proposals SHALL obey active policy, taint egress gates, HITE Yield,
+`PendingToolReplayBatch`, and `ToolEffectLifecycle` without resuming native
+`nshs` VM frames, keeping executable payloads separate from redacted transcripts.
+
+#### Scenario: Reading an untrusted mount and proposing external egress triggers human Yield
+- **WHEN** a `codemode` script reads `/mnt/github/org/repo/issues/42` and proposes a mutating `mcp_call` or a write to `/mnt/term/...` with `dispatch_proposals: true`
+- **THEN** Alan persists `context_tainted = true` with `github_mount` provenance (flushing the rollout recorder) before authorizing the first proposal
+- **AND** the mutating proposal pauses behind explicit single-action human Yield confirmation naming that provenance
+
+#### Scenario: Paused proposal batch resumes cleanly without replaying applied proposals
+- **WHEN** a dispatched batch of three file proposals applies proposal 1 and pauses on a HITE Yield for proposal 2
+- **THEN** resuming after approval executes proposal 2 and proposal 3 through `PendingToolReplayBatch` without re-running the `codemode` script or replaying proposal 1
+- **AND** process-local `mcp_call` inbox entries (`mcpfs-*`) are never persisted across Host restarts and remain fail-closed
+
+#### Scenario: Protected replay payloads keep secrets out of redacted transcripts and reviewers
+- **WHEN** a dispatched file proposal (`edit_file` or `write_file`) containing a locally read secret pauses for confirmation and persists as `pending_tool_replay_batch_v1` across a Host restart
+- **THEN** synthetic Tape `ToolRequest`s, rollout JSONL records, System 1 / Guardian review inputs, confirmation details, audit records, and proposal results/events project paths and redact secret tokens
+- **AND** recovery loads the exact unredacted executable batch from the owner-only (`0600`) `.replay-payloads/<id>.json` file only after SHA-256 and `O_NOFOLLOW` verification succeeds, cleaning up owned payloads only after durably clearing the wait while retaining source-rollout payloads read-only on resume
+
+### Requirement: `codemode` supports budgeted System 1 finite-choice evaluation over `/mnt/llm/system1`
+Inside async scripts on the native `nshs` TypeScript VM worker, `codemode`
+SHALL expose type-checked, frozen `alan.llm.decide({ prompt, choices })` via
+`CodemodeDecisionPort` over `/mnt/llm/system1` and `TaskBudget`, keeping
+`/mnt/llm` read-only in Tool namespaces. Calls SHALL obey narrowing-only
+`max_decisions`, `ConnectionLimits::max_decisions`, and deadlines/cancellation.
+Outputs SHALL remain advisory only and MUST NOT widen grants or bypass policy.
+
+#### Scenario: Bounded System 1 triage runs within decision budget
+- **WHEN** a `codemode` script classifies five items via `alan.llm.decide` with valid `prompt` (`<= 16 KiB`) and `2..=16` unique non-empty `choices` within script, connection, and task limits
+- **THEN** each call resolves through `NamespaceSystem1DecisionPort` over `/mnt/llm/system1` and `stats.decisions_used` reports `5`
+
+#### Scenario: Exceeding decision ceiling fails closed
+- **WHEN** a `codemode` script attempts a decision call beyond `max_decisions` (default `8`, hard cap `16`, atomically reserved pre-call including under `Promise.all`), `ConnectionLimits::max_decisions`, or `TaskBudget` (`LimitExceeded`)
+- **THEN** the Host broker rejects the excess call with `CODEMODE_DECISION_LIMIT` without invoking the upstream provider
+
+#### Scenario: Unbound System 1 or unenforceable generation-only decision limit fails closed
+- **WHEN** `/mnt/llm/system1` is unbound (`Unavailable`) or resolves to a Tier-2 generation-only fallback connection that configures `ConnectionLimits::max_decisions`
+- **THEN** `alan.llm.decide` fails closed before any paid upstream call with `CODEMODE_DECISION_UNAVAILABLE` (or `CODEMODE_DECISION_LIMIT` when the configured decision limit is already exhausted, including `max_decisions = 0`)
+
+### Requirement: `codemode` permits strictly read-only `mcp2fs` queries and taints context
+Inside async scripts on the native `nshs` TypeScript VM worker, `codemode`
+SHALL expose type-checked, frozen
+`alan.mcp.callReadOnly(server, tool, arguments?)` via
+`CodemodeMcpReadOnlyPort` -> `mcp2fs`. Calls SHALL pass live mount grant
+checks, Host-authoritative `ToolCapability::Read`, non-yielding policy, schema
+validation, and read byte budgets before execution, and SHALL record
+`TaintSourceKind::ThirdPartyMcp` before any remote MCP I/O.
+
+#### Scenario: Mutating or unknown-capability MCP tool is rejected inside `codemode`
+- **WHEN** a `codemode` script invokes `alan.mcp.callReadOnly` targeting an MCP tool whose Host-authoritative `McpServerConfig::capability` is `Write`, `Network`, or `Unknown` (even if remote `annotations.readOnlyHint` is `true`)
+- **THEN** the broker rejects the call with `CODEMODE_MCP_NOT_READ_ONLY` and remediation directing the caller to `alan.propose`
+- **AND** no remote MCP request is sent
+
+#### Scenario: Policy requiring human Yield fails closed without suspending the worker
+- **WHEN** active policy requires human approval or denies an `alan.mcp.callReadOnly` target
+- **THEN** the broker rejects the call with `CODEMODE_APPROVAL_REQUIRED` and remediation directing the caller to `alan.propose`
+- **AND** no remote MCP request is sent and the native `nshs` VM worker is not suspended
+
+#### Scenario: Read-only MCP query succeeds and taints context durably
+- **WHEN** a `codemode` script invokes an authorized `ToolCapability::Read` tool on a live mounted `/mnt/mcp/docs` server whose response fits within `max_per_file_bytes`, `max_frame_bytes`, and cumulative read byte budgets
+- **THEN** the broker returns the bounded response to the script and durably records `third_party_mcp` taint via canonical `mcp_<server>_<tool>` (dedicated observation buffer immune to the 512-path cap) and `/mnt/mcp/<server>/tools/<tool>`
+
+#### Scenario: Remote MCP failure after I/O begins still persists third-party MCP taint
+- **WHEN** an authorized `alan.mcp.callReadOnly` call begins remote MCP I/O and subsequently fails, times out, or is cancelled
+- **THEN** `TaintSourceKind::ThirdPartyMcp` remains durably recorded on the Agent Machine and gates subsequent `alan.propose` external egress behind human Yield

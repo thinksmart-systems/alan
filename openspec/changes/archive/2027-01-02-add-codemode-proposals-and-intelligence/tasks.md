@@ -13,6 +13,6 @@
 - [x] 3.3 Add unit and integration tests for decision budget exhaustion, non-read-only MCP rejection, and read-only MCP taint propagation.
 
 ## 4. Verification, PR Review & Archive Readiness
-- [ ] 4.1 Run `just openspec-check`, `just fast-check`, `just arch`, `just deny`, `just guard-no-python`, `just quality`, and full integration test suites.
-- [ ] 4.2 Open focused PR(s) with explicit `Operated runtime:` evidence, pass CI and `@codex review`.
-- [ ] 4.3 After merge, sync delta specs into `openspec/specs/ap-codemode/spec.md` and `openspec/specs/mcp2fs-and-metrics-fileserver/spec.md`, and archive under `openspec/changes/archive/YYYY-MM-DD-add-codemode-proposals-and-intelligence/`.
+- [x] 4.1 Run `just openspec-check`, `just fast-check`, `just arch`, `just deny`, `just guard-no-python`, `just quality`, and full integration test suites.
+- [x] 4.2 Open focused PR(s) with explicit `Operated runtime:` evidence, pass CI and `@codex review`.
+- [x] 4.3 After merge, sync delta specs into `openspec/specs/ap-codemode/spec.md` and `openspec/specs/mcp2fs-and-metrics-fileserver/spec.md`, and archive under `openspec/changes/archive/2027-01-02-add-codemode-proposals-and-intelligence/`.

@@ -85,3 +85,24 @@ File and command calls SHALL validate current policy, schema, authority, budget 
 #### Scenario: Command races a file call
 - **WHEN** a second adapter submits the same effect after an ambiguous timeout
 - **THEN** return the known receipt or mark it unresolved pending reconciliation. Never replay an unknown effect or accept different arguments under the same identity
+
+### Requirement: `codemode` MCP reads and proposals share the canonical `mcp2fs` effect protocol
+`codemode` read-only queries (`alan.mcp.callReadOnly`) and `mcp_call` proposals
+(`alan.propose`) SHALL route exclusively through the canonical `mcp2fs` owner
+(`McpFileServer`) without adding a second MCP channel. Both SHALL enforce live
+mounts, schema validation, policy, and budgets; every dispatched `mcp_call`
+SHALL validate `schema_revision`, mint a fresh Host `Uuid` `effect_id`, and
+reserve `Outcome::Unknown` before remote I/O.
+
+#### Scenario: Drifted `schema_revision` rejects a proposed `mcp_call` fail-closed
+- **WHEN** an MCP server schema changes after a `codemode` script reads `tools/<name>/metadata.json` (64-character lowercase hex SHA-256 `schema_revision`) and `schema.json` and before its `mcp_call` proposal executes
+- **THEN** `mcp2fs` (`Port::prepare_effect`) rejects the proposal due to `schema_revision` mismatch before creating an `mcp-effects` reservation or dispatching remote I/O
+
+#### Scenario: Guest cannot forge or collide an existing `effect_id`
+- **WHEN** a `codemode` script emits an `mcp_call` proposal containing an arbitrary `effect_id` or `effectId` field
+- **THEN** the Host strips and ignores guest-supplied effect identity fields and mints a fresh Host-owned `Uuid` tracked by `mcp-effects/<effect_id>.json`, `Journal`, and `ToolEffectLifecycle`
+
+#### Scenario: Read-only `codemode` MCP query reuses live `mcp2fs` grant, capability, schema, and policy checks
+- **WHEN** a `codemode` script invokes `alan.mcp.callReadOnly` against a mounted `/mnt/mcp/<server>/` tool (across `ReadOnly`, `ReadWrite`, or delegated child mounts)
+- **THEN** `mcp2fs` (`McpFileServer::call_read_only`) verifies live `Bridge::current()` authority, Host-authoritative `McpServerConfig::capability == ToolCapability::Read` (never trusting remote `annotations.readOnlyHint`), non-yielding active policy, and live JSON Schema validation without requiring `ReadWrite` `call` writes
+- **AND** records `TaintSourceKind::ThirdPartyMcp` before any remote MCP I/O
