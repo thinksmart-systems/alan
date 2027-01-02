@@ -342,8 +342,12 @@ impl SmithayCompState {
             .runtime
             .block_on(self.backend.window_render_geometries());
         let mut out = Vec::with_capacity(geometries.len());
-        for (id, output_name, mut rect, _) in geometries {
+        for (id, mut output_name, mut rect, _) in geometries {
             if let Some(toplevel) = self.mapped_toplevels.get(&id) {
+                if let Some((shell_rect, shell_out)) = self.shell_fullscreen_rect(&id) {
+                    rect = shell_rect;
+                    output_name = shell_out;
+                }
                 let surface = toplevel.wl_surface().clone();
                 let geom_loc = with_states(&surface, |states| {
                     states
@@ -378,7 +382,15 @@ impl SmithayCompState {
             }
         }
         self.push_toplevel_popups(&mut out, &toplevels);
-        out.extend(toplevels);
+        if self.has_mapped_shell_window() {
+            out.extend(
+                toplevels
+                    .into_iter()
+                    .filter(|(surf, _, _)| self.is_shell_surface(surf)),
+            );
+        } else {
+            out.extend(toplevels);
+        }
         for target_layer in [Layer::Bottom, Layer::Background] {
             self.push_layer_popups(&mut out, target_layer);
             for (layer_surface, rect, layer) in layers.iter().rev() {
@@ -476,6 +488,18 @@ impl SmithayCompState {
         for (surface, rect, owner_output) in self.stacked_render_targets() {
             sync_surface_tree_outputs(&surface, rect, owner_output.as_deref(), &output_bounds);
         }
+        if self.has_mapped_shell_window() {
+            for (surface, rect, owner_output) in self.mapped_render_targets() {
+                if !self.is_shell_surface(&surface) {
+                    sync_surface_tree_outputs(
+                        &surface,
+                        rect,
+                        owner_output.as_deref(),
+                        &output_bounds,
+                    );
+                }
+            }
+        }
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
             let cursor_rect = WindowRect {
                 x: self.pointer_location.x.round() as i32,
@@ -498,6 +522,9 @@ impl SmithayCompState {
     pub(crate) fn leave_output_for_all_surfaces(&self, output: &Output) {
         for (surface, _, _) in self.stacked_render_targets() {
             leave_surface_tree_output(&surface, output);
+        }
+        for toplevel in self.mapped_toplevels.values() {
+            leave_surface_tree_output(toplevel.wl_surface(), output);
         }
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
             leave_surface_tree_output(cursor_surface, output);
@@ -908,59 +935,6 @@ pub(crate) fn read_fd_with_timeout_and_cancel(
         }
     }
     Some(out)
-}
-
-/// Write bytes to a non-blocking pipe `OwnedFd` with a strict wall-clock deadline so slow or
-/// stalled Wayland clipboard clients can never block the compositor or leak worker threads.
-pub(crate) fn write_fd_with_timeout(
-    fd: std::os::unix::io::OwnedFd,
-    bytes: &[u8],
-    timeout: std::time::Duration,
-) {
-    use std::io::Write;
-    use std::time::Instant;
-
-    use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use smithay::reexports::rustix::fs::{OFlags, fcntl_setfl};
-
-    if fcntl_setfl(&fd, OFlags::NONBLOCK).is_err() {
-        return;
-    }
-    let mut file = std::fs::File::from(fd);
-    let deadline = Instant::now() + timeout;
-    let mut written = 0usize;
-    while written < bytes.len() {
-        match file.write(&bytes[written..]) {
-            Ok(0) => break,
-            Ok(n) => written = written.saturating_add(n),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let ts = Timespec {
-                    tv_sec: rem.as_secs() as i64,
-                    tv_nsec: rem.subsec_nanos() as i64,
-                };
-                let mut fds = [PollFd::new(&file, PollFlags::OUT)];
-                match poll(&mut fds, Some(&ts)) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
-                }
-            }
-            Err(_) => break,
-        }
-    }
-}
-
-/// Return `true` if any offered clipboard MIME type signals a password manager or secret payload.
-pub(crate) fn clipboard_mimes_indicate_sensitive(mimes: &[String]) -> bool {
-    mimes.iter().any(|m| {
-        let lower = m.to_ascii_lowercase();
-        lower == "x-kde-passwordmanagerhint"
-            || lower.contains("password")
-            || lower.contains("secret")
-    })
 }
 
 /// Translate a Smithay `(ModifiersState, Keysym)` pair into an AlanOS [`KeyCombo`].

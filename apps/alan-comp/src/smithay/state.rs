@@ -523,10 +523,14 @@ impl SmithayCompState {
 
         let geometries = self.runtime.block_on(self.backend.window_geometries());
         for (window_id, rect, focused) in geometries {
-            let (target_w, target_h) = match self.surface_bridge.tile_geometry(&window_id) {
-                Some(tile) => (tile.width, tile.height),
-                None => (rect.width, rect.height),
-            };
+            let (target_w, target_h) =
+                if let Some((shell_rect, _)) = self.shell_fullscreen_rect(&window_id) {
+                    (shell_rect.width, shell_rect.height)
+                } else if let Some(tile) = self.surface_bridge.tile_geometry(&window_id) {
+                    (tile.width, tile.height)
+                } else {
+                    (rect.width, rect.height)
+                };
             let desired = (target_w, target_h, focused);
             if self.last_configured.get(&window_id) == Some(&desired) {
                 continue;
@@ -905,10 +909,13 @@ impl SmithayCompState {
 
         match self.runtime.block_on(self.backend.add_window(input)) {
             Ok(meta) => {
-                let rect = meta.rect;
                 self.surface_to_window.insert(obj_id, window_id.clone());
                 self.mapped_toplevels
                     .insert(window_id.clone(), toplevel.clone());
+                let rect = self
+                    .shell_fullscreen_rect(&window_id)
+                    .map(|(r, _)| r)
+                    .unwrap_or(meta.rect);
                 toplevel.with_pending_state(|st| {
                     st.size = Some(Size::from((rect.width as i32, rect.height as i32)));
                     st.states.set(xdg_toplevel::State::Activated);

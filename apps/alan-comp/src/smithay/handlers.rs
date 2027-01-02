@@ -55,10 +55,7 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::{
-    clipboard_mimes_indicate_sensitive, read_toplevel_identity, send_frames_surface_tree,
-    write_fd_with_timeout,
-};
+use crate::smithay::helpers::{read_toplevel_identity, send_frames_surface_tree};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -393,31 +390,33 @@ impl SmithayCompState {
         let Some(parent) = surface.get_parent_surface() else {
             return positioner.get_geometry();
         };
-        let stacked = self.stacked_render_targets();
-        let parent_target = stacked.iter().find(|(surf, _, _)| surf == &parent);
-        let (parent_x, parent_y, owner_output) = match parent_target {
-            Some((_, rect, owner)) => match self.tile_geometry_for_surface(&parent) {
-                Some(tile) => (tile.screen_x, tile.screen_y, owner.as_deref()),
-                None => (rect.x, rect.y, owner.as_deref()),
-            },
-            None => return positioner.get_geometry(),
-        };
-        let parent_geom_loc = if self.tile_geometry_for_surface(&parent).is_some() {
-            smithay::utils::Point::from((0, 0))
+        let (parent_origin_x, parent_origin_y, owner_output) = if let Some(tile) =
+            self.tile_geometry_for_surface(&parent)
+        {
+            let owner = self
+                .mapped_render_targets()
+                .into_iter()
+                .find(|(surf, _, _)| surf == &parent)
+                .and_then(|(_, _, owner)| owner);
+            (tile.screen_x, tile.screen_y, owner)
         } else {
-            with_states(&parent, |states| {
-                states
-                    .cached_state
-                    .get::<SurfaceCachedState>()
-                    .current()
-                    .geometry
-                    .map(|g| g.loc)
-                    .unwrap_or_default()
-            })
+            let stacked = self.stacked_render_targets();
+            let Some((_, rect, owner)) = stacked.into_iter().find(|(surf, _, _)| surf == &parent)
+            else {
+                return positioner.get_geometry();
+            };
+            let parent_geom_loc = with_states(&parent, |states| {
+                let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                guard.current().geometry.map(|g| g.loc).unwrap_or_default()
+            });
+            (
+                rect.x.saturating_add(parent_geom_loc.x),
+                rect.y.saturating_add(parent_geom_loc.y),
+                owner,
+            )
         };
-        let parent_origin_x = parent_x.saturating_add(parent_geom_loc.x);
-        let parent_origin_y = parent_y.saturating_add(parent_geom_loc.y);
         let output = owner_output
+            .as_deref()
             .and_then(|name| self.outputs.get(name))
             .or_else(|| self.outputs.values().next());
         let Some(out) = output else {
@@ -488,6 +487,17 @@ impl SmithayCompState {
                 send_frames_surface_tree(&surface, time);
             }
         }
+        if self.has_mapped_shell_window() {
+            for (surface, _, owner_output) in self.mapped_render_targets() {
+                if !self.is_shell_surface(&surface)
+                    && owner_output
+                        .as_deref()
+                        .is_none_or(|owner| owner == output_name)
+                {
+                    send_frames_surface_tree(&surface, time);
+                }
+            }
+        }
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
             send_frames_surface_tree(cursor_surface, time);
         }
@@ -555,6 +565,52 @@ impl SmithayCompState {
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
     }
+}
+
+fn write_fd_with_timeout(fd: OwnedFd, bytes: &[u8], timeout: Duration) {
+    use std::io::Write;
+    use std::time::Instant;
+
+    use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use smithay::reexports::rustix::fs::{OFlags, fcntl_setfl};
+
+    if fcntl_setfl(&fd, OFlags::NONBLOCK).is_err() {
+        return;
+    }
+    let mut file = std::fs::File::from(fd);
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match file.write(&bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written = written.saturating_add(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let ts = Timespec {
+                    tv_sec: rem.as_secs() as i64,
+                    tv_nsec: rem.subsec_nanos() as i64,
+                };
+                let mut fds = [PollFd::new(&file, PollFlags::OUT)];
+                match poll(&mut fds, Some(&ts)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn clipboard_mimes_indicate_sensitive(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower == "x-kde-passwordmanagerhint"
+            || lower.contains("password")
+            || lower.contains("secret")
+    })
 }
 
 delegate_compositor!(SmithayCompState);

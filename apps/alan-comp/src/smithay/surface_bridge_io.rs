@@ -136,11 +136,6 @@ impl SmithayCompState {
                 {
                     return;
                 }
-                // Smithay `wl_keyboard.key` subtracts the XKB 8 offset; reject invalid values < 8.
-                if keycode < 8 {
-                    tracing::debug!(window_id, keycode, "ignoring routed keycode < 8");
-                    return;
-                }
                 let Some(wl_surface) = self
                     .mapped_toplevels
                     .get(&window_id)
@@ -164,9 +159,11 @@ impl SmithayCompState {
                     KeyState::Released
                 };
                 if let Some(keyboard) = self.seat.get_keyboard() {
+                    // Wire `keycode` is a Linux evdev keycode; Smithay XKB adds +8 and subtracts 8
+                    // when emitting `wl_keyboard.key`.
                     let _ = keyboard.input::<(), _>(
                         self,
-                        Keycode::from(keycode),
+                        Keycode::from(keycode.saturating_add(8)),
                         key_state,
                         serial,
                         time_ms,

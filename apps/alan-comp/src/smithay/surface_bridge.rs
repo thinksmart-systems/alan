@@ -423,6 +423,9 @@ impl SmithayCompState {
                         win_state.tile = None;
                         win_state.exported = false;
                     }
+                    self.last_configured.clear();
+                    self.last_win_gen = 0;
+                    self.sync_layout_to_wayland();
                     self.snapshot_all_external_windows_to_bridge();
                     self.sync_popup_anchors_to_bridge();
                 }
@@ -498,6 +501,71 @@ impl SmithayCompState {
             }
         }
         false
+    }
+
+    /// Return `true` when an authenticated `Board` Shell is connected AND has a mapped Wayland
+    /// toplevel hosting the fullscreen `Board`.
+    pub(crate) fn has_mapped_shell_window(&self) -> bool {
+        self.surface_bridge.shell_connected
+            && self
+                .mapped_toplevels
+                .keys()
+                .any(|id| self.is_shell_window(id))
+    }
+
+    /// Return `true` when `surface` is the root `wl_surface` of a mapped `Board` Shell window.
+    pub(crate) fn is_shell_surface(&self, surface: &WlSurface) -> bool {
+        self.surface_to_window
+            .get(&surface.id())
+            .is_some_and(|id| self.is_shell_window(id))
+    }
+
+    /// Return the full usable output `(WindowRect, Option<output_name>)` for a mapped Shell window
+    /// while the `Board` Shell is connected, keeping `Board` fullscreen across the output.
+    pub(crate) fn shell_fullscreen_rect(
+        &self,
+        window_id: &str,
+    ) -> Option<(WindowRect, Option<String>)> {
+        if !self.surface_bridge.shell_connected || !self.is_shell_window(window_id) {
+            return None;
+        }
+        let owner_name = self
+            .runtime
+            .block_on(self.backend.window_render_geometries())
+            .into_iter()
+            .find(|(id, _, _, _)| id == window_id)
+            .and_then(|(_, out, _, _)| out);
+        let out = owner_name
+            .as_deref()
+            .and_then(|name| self.outputs.get(name))
+            .or_else(|| self.outputs.values().next())?;
+        let name = out.name();
+        let loc = out.current_location();
+        let scale = out.current_scale().fractional_scale().max(0.25);
+        let (phys_w, phys_h) = out
+            .current_mode()
+            .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+            .unwrap_or((1920, 1080));
+        let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+        let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
+        let insets = self
+            .runtime
+            .block_on(self.backend.output_exclusive_insets(&name));
+        let usable_w = log_w
+            .saturating_sub(insets.left as i32 + insets.right as i32)
+            .max(1) as u32;
+        let usable_h = log_h
+            .saturating_sub(insets.top as i32 + insets.bottom as i32)
+            .max(1) as u32;
+        Some((
+            WindowRect {
+                x: loc.x.saturating_add(insets.left as i32),
+                y: loc.y.saturating_add(insets.top as i32),
+                width: usable_w,
+                height: usable_h,
+            },
+            Some(name),
+        ))
     }
 
     /// Return the Shell-assigned [`TileGeometry`] for `parent_surface`, if it is a mapped

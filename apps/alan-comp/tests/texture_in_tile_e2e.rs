@@ -731,13 +731,13 @@ async fn texture_in_tile_frame_export_input_routing_and_shell_restart_survival()
         },
         RoutedInputEvent::Key {
             window_id: foot_window_id.clone(),
-            keycode: 38, // XKB 38 = evdev 30 (KEY_A)
+            keycode: 30, // Linux evdev KEY_A
             pressed: true,
             time_ms: 104,
         },
         RoutedInputEvent::Key {
             window_id: foot_window_id.clone(),
-            keycode: 38,
+            keycode: 30,
             pressed: false,
             time_ms: 105,
         },
