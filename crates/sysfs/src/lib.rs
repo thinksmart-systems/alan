@@ -31,7 +31,8 @@ pub use alan_ap::surface_bridge::{
     self, CompositorToShellMessage, DmaBufPlane, MAX_ROUTED_TEXT_BYTES, MAX_SURFACE_BRIDGE_FDS,
     MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
     SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
-    SurfaceBridgeError, SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat, WindowRect,
+    SurfaceBridgeError, SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat,
+    SurfaceTransform, WindowRect,
 };
 #[cfg(unix)]
 pub use alan_ap::surface_bridge::{PeerCredentials, SurfaceBridgeListener, SurfaceBridgeStream};

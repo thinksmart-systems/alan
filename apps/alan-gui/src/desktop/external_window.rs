@@ -10,19 +10,24 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use alan_ap::surface_bridge::{
     CompositorToShellMessage, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
-    SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
-    SurfaceFrameDescriptor, WindowRect,
+    SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage, SurfaceFrameDescriptor, WindowRect,
 };
-#[cfg(unix)]
-use alan_ap::surface_bridge::{SurfaceBridgeError, SurfaceBridgeStream};
 use nsh_core::prelude::*;
 use tokio::sync::{Notify, mpsc, watch};
+
+#[cfg(unix)]
+#[path = "external_window_client.rs"]
+mod client;
+
+#[cfg(all(test, unix))]
+pub(crate) use client::ExternalWindowClient;
+#[cfg(unix)]
+pub(crate) use client::write_sys_win_close;
 
 use crate::components::*;
 use crate::state::Store;
@@ -92,6 +97,7 @@ struct HubState {
     bridge_socket_dir: Option<PathBuf>,
     windows: BTreeMap<String, ExternalWindowEntry>,
     dismissed_windows: HashSet<String>,
+    last_tile_rects: HashMap<String, WindowRect>,
     popups: HashMap<String, PopupSurfaceState>,
     pending_frames: HashMap<String, IncomingSurfaceFrame>,
     pending_releases: HashMap<String, BTreeSet<u64>>,
@@ -257,6 +263,11 @@ impl ExternalWindowHub {
     }
 
     #[cfg(unix)]
+    fn release_notify_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.release_notify)
+    }
+
+    #[cfg(unix)]
     fn has_pending_release(&self) -> bool {
         self.lock_state()
             .pending_releases
@@ -280,8 +291,8 @@ impl ExternalWindowHub {
     }
 
     /// Record explicit user dismissal of `window_id` so subsequent `FrameReady` ticks never
-    /// recreate its `Board` tile, immediately release any unconsumed pending frame, and return
-    /// the `/mnt/sys/*` socket directory so callers can forward `"close"` over `sys-win.sock`.
+    /// recreate its `Board` tile, immediately notify `alan-comp` (`visible: false`) and release
+    /// any unconsumed pending frame, and return the `/mnt/sys/*` socket directory.
     pub(crate) fn dismiss_window(&self, window_id: &str) -> Option<PathBuf> {
         let (pending_seq, socket_dir) = {
             let mut st = self.lock_state();
@@ -296,6 +307,7 @@ impl ExternalWindowHub {
                 .or_else(resolve_sysfs_socket_dir);
             (seq, dir)
         };
+        let _ = self.send_tile_hidden(window_id);
         if let Some(seq) = pending_seq {
             let _ = self.send_release_frame(window_id, seq);
         }
@@ -318,16 +330,58 @@ impl ExternalWindowHub {
         visible: bool,
         direct_scanout_eligible: bool,
     ) -> bool {
+        let window_id = window_id.into();
         let width = rect.width.clamp(1, MAX_SURFACE_DIMENSION);
         let height = rect.height.clamp(1, MAX_SURFACE_DIMENSION);
+        self.lock_state().last_tile_rects.insert(
+            window_id.clone(),
+            WindowRect {
+                x: rect.x,
+                y: rect.y,
+                width,
+                height,
+            },
+        );
         self.send_message(ShellToCompositorMessage::SetTileGeometry {
-            window_id: window_id.into(),
+            window_id,
             width,
             height,
             screen_x: rect.x,
             screen_y: rect.y,
             visible,
             direct_scanout_eligible,
+        })
+    }
+
+    /// Notify `alan-comp` that an external window tile is no longer visible (unmounted, rebound,
+    /// or dismissed) so GPU child subsurface overlays and direct scanout stop immediately.
+    pub(crate) fn send_tile_hidden(&self, window_id: &str) -> bool {
+        let rect = {
+            let st = self.lock_state();
+            st.last_tile_rects
+                .get(window_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    let (w, h) = st
+                        .windows
+                        .get(window_id)
+                        .map_or((1, 1), |e| (e.width.max(1), e.height.max(1)));
+                    WindowRect {
+                        x: 0,
+                        y: 0,
+                        width: w.min(MAX_SURFACE_DIMENSION),
+                        height: h.min(MAX_SURFACE_DIMENSION),
+                    }
+                })
+        };
+        self.send_message(ShellToCompositorMessage::SetTileGeometry {
+            window_id: window_id.to_string(),
+            width: rect.width.clamp(1, MAX_SURFACE_DIMENSION),
+            height: rect.height.clamp(1, MAX_SURFACE_DIMENSION),
+            screen_x: rect.x,
+            screen_y: rect.y,
+            visible: false,
+            direct_scanout_eligible: false,
         })
     }
 
@@ -385,6 +439,7 @@ impl ExternalWindowHub {
             st.outbound_tx = None;
             st.windows.clear();
             st.dismissed_windows.clear();
+            st.last_tile_rects.clear();
             st.popups.clear();
             st.pending_frames.clear();
             st.pending_releases.clear();
@@ -403,9 +458,10 @@ impl ExternalWindowHub {
             CompositorToShellMessage::FrameReady(desc) => {
                 let window_id = desc.window_id.clone();
                 let seq = desc.seq;
-                let (logical_w, logical_h) = desc
-                    .content_rect
-                    .map_or((desc.width, desc.height), |rect| (rect.width, rect.height));
+                let (logical_w, logical_h) = desc.content_rect.map_or_else(
+                    || desc.transform.transformed_size(desc.width, desc.height),
+                    |rect| (rect.width, rect.height),
+                );
                 let superseded_seq: Option<u64>;
                 let is_dismissed: bool;
                 {
@@ -460,6 +516,7 @@ impl ExternalWindowHub {
                     let mut st = self.lock_state();
                     st.windows.remove(&window_id);
                     st.dismissed_windows.remove(&window_id);
+                    st.last_tile_rects.remove(&window_id);
                     st.pending_frames.remove(&window_id);
                     st.pending_releases.remove(&window_id);
                     st.frame_versions.remove(&window_id);
@@ -512,254 +569,6 @@ pub(crate) fn resolve_surface_bridge_socket_path() -> Option<PathBuf> {
     }
 }
 
-/// Async client managing a single `SurfaceBridgeStream` session and auto-reconnect loop.
-#[cfg(unix)]
-pub(crate) struct ExternalWindowClient;
-
-#[cfg(unix)]
-impl ExternalWindowClient {
-    /// Connect once to `bridge_path`, complete the `Hello` / `HelloAck` handshake, and pump
-    /// inbound compositor frames + outbound Shell commands until disconnect or shutdown.
-    pub(crate) async fn connect_and_run_once(
-        bridge_path: &Path,
-        hub: Arc<ExternalWindowHub>,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) -> Result<(), SurfaceBridgeError> {
-        let stream = SurfaceBridgeStream::connect(bridge_path).await?;
-        let hello = ShellToCompositorMessage::Hello {
-            protocol_version: SURFACE_BRIDGE_PROTOCOL_VERSION,
-            shell_name: "alan-gui".to_string(),
-        };
-        stream.send_shell_message(&hello).await?;
-
-        let (ack, ack_fds) = stream.recv_compositor_message().await?;
-        if !ack_fds.is_empty() {
-            return Err(SurfaceBridgeError::FdCountMismatch {
-                expected: 0,
-                actual: ack_fds.len(),
-            });
-        }
-        let compositor = match ack {
-            CompositorToShellMessage::HelloAck {
-                protocol_version,
-                compositor,
-            } => {
-                if protocol_version != SURFACE_BRIDGE_PROTOCOL_VERSION {
-                    return Err(SurfaceBridgeError::UnsupportedProtocolVersion {
-                        expected: SURFACE_BRIDGE_PROTOCOL_VERSION,
-                        actual: protocol_version,
-                    });
-                }
-                compositor
-            }
-            other => {
-                return Err(SurfaceBridgeError::InvalidMessage(format!(
-                    "expected hello_ack from compositor, got {other:?}"
-                )));
-            }
-        };
-
-        let (outbound_tx, mut outbound_rx) =
-            mpsc::channel::<ShellToCompositorMessage>(OUTBOUND_QUEUE_CAPACITY);
-        hub.set_connected(
-            compositor,
-            bridge_path.parent().map(Path::to_path_buf),
-            outbound_tx,
-        );
-
-        // Run inbound receive and outbound send as two independent full-duplex loops sharing
-        // `Arc<SurfaceBridgeStream>` so outbound commands never cancel an in-flight mid-frame
-        // `recv_compositor_message()` (which would poison the receive direction fail-closed).
-        let stream = Arc::new(stream);
-        let inbound_stream = Arc::clone(&stream);
-        let inbound_hub = Arc::clone(&hub);
-        let inbound_bridge_path = bridge_path.to_path_buf();
-        let inbound_loop = async move {
-            loop {
-                match inbound_stream.recv_compositor_message().await {
-                    Ok((msg, fds)) => {
-                        let new_wid = match &msg {
-                            CompositorToShellMessage::FrameReady(desc)
-                                if inbound_hub.window_entry(&desc.window_id).is_none() =>
-                            {
-                                Some(desc.window_id.clone())
-                            }
-                            _ => None,
-                        };
-                        inbound_hub.handle_compositor_message(msg, fds);
-                        if let Some(wid) = new_wid
-                            && let Some(win_sock) = inbound_bridge_path
-                                .parent()
-                                .map(|dir| dir.join(SYS_WIN_SOCKET_NAME))
-                                .filter(|p| p.exists())
-                        {
-                            let hub_clone = Arc::clone(&inbound_hub);
-                            tokio::spawn(async move {
-                                if let Some(meta) = fetch_sys_win_meta(&win_sock, &wid).await {
-                                    hub_clone.apply_window_metadata(&[meta]);
-                                }
-                            });
-                        }
-                    }
-                    Err(SurfaceBridgeError::Closed) => return Ok(()),
-                    Err(err) => return Err(err),
-                }
-            }
-        };
-
-        let outbound_stream = Arc::clone(&stream);
-        let outbound_hub = Arc::clone(&hub);
-        let release_notify = Arc::clone(&outbound_hub.release_notify);
-        let outbound_loop = async move {
-            loop {
-                while let Some((window_id, seq)) = outbound_hub.take_pending_release() {
-                    outbound_stream
-                        .send_shell_message(&ShellToCompositorMessage::ReleaseFrame {
-                            window_id,
-                            seq,
-                        })
-                        .await?;
-                }
-                let notified = release_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if outbound_hub.has_pending_release() {
-                    continue;
-                }
-                tokio::select! {
-                    biased;
-                    () = &mut notified => continue,
-                    maybe_msg = outbound_rx.recv() => match maybe_msg {
-                        Some(msg) => outbound_stream.send_shell_message(&msg).await?,
-                        None => return Ok(()),
-                    },
-                }
-            }
-        };
-
-        let shutdown_wait = async move {
-            while !*shutdown_rx.borrow() {
-                if shutdown_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
-
-        let result = tokio::select! {
-            biased;
-            () = shutdown_wait => Ok(()),
-            res = inbound_loop => res,
-            res = outbound_loop => res,
-        };
-
-        hub.set_disconnected();
-        result
-    }
-
-    /// Run a resilient auto-reconnect loop against `bridge_path` until `shutdown_rx` signals `true`.
-    pub(crate) async fn run_reconnect_loop(
-        bridge_path: PathBuf,
-        hub: Arc<ExternalWindowHub>,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) {
-        let mut backoff = Duration::from_millis(150);
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            match Self::connect_and_run_once(&bridge_path, Arc::clone(&hub), shutdown_rx.clone())
-                .await
-            {
-                Ok(()) => {
-                    backoff = Duration::from_millis(150);
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        path = %bridge_path.display(),
-                        %err,
-                        "surface bridge disconnected; retrying"
-                    );
-                }
-            }
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                _ = tokio::time::sleep(backoff) => {
-                    backoff = (backoff * 2).min(Duration::from_secs(2));
-                }
-            }
-        }
-    }
-}
-
-/// Fetch `/mnt/sys/win/windows/<window_id>/meta.json` over `sys-win.sock` to enrich tile titles.
-#[cfg(unix)]
-async fn fetch_sys_win_meta(win_sock: &Path, window_id: &str) -> Option<SysWinMeta> {
-    use alan_ap::{Fid, FileServer, ImportedFileServer, OpenMode};
-    use tokio::io::BufReader;
-    use tokio::net::UnixStream;
-
-    let (read_half, write_half) = UnixStream::connect(win_sock).await.ok()?.into_split();
-    let client = ImportedFileServer::new(BufReader::new(read_half), write_half);
-    let fid = Fid::fresh();
-    let names = vec![
-        "windows".to_string(),
-        window_id.to_string(),
-        "meta.json".to_string(),
-    ];
-    client.walk(Fid::ROOT, fid, &names).await.ok()?;
-    if client.open(fid, OpenMode::Read).await.is_err() {
-        let _ = client.clunk(fid).await;
-        return None;
-    }
-    let mut raw = Vec::new();
-    let mut offset = 0u64;
-    loop {
-        match client.read(fid, offset, 8192).await {
-            Ok(chunk) if chunk.is_empty() => break,
-            Ok(chunk) if raw.len().saturating_add(chunk.len()) <= 64 * 1024 => {
-                offset = offset.saturating_add(chunk.len() as u64);
-                raw.extend_from_slice(&chunk);
-            }
-            _ => {
-                let _ = client.clunk(fid).await;
-                return None;
-            }
-        }
-    }
-    let _ = client.clunk(fid).await;
-    serde_json::from_slice(&raw).ok()
-}
-
-/// Write `"close"` to `/mnt/sys/win/windows/<window_id>/ctl` over `sys-win.sock` (commit-on-clunk).
-#[cfg(unix)]
-pub(crate) async fn write_sys_win_close(win_sock: &Path, window_id: &str) -> bool {
-    use alan_ap::{Fid, FileServer, ImportedFileServer, OpenMode};
-    use tokio::io::BufReader;
-    use tokio::net::UnixStream;
-
-    let Ok(stream) = UnixStream::connect(win_sock).await else {
-        return false;
-    };
-    let (read_half, write_half) = stream.into_split();
-    let client = ImportedFileServer::new(BufReader::new(read_half), write_half);
-    let fid = Fid::fresh();
-    let names = vec![
-        "windows".to_string(),
-        window_id.to_string(),
-        "ctl".to_string(),
-    ];
-    if client.walk(Fid::ROOT, fid, &names).await.is_err() {
-        return false;
-    }
-    let wrote = client.open(fid, OpenMode::Write).await.is_ok()
-        && client.write(fid, 0, b"close").await.is_ok();
-    client.clunk(fid).await.is_ok() && wrote
-}
-
 /// Dismiss an external window tile in `Board` and ask `alan-comp` to close it via `/mnt/sys/win`.
 pub(super) fn dismiss_window(window_id: &str) {
     let dir = hub().dismiss_window(window_id);
@@ -777,42 +586,14 @@ pub(super) fn dismiss_window(window_id: &str) {
     let _ = dir;
 }
 
-/// Start the surface-bridge background monitor when `sys-surface-bridge.sock` (or `ALAN_SYSFS_DIR`)
-/// is present on Unix.
-#[cfg(unix)]
-fn start_background_bridge_worker() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    let Some(bridge_path) = resolve_surface_bridge_socket_path() else {
-        return;
-    };
-    if STARTED.set(()).is_err() {
-        return;
-    }
-    let hub_ref = hub();
-    let _ = std::thread::Builder::new()
-        .name("alan-surface-bridge".to_string())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                tracing::warn!("failed to create tokio runtime for surface bridge worker");
-                return;
-            };
-            let (_tx, rx) = watch::channel(false);
-            rt.block_on(ExternalWindowClient::run_reconnect_loop(
-                bridge_path,
-                hub_ref,
-                rx,
-            ));
-        });
-}
-
 #[cfg(not(unix))]
 fn start_background_bridge_worker() {}
 
 /// Install the external-window synchronization bridge onto the `Board` store.
 pub(super) fn install(store: Store) {
+    #[cfg(unix)]
+    client::start_background_bridge_worker();
+    #[cfg(not(unix))]
     start_background_bridge_worker();
     let hub_ref = hub();
     let mut rx = hub_ref.subscribe_sync();

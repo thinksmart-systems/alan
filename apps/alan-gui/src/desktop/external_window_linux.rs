@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use alan_ap::surface_bridge::{
     DmaBufPlane, MAX_ROUTED_TEXT_BYTES, RoutedInputEvent, SurfaceBufferKind,
-    SurfaceFrameDescriptor, SurfacePixelFormat, WindowRect,
+    SurfaceFrameDescriptor, SurfacePixelFormat, SurfaceTransform, WindowRect,
 };
 use gtk::{gdk, glib, prelude::*};
 use nsh_platform_linux::{Components, FocusDirection, NativeComponent, gtk4 as gtk};
@@ -136,6 +136,9 @@ impl ExternalWindowNativeComponent {
 
 impl Drop for ExternalWindowNativeComponent {
     fn drop(&mut self) {
+        if let Some(wid) = self.window_id.get() {
+            let _ = hub().send_tile_hidden(&wid);
+        }
         hub().unregister_frame_wake(self.wake_hook_id);
     }
 }
@@ -148,10 +151,14 @@ impl NativeComponent for ExternalWindowNativeComponent {
     fn set_prop(&mut self, name: &str, value: Option<&serde_json::Value>) {
         match name {
             "windowId" => {
+                let prev = self.window_id.get();
                 let next = value.and_then(|v| v.as_str()).map(ToOwned::to_owned);
-                let changed = self.window_id.get() != next;
+                let changed = prev != next;
                 self.window_id.set(next);
                 if changed {
+                    if let Some(old_wid) = prev {
+                        let _ = hub().send_tile_hidden(&old_wid);
+                    }
                     self.picture.set_paintable(None::<&gdk::Paintable>);
                     self.privacy_banner.set_visible(false);
                 }
@@ -345,7 +352,13 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
             ) {
                 Ok(texture) => {
                     privacy_banner.set_visible(false);
-                    let paintable = paintable_for_texture(texture, desc.content_rect);
+                    let paintable = paintable_for_texture(
+                        texture,
+                        desc.width,
+                        desc.height,
+                        desc.content_rect,
+                        desc.transform,
+                    );
                     picture.set_paintable(Some(&paintable));
                     // `ReleaseFrame` is intentionally deferred to `build_with_release_func` so
                     // `alan-comp` holds the compositor's client buffer reference alive until GTK
@@ -370,8 +383,13 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
             match build_shm_texture(&desc, *stride, *offset, *size, frame.fds) {
                 Ok(texture) => {
                     privacy_banner.set_visible(false);
-                    let paintable =
-                        paintable_for_texture(texture.upcast::<gdk::Texture>(), desc.content_rect);
+                    let paintable = paintable_for_texture(
+                        texture.upcast::<gdk::Texture>(),
+                        desc.width,
+                        desc.height,
+                        desc.content_rect,
+                        desc.transform,
+                    );
                     picture.set_paintable(Some(&paintable));
                 }
                 Err(err) => {
@@ -390,18 +408,28 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
 
 fn paintable_for_texture(
     texture: gdk::Texture,
+    raw_width: u32,
+    raw_height: u32,
     content_rect: Option<WindowRect>,
+    transform: SurfaceTransform,
 ) -> gdk::Paintable {
-    match content_rect {
-        Some(crop) => CroppedTexturePaintable::new(texture, crop).upcast(),
-        None => texture.upcast(),
+    if content_rect.is_none() && transform.is_normal() {
+        return texture.upcast();
     }
+    let (post_w, post_h) = transform.transformed_size(raw_width, raw_height);
+    let crop = content_rect.unwrap_or(WindowRect {
+        x: 0,
+        y: 0,
+        width: post_w,
+        height: post_h,
+    });
+    CroppedTexturePaintable::new(texture, crop, transform).upcast()
 }
 
 mod cropped_paintable {
     use std::cell::OnceCell;
 
-    use alan_ap::surface_bridge::WindowRect;
+    use alan_ap::surface_bridge::{SurfaceTransform, WindowRect};
     use nsh_platform_linux::gtk4 as gtk;
 
     use gtk::gdk::subclass::prelude::*;
@@ -411,6 +439,7 @@ mod cropped_paintable {
     pub(super) struct CroppedTexturePaintableImp {
         pub(super) texture: OnceCell<gdk::Texture>,
         pub(super) crop: OnceCell<WindowRect>,
+        pub(super) transform: OnceCell<SurfaceTransform>,
     }
 
     #[glib::object_subclass]
@@ -463,17 +492,41 @@ mod cropped_paintable {
             if crop.width == 0 || crop.height == 0 || width <= 0.0 || height <= 0.0 {
                 return;
             }
+            let transform = self.transform.get().copied().unwrap_or_default();
             let scale_x = width / f64::from(crop.width);
             let scale_y = height / f64::from(crop.height);
-            let tex_w = f64::from(texture.width()) * scale_x;
-            let tex_h = f64::from(texture.height()) * scale_y;
+            let raw_w = f64::from(texture.width());
+            let raw_h = f64::from(texture.height());
+            let (post_w, post_h) = if transform.swaps_axes() {
+                (raw_h, raw_w)
+            } else {
+                (raw_w, raw_h)
+            };
             let offset_x = -(f64::from(crop.x) * scale_x) as f32;
             let offset_y = -(f64::from(crop.y) * scale_y) as f32;
 
             gtk_snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
             gtk_snapshot.save();
             gtk_snapshot.translate(&graphene::Point::new(offset_x, offset_y));
-            texture.snapshot(snapshot, tex_w, tex_h);
+            gtk_snapshot.scale(scale_x as f32, scale_y as f32);
+            if !transform.is_normal() {
+                gtk_snapshot.translate(&graphene::Point::new(
+                    (post_w * 0.5) as f32,
+                    (post_h * 0.5) as f32,
+                ));
+                if transform.is_flipped() {
+                    gtk_snapshot.scale(-1.0, 1.0);
+                }
+                let angle = transform.clockwise_degrees();
+                if angle != 0.0 {
+                    gtk_snapshot.rotate(angle);
+                }
+                gtk_snapshot.translate(&graphene::Point::new(
+                    -(raw_w * 0.5) as f32,
+                    -(raw_h * 0.5) as f32,
+                ));
+            }
+            texture.snapshot(snapshot, raw_w, raw_h);
             gtk_snapshot.restore();
             gtk_snapshot.pop();
         }
@@ -486,11 +539,12 @@ glib::wrapper! {
 }
 
 impl CroppedTexturePaintable {
-    fn new(texture: gdk::Texture, crop: WindowRect) -> Self {
+    fn new(texture: gdk::Texture, crop: WindowRect, transform: SurfaceTransform) -> Self {
         let obj: Self = glib::Object::new();
         let imp = glib::subclass::types::ObjectSubclassIsExt::imp(&obj);
         let _ = imp.texture.set(texture);
         let _ = imp.crop.set(crop);
+        let _ = imp.transform.set(transform);
         obj
     }
 }

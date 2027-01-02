@@ -129,6 +129,67 @@ pub enum SurfacePixelFormat {
     Xbgr8888,
 }
 
+/// Wayland `wl_surface.set_buffer_transform` orientation applied to present a raw buffer upright.
+///
+/// Mirrors `smithay::utils::Transform` (`transform_point_in` mapping raw buffer pixels `(u, v)`
+/// to upright surface coordinates): rotations are clockwise in screen (y-down) coordinates, and
+/// `Flipped*` applies a horizontal mirror after rotation (`scale(-1, 1)` around center in GSK).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceTransform {
+    #[default]
+    Normal,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+impl SurfaceTransform {
+    /// Returns `true` when no rotation or flip is needed (`SurfaceTransform::Normal`).
+    pub const fn is_normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    /// Returns `true` when the transform swaps width and height (90° or 270° variants).
+    pub const fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            Self::Rotate90 | Self::Rotate270 | Self::Flipped90 | Self::Flipped270
+        )
+    }
+
+    /// Returns `true` for the four horizontally flipped transform variants.
+    pub const fn is_flipped(self) -> bool {
+        matches!(
+            self,
+            Self::Flipped | Self::Flipped90 | Self::Flipped180 | Self::Flipped270
+        )
+    }
+
+    /// Clockwise rotation angle in degrees (`0.0`, `90.0`, `180.0`, or `270.0`).
+    pub const fn clockwise_degrees(self) -> f32 {
+        match self {
+            Self::Normal | Self::Flipped => 0.0,
+            Self::Rotate90 | Self::Flipped90 => 90.0,
+            Self::Rotate180 | Self::Flipped180 => 180.0,
+            Self::Rotate270 | Self::Flipped270 => 270.0,
+        }
+    }
+
+    /// Post-transform dimensions `(width, height)` for a raw buffer of size `(width, height)`.
+    pub const fn transformed_size(self, width: u32, height: u32) -> (u32, u32) {
+        if self.swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+}
+
 /// Single DMA-BUF plane offset and stride metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DmaBufPlane {
@@ -160,11 +221,14 @@ pub struct SurfaceFrameDescriptor {
     pub scale: f32,
     pub format: SurfacePixelFormat,
     pub buffer: SurfaceBufferKind,
-    /// Optional sub-rectangle within the exported buffer (in buffer pixels) matching the
-    /// client's `xdg_surface` window geometry (e.g. excluding CSD drop-shadow margins on
-    /// zero-copy `DMA-BUF` frames). When `None`, the full `width x height` buffer is presented.
+    /// Optional sub-rectangle within the post-transform frame (in upright buffer pixels) matching
+    /// the client's `xdg_surface` window geometry (e.g. excluding CSD drop-shadow margins on
+    /// zero-copy `DMA-BUF` frames). When `None`, the full post-transform frame is presented.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_rect: Option<WindowRect>,
+    /// Wayland `wl_surface.set_buffer_transform` required to present the raw buffer upright.
+    #[serde(default, skip_serializing_if = "SurfaceTransform::is_normal")]
+    pub transform: SurfaceTransform,
     /// When `true`, Privacy Shield redacted this frame and **zero** fds may be attached.
     pub privacy_redacted: bool,
 }
@@ -198,12 +262,12 @@ impl SurfaceFrameDescriptor {
                     "content_rect must have x>=0, y>=0, width>0, height>0, got {rect:?}"
                 )));
             }
+            let (post_w, post_h) = self.transform.transformed_size(self.width, self.height);
             let x_end = u64::from(rect.x as u32).saturating_add(u64::from(rect.width));
             let y_end = u64::from(rect.y as u32).saturating_add(u64::from(rect.height));
-            if x_end > u64::from(self.width) || y_end > u64::from(self.height) {
+            if x_end > u64::from(post_w) || y_end > u64::from(post_h) {
                 return Err(SurfaceBridgeError::InvalidMessage(format!(
-                    "content_rect {rect:?} exceeds frame bounds {}x{}",
-                    self.width, self.height
+                    "content_rect {rect:?} exceeds transformed frame bounds {post_w}x{post_h}"
                 )));
             }
         }

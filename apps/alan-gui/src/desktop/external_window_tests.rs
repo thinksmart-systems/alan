@@ -11,7 +11,7 @@ use std::time::Duration;
 use alan_ap::surface_bridge::{
     CompositorToShellMessage, PopupSurfaceState, RoutedInputEvent, SURFACE_BRIDGE_PROTOCOL_VERSION,
     ShellToCompositorMessage, SurfaceBridgeListener, SurfaceBufferKind, SurfaceFrameDescriptor,
-    SurfacePixelFormat, WindowRect,
+    SurfacePixelFormat, SurfaceTransform, WindowRect,
 };
 use tokio::sync::watch;
 
@@ -162,6 +162,7 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
                     width: 1,
                     height: 2,
                 }),
+                transform: SurfaceTransform::Normal,
                 privacy_redacted: false,
             }),
             &[backing.as_fd()],
@@ -263,6 +264,7 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
                     size: 16,
                 },
                 content_rect: None,
+                transform: SurfaceTransform::Normal,
                 privacy_redacted: true,
             }),
             &[],
@@ -374,6 +376,7 @@ async fn external_window_client_round_trip_frames_input_and_reconnects_after_com
                     width: 1,
                     height: 2,
                 }),
+                transform: SurfaceTransform::Normal,
                 privacy_redacted: false,
             }),
             &[backing.as_fd()],
@@ -728,6 +731,7 @@ async fn dismiss_window_prevents_recreation_releases_frames_and_writes_sys_win_c
                 size: 16,
             },
             content_rect: None,
+            transform: SurfaceTransform::Normal,
             privacy_redacted: false,
         })
     };
@@ -743,15 +747,77 @@ async fn dismiss_window_prevents_recreation_releases_frames_and_writes_sys_win_c
         let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
     }
 
-    // Dismiss w-1: hidden from visible_window_entries, unconsumed frame 1 released immediately.
+    // Report a live tile rect, then dismiss w-1: hidden from visible_window_entries,
+    // emits ReleaseFrame(1) AND SetTileGeometry(visible: false, direct_scanout_eligible: false).
+    assert!(hub.send_tile_geometry(
+        "w-1",
+        WindowRect {
+            x: 40,
+            y: 20,
+            width: 640,
+            height: 480,
+        },
+        true,
+        true,
+    ));
+    assert_eq!(
+        server
+            .recv_shell_message()
+            .await
+            .expect("recv visible geom"),
+        ShellToCompositorMessage::SetTileGeometry {
+            window_id: "w-1".to_string(),
+            width: 640,
+            height: 480,
+            screen_x: 40,
+            screen_y: 20,
+            visible: true,
+            direct_scanout_eligible: true,
+        }
+    );
+
     let resolved_dir = hub.dismiss_window("w-1").expect("socket dir");
     assert_eq!(resolved_dir, sock_dir.path());
     assert!(hub.visible_window_entries().is_empty());
-    assert_eq!(
-        server.recv_shell_message().await.expect("recv release 1"),
-        ShellToCompositorMessage::ReleaseFrame {
+    let dismiss_msgs = [
+        server.recv_shell_message().await.expect("recv dismiss 1"),
+        server.recv_shell_message().await.expect("recv dismiss 2"),
+    ];
+    assert!(
+        dismiss_msgs.contains(&ShellToCompositorMessage::ReleaseFrame {
             window_id: "w-1".to_string(),
             seq: 1,
+        }),
+        "expected ReleaseFrame(1), got {dismiss_msgs:?}"
+    );
+    assert!(
+        dismiss_msgs.contains(&ShellToCompositorMessage::SetTileGeometry {
+            window_id: "w-1".to_string(),
+            width: 640,
+            height: 480,
+            screen_x: 40,
+            screen_y: 20,
+            visible: false,
+            direct_scanout_eligible: false,
+        }),
+        "expected hidden SetTileGeometry, got {dismiss_msgs:?}"
+    );
+
+    // Direct send_tile_hidden (used by GTK widget drop/rebind) also sends visible: false.
+    assert!(hub.send_tile_hidden("w-1"));
+    assert_eq!(
+        server
+            .recv_shell_message()
+            .await
+            .expect("recv direct hidden"),
+        ShellToCompositorMessage::SetTileGeometry {
+            window_id: "w-1".to_string(),
+            width: 640,
+            height: 480,
+            screen_x: 40,
+            screen_y: 20,
+            visible: false,
+            direct_scanout_eligible: false,
         }
     );
 
@@ -777,7 +843,7 @@ async fn dismiss_window_prevents_recreation_releases_frames_and_writes_sys_win_c
         vec![("windows/w-1/ctl".to_string(), b"close".to_vec())]
     );
 
-    // WindowRemoved clears dismissed marker so a future window with id "w-1" appears again.
+    // WindowRemoved clears dismissed marker so a future rotated window "w-1" appears with swapped size.
     server
         .send_compositor_message(
             &CompositorToShellMessage::WindowRemoved {
@@ -792,15 +858,42 @@ async fn dismiss_window_prevents_recreation_releases_frames_and_writes_sys_win_c
         assert!(tokio::time::Instant::now() < remove_deadline);
         let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
     }
+    let rotated_backing = tempfile::tempfile().expect("rotated backing");
+    let mut rotated_file = rotated_backing;
+    rotated_file.write_all(&[0u8; 32]).expect("write 4x2");
     server
-        .send_compositor_message(&make_frame(3), &[backing.as_fd()])
+        .send_compositor_message(
+            &CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+                window_id: "w-1".to_string(),
+                seq: 3,
+                width: 4,
+                height: 2,
+                scale: 1.0,
+                format: SurfacePixelFormat::Argb8888,
+                buffer: SurfaceBufferKind::Shm {
+                    stride: 16,
+                    offset: 0,
+                    size: 32,
+                },
+                content_rect: None,
+                transform: SurfaceTransform::Rotate90,
+                privacy_redacted: false,
+            }),
+            &[rotated_file.as_fd()],
+        )
         .await
-        .expect("send frame 3");
+        .expect("send rotated frame 3");
     let reappear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while hub.visible_window_entries().is_empty() {
         assert!(tokio::time::Instant::now() < reappear_deadline);
         let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
     }
+    let rotated_entry = hub.window_entry("w-1").expect("rotated w-1");
+    assert_eq!(
+        (rotated_entry.width, rotated_entry.height),
+        (2, 4),
+        "Rotate90 without content_rect must report swapped dimensions"
+    );
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;

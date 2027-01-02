@@ -14,7 +14,7 @@ use crate::surface_bridge::{
     MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
     SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
     SurfaceBridgeError, SurfaceBridgeListener, SurfaceBridgeStream, SurfaceBufferKind,
-    SurfaceFrameDescriptor, SurfacePixelFormat, WindowRect,
+    SurfaceFrameDescriptor, SurfacePixelFormat, SurfaceTransform, WindowRect,
 };
 
 fn make_short_socket_dir() -> TempDir {
@@ -109,6 +109,7 @@ async fn shm_frame_round_trip_transfers_real_fd_with_cloexec_and_pixel_bytes() {
             size: 16,
         },
         content_rect: None,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: false,
     });
     server
@@ -242,6 +243,7 @@ async fn shm_frame_round_trip_transfers_real_fd_with_cloexec_and_pixel_bytes() {
             ],
         },
         content_rect: None,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: false,
     });
     server
@@ -288,6 +290,7 @@ async fn privacy_redacted_frame_forbids_attached_fds_on_send_and_recv() {
             }],
         },
         content_rect: None,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: true,
     });
 
@@ -385,6 +388,7 @@ async fn validation_bounds_and_fail_closed_guards_reject_malformed_inputs() {
             ],
         },
         content_rect: None,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: false,
     });
     assert!(matches!(
@@ -449,6 +453,7 @@ async fn validation_bounds_and_fail_closed_guards_reject_malformed_inputs() {
             ],
         },
         content_rect: None,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: false,
     });
     assert!(matches!(
@@ -599,6 +604,7 @@ fn content_rect_validation_enforces_non_negative_non_empty_in_bounds_crop() {
             }],
         },
         content_rect,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: false,
     };
 
@@ -667,4 +673,34 @@ fn content_rect_validation_enforces_non_negative_non_empty_in_bounds_crop() {
     assert!(!no_crop_json.contains("content_rect"));
     let parsed: SurfaceFrameDescriptor = serde_json::from_str(&no_crop_json).expect("deserialize");
     assert_eq!(parsed.content_rect, None);
+    assert_eq!(parsed.transform, SurfaceTransform::Normal);
+    assert!(!no_crop_json.contains("transform"));
+
+    // Rotated 90° buffer (100x80 raw -> 80x100 post-transform): content_rect validates against 80x100.
+    let mut rotated = make_desc(Some(WindowRect {
+        x: 0,
+        y: 10,
+        width: 80,
+        height: 90,
+    }));
+    rotated.transform = SurfaceTransform::Rotate90;
+    assert!(rotated.validate().is_ok());
+
+    let mut rotated_oob = make_desc(Some(WindowRect {
+        x: 0,
+        y: 0,
+        width: 81,
+        height: 80,
+    }));
+    rotated_oob.transform = SurfaceTransform::Rotate270;
+    assert!(matches!(
+        rotated_oob.validate(),
+        Err(SurfaceBridgeError::InvalidMessage(_))
+    ));
+
+    let rotated_json = serde_json::to_string(&rotated).expect("serialize rotated");
+    assert!(rotated_json.contains("\"transform\":\"rotate90\""));
+    let parsed_rotated: SurfaceFrameDescriptor =
+        serde_json::from_str(&rotated_json).expect("deserialize rotated");
+    assert_eq!(parsed_rotated.transform, SurfaceTransform::Rotate90);
 }

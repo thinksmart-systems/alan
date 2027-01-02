@@ -10,7 +10,7 @@ use std::os::fd::OwnedFd;
 
 use alan_sysfs::surface_bridge::{
     DmaBufPlane, MAX_SURFACE_BRIDGE_FDS, MAX_SURFACE_DIMENSION, RoutedInputEvent,
-    SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat,
+    SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat, SurfaceTransform,
 };
 use alan_sysfs::{SysCompositorBackend, WinControlCommand, WindowRect};
 use smithay::backend::allocator::{Buffer as AllocatorBuffer, Fourcc};
@@ -581,6 +581,7 @@ pub(crate) fn build_redacted_descriptor(
             size,
         },
         content_rect: None,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: true,
     })
 }
@@ -642,6 +643,7 @@ pub(crate) fn extract_surface_frame_for_export(
                 planes,
             },
             content_rect,
+            transform: SurfaceTransform::Normal,
             privacy_redacted: false,
         };
         desc.validate().ok()?;
@@ -668,6 +670,7 @@ pub(crate) fn extract_surface_frame_for_export(
         format: pixel_format,
         buffer: buffer_kind,
         content_rect: None,
+        transform: SurfaceTransform::Normal,
         privacy_redacted: false,
     };
     desc.validate().ok()?;
