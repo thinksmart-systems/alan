@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_os = "linux"))]
 use alan_comp::AlanCompBackend;
-use alan_comp::AlanCompConfig;
+use alan_comp::{AlanCompConfig, GreeterLaunchSpec};
 use alan_sysfs::SysMountPolicy;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -60,6 +60,30 @@ struct CliArgs {
     /// Print the canonical default `alan-comp.toml` configuration to stdout and exit.
     #[arg(long = "print-default-config")]
     print_default_config: bool,
+    /// Run as an isolated minimal greeter compositor (no `/mnt/sys/*` or surface bridge),
+    /// spawning the command after `--` and exiting when it exits.
+    #[arg(long = "greeter")]
+    greeter: bool,
+    /// Perform non-fatal Plymouth DRM handover (`plymouth deactivate` on DRM startup,
+    /// `plymouth quit --retain-splash` after the first presented DRM frame).
+    #[arg(long = "plymouth-handover")]
+    plymouth_handover: bool,
+    /// Greeter child command and arguments passed after `--` when `--greeter` is set.
+    #[arg(last = true, value_name = "GREETER_CMD")]
+    greeter_cmd: Vec<String>,
+}
+
+fn resolve_greeter_spec(
+    greeter: bool,
+    greeter_cmd: Vec<String>,
+) -> Result<Option<GreeterLaunchSpec>> {
+    if greeter {
+        Ok(Some(GreeterLaunchSpec::from_argv(greeter_cmd)?))
+    } else if !greeter_cmd.is_empty() {
+        bail!("trailing `-- <greeter-cmd>` requires `--greeter`");
+    } else {
+        Ok(None)
+    }
 }
 
 fn resolve_socket_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -88,7 +112,7 @@ const fn resolve_policy(read_only: bool, privileged_shell: bool) -> SysMountPoli
 }
 
 fn main() -> Result<()> {
-    let args = CliArgs::parse();
+    let mut args = CliArgs::parse();
     if args.print_default_config {
         let mut out = std::io::stdout().lock();
         out.write_all(AlanCompConfig::default_toml().as_bytes())
@@ -99,7 +123,15 @@ fn main() -> Result<()> {
 
     init_tracing();
 
-    let config = AlanCompConfig::load(args.config.as_deref())?;
+    let greeter_spec = resolve_greeter_spec(args.greeter, std::mem::take(&mut args.greeter_cmd))?;
+    let config = if greeter_spec.is_some() {
+        match args.config.as_deref() {
+            Some(path) => AlanCompConfig::load(Some(path))?,
+            None => AlanCompConfig::default(),
+        }
+    } else {
+        AlanCompConfig::load(args.config.as_deref())?
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -107,10 +139,13 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        run_linux(args, config, runtime.handle().clone())
+        run_linux(args, config, greeter_spec, runtime.handle().clone())
     }
     #[cfg(not(target_os = "linux"))]
     {
+        if greeter_spec.is_some() {
+            bail!("alan-comp --greeter requires Linux (Smithay)");
+        }
         runtime.block_on(async move {
             match args.backend {
                 CompositorBackendKind::Headless => run_headless_non_linux(args, config).await,
@@ -139,10 +174,19 @@ fn init_tracing() {
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux(args: CliArgs, config: AlanCompConfig, runtime: tokio::runtime::Handle) -> Result<()> {
+fn run_linux(
+    args: CliArgs,
+    config: AlanCompConfig,
+    greeter_cmd: Option<GreeterLaunchSpec>,
+    runtime: tokio::runtime::Handle,
+) -> Result<()> {
     use alan_comp::smithay::{BackendKind, SmithayRunOptions, run_backend};
 
-    let socket_dir = resolve_socket_dir(args.socket_dir)?;
+    let socket_dir = if greeter_cmd.is_some() {
+        None
+    } else {
+        Some(resolve_socket_dir(args.socket_dir)?)
+    };
     let policy = resolve_policy(args.read_only, args.privileged_shell);
     let kind = match args.backend {
         CompositorBackendKind::Headless => BackendKind::Headless,
@@ -154,6 +198,8 @@ fn run_linux(args: CliArgs, config: AlanCompConfig, runtime: tokio::runtime::Han
         socket_dir,
         policy,
         wayland_socket: args.wayland_socket,
+        greeter_cmd,
+        plymouth_handover: args.plymouth_handover,
     };
     // Run Smithay/Winit directly on the OS main thread (Winit requires main-thread EventLoop).
     run_backend(kind, opts, runtime)
@@ -225,6 +271,9 @@ mod tests {
         assert!(!defaults.read_only);
         assert!(!defaults.privileged_shell);
         assert!(!defaults.print_default_config);
+        assert!(!defaults.greeter);
+        assert!(!defaults.plymouth_handover);
+        assert!(defaults.greeter_cmd.is_empty());
 
         let parsed = CliArgs::try_parse_from([
             "alan-comp",
@@ -253,5 +302,37 @@ mod tests {
             SysMountPolicy::privileged_shell()
         );
         assert_eq!(resolve_policy(false, false), SysMountPolicy::read_write());
+    }
+
+    #[test]
+    fn parses_greeter_and_plymouth_handover_flags_and_validates_trailing_cmd() {
+        let greeter = CliArgs::try_parse_from([
+            "alan-comp",
+            "--greeter",
+            "--plymouth-handover",
+            "--backend",
+            "headless",
+            "--",
+            "alan-greeter",
+            "--mode",
+            "greeter",
+        ])
+        .unwrap_or_else(|e| panic!("parse greeter flags: {e}"));
+        assert!(greeter.greeter);
+        assert!(greeter.plymouth_handover);
+        assert_eq!(greeter.backend, CompositorBackendKind::Headless);
+        let spec = resolve_greeter_spec(greeter.greeter, greeter.greeter_cmd)
+            .unwrap_or_else(|e| panic!("resolve greeter spec: {e}"))
+            .unwrap_or_else(|| panic!("expected Some(GreeterLaunchSpec)"));
+        assert_eq!(spec.program, "alan-greeter");
+        assert_eq!(spec.args, vec!["--mode", "greeter"]);
+
+        assert!(resolve_greeter_spec(true, Vec::new()).is_err());
+        assert!(resolve_greeter_spec(false, vec!["alan-greeter".to_string()]).is_err());
+        assert!(
+            resolve_greeter_spec(false, Vec::new())
+                .unwrap_or_else(|e| panic!("normal session: {e}"))
+                .is_none()
+        );
     }
 }

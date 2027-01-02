@@ -26,11 +26,13 @@ use smithay::reexports::wayland_server::Display;
 use smithay::utils::{Physical, Rectangle, Size, Transform};
 use tokio::runtime::Handle;
 
+use crate::boot::BACKDROP_CLEAR_RGBA;
 use crate::layout::OutputConfig;
 use crate::smithay::state::{ClientState, SmithayCompState};
 use crate::smithay::{
-    SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
-    start_surface_bridge, start_sysfs_service,
+    SmithayRunOptions, bind_wayland_socket, install_termination_signal, poll_greeter_child_exited,
+    shutdown_sysfs_service, spawn_greeter_child, start_surface_bridge, start_sysfs_service,
+    terminate_greeter_child,
 };
 use crate::state::{
     DEFAULT_HEADLESS_HEIGHT, DEFAULT_HEADLESS_OUTPUT, DEFAULT_HEADLESS_REFRESH_MHZ,
@@ -65,6 +67,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         "headless",
         &opts.config.input,
     );
+    state.set_greeter_mode(opts.greeter_cmd.is_some());
 
     state.register_output(OutputConfig {
         name: DEFAULT_HEADLESS_OUTPUT.to_string(),
@@ -113,6 +116,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         .context("allocate Pixman offscreen image")?;
 
     let mut bridge = start_surface_bridge(&opts, &runtime, loop_signal.clone())?;
+    let mut greeter_child = spawn_greeter_child(opts.greeter_cmd.as_ref(), &wayland_socket_name)?;
 
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
@@ -126,7 +130,8 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
 
     tracing::info!(
         wayland_display = %wayland_socket_name,
-        socket_dir = %opts.socket_dir.display(),
+        greeter_mode = opts.greeter_cmd.is_some(),
+        socket_dir = ?opts.socket_dir,
         writable = opts.policy.writable,
         privileged_shell = opts.policy.privileged_shell,
         "alan-comp headless Wayland + Pixman compositor ready"
@@ -136,6 +141,16 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     let mut next_frame_at = Instant::now();
     let result = (|| -> Result<()> {
         while running.load(Ordering::Acquire) {
+            if let Some(status) = poll_greeter_child_exited(&mut greeter_child) {
+                tracing::info!(
+                    ?status,
+                    "greeter child exited; stopping headless compositor"
+                );
+                if !status.success() {
+                    anyhow::bail!("greeter child exited abnormally: {status}");
+                }
+                break;
+            }
             let wait = next_frame_at.saturating_duration_since(Instant::now());
             event_loop
                 .dispatch(Some(wait), &mut state)
@@ -144,7 +159,9 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .dispatch_clients(&mut state)
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
-            state.drain_surface_bridge(&mut bridge);
+            if let Some(ref mut bridge_server) = bridge {
+                state.drain_surface_bridge(bridge_server);
+            }
             state.pending_dpms_changes.clear();
             for (output_name, width, height, _refresh_mhz) in
                 std::mem::take(&mut state.pending_mode_changes)
@@ -185,7 +202,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     })();
 
     tracing::info!("shutting down alan-comp headless Wayland compositor");
-    bridge.shutdown(&runtime);
+    terminate_greeter_child(&mut greeter_child);
+    if let Some(bridge_server) = bridge {
+        bridge_server.shutdown(&runtime);
+    }
     shutdown_sysfs_service(&runtime, watcher_task, service);
     result
 }
@@ -223,7 +243,7 @@ fn render_headless_frame(
     }
 
     if let Ok(mut frame) = renderer.render(&mut target, size, Transform::Normal) {
-        let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);
+        let _ = frame.clear(Color32F::from(BACKDROP_CLEAR_RGBA), &[damage]);
         let _ = draw_render_elements(&mut frame, render_scale, &elements, &[damage]);
         let _ = frame.finish();
     }

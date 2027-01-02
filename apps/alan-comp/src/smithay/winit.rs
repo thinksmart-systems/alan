@@ -33,11 +33,13 @@ use smithay::utils::{Rectangle, Transform};
 use smithay::wayland::compositor::with_states;
 use tokio::runtime::Handle;
 
+use crate::boot::BACKDROP_CLEAR_RGBA;
 use crate::layout::OutputConfig;
 use crate::smithay::state::{ClientState, SmithayCompState};
 use crate::smithay::{
-    SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
-    start_surface_bridge, start_sysfs_service,
+    SmithayRunOptions, bind_wayland_socket, install_termination_signal, poll_greeter_child_exited,
+    shutdown_sysfs_service, spawn_greeter_child, start_surface_bridge, start_sysfs_service,
+    terminate_greeter_child,
 };
 
 const WINIT_OUTPUT_NAME: &str = "WINIT-1";
@@ -74,6 +76,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         "winit",
         &opts.config.input,
     );
+    state.set_greeter_mode(opts.greeter_cmd.is_some());
 
     let initial_size = winit_backend.window_size();
     let mut host_scale = winit_backend.scale_factor();
@@ -114,6 +117,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("register Wayland display poll source: {err}"))?;
 
     let mut bridge = start_surface_bridge(&opts, &runtime, loop_signal.clone())?;
+    let mut greeter_child = spawn_greeter_child(opts.greeter_cmd.as_ref(), &wayland_socket_name)?;
 
     let running = Arc::new(AtomicBool::new(true));
     let signal_running = Arc::clone(&running);
@@ -127,7 +131,8 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
 
     tracing::info!(
         wayland_display = %wayland_socket_name,
-        socket_dir = %opts.socket_dir.display(),
+        greeter_mode = opts.greeter_cmd.is_some(),
+        socket_dir = ?opts.socket_dir,
         "alan-comp Winit nested Wayland compositor ready"
     );
 
@@ -135,6 +140,13 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     let mut next_frame_at = Instant::now();
     let result = (|| -> Result<()> {
         while running.load(Ordering::Acquire) {
+            if let Some(status) = poll_greeter_child_exited(&mut greeter_child) {
+                tracing::info!(?status, "greeter child exited; stopping Winit compositor");
+                if !status.success() {
+                    anyhow::bail!("greeter child exited abnormally: {status}");
+                }
+                break;
+            }
             let mut close_requested = false;
             let status = winit_loop.dispatch_new_events(|event| match event {
                 WinitEvent::Resized { size, scale_factor } => {
@@ -208,7 +220,9 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .dispatch_clients(&mut state)
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
-            state.drain_surface_bridge(&mut bridge);
+            if let Some(ref mut bridge_server) = bridge {
+                state.drain_surface_bridge(bridge_server);
+            }
             state.pending_dpms_changes.clear();
             for (output_name, width, height, _refresh_mhz) in
                 std::mem::take(&mut state.pending_mode_changes)
@@ -301,7 +315,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                     if let Ok(mut frame) =
                         renderer.render(&mut framebuffer, size, Transform::Flipped180)
                     {
-                        let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);
+                        let _ = frame.clear(Color32F::from(BACKDROP_CLEAR_RGBA), &[damage]);
                         let _ =
                             draw_render_elements(&mut frame, render_scale, &elements, &[damage]);
                         let _ = frame.finish();
@@ -320,7 +334,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     })();
 
     tracing::info!("shutting down alan-comp Winit Wayland compositor");
-    bridge.shutdown(&runtime);
+    terminate_greeter_child(&mut greeter_child);
+    if let Some(bridge_server) = bridge {
+        bridge_server.shutdown(&runtime);
+    }
     shutdown_sysfs_service(&runtime, watcher_task, service);
     result
 }

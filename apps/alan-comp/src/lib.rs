@@ -9,6 +9,7 @@
 //!   `/mnt/sys/{win,security,input,clipboard,display}` domains plus typed [`CompositorCommand`]
 //!   notifications for future Wayland/DRM backends.
 
+pub mod boot;
 pub mod command;
 pub mod config;
 pub mod layout;
@@ -16,6 +17,9 @@ pub mod layout;
 pub mod smithay;
 pub mod state;
 
+pub use boot::{
+    BACKDROP_CLEAR_RGBA, DEFAULT_PLYMOUTH_PID_PATH, GreeterLaunchSpec, PlymouthHandover,
+};
 pub use command::{CompositorCommand, CompositorCommandReceiver};
 pub use config::{
     AlanCompConfig, BUILTIN_KEYBINDINGS, BuiltinKeybinding, DEFAULT_SYSTEM_CONFIG_PATH,

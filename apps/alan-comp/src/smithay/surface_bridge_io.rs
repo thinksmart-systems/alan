@@ -43,6 +43,9 @@ use crate::smithay::surface_bridge_shm::{
 
 impl SmithayCompState {
     pub(crate) fn handle_routed_input(&mut self, event: RoutedInputEvent) {
+        if self.is_session_locked() {
+            return;
+        }
         self.record_physical_activity();
         match event {
             RoutedInputEvent::KeyboardFocus { window_id } => match window_id {
