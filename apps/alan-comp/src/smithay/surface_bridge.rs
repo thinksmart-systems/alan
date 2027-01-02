@@ -165,6 +165,11 @@ impl SurfaceBridgeState {
         }
         self.windows.get(window_id).and_then(|st| st.tile)
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_shell_connected_for_test(&mut self, connected: bool) {
+        self.shell_connected = connected;
+    }
 }
 
 /// Background Tokio listener managing `<socket_dir>/sys-surface-bridge.sock` (`0700`/`0600`).
@@ -872,7 +877,7 @@ impl SmithayCompState {
         }
     }
 
-    fn handle_shell_bridge_message(&mut self, msg: ShellToCompositorMessage) {
+    pub(crate) fn handle_shell_bridge_message(&mut self, msg: ShellToCompositorMessage) {
         match msg {
             ShellToCompositorMessage::Hello { .. } => {}
             ShellToCompositorMessage::SetTileGeometry {

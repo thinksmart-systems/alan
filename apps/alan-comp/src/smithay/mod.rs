@@ -16,6 +16,8 @@ mod helpers;
 pub mod state;
 pub mod surface_bridge;
 mod surface_bridge_io;
+#[cfg(test)]
+mod surface_bridge_tests;
 pub mod winit;
 
 use std::path::PathBuf;

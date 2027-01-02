@@ -78,6 +78,7 @@ impl SmithayCompState {
                 {
                     return;
                 }
+                self.release_shell_pointer_grab(time_ms);
                 self.ensure_pointer_on_window(&window_id, time_ms);
                 if pressed {
                     let _ = self
@@ -117,6 +118,7 @@ impl SmithayCompState {
                 {
                     return;
                 }
+                self.release_shell_pointer_grab(time_ms);
                 self.ensure_pointer_on_window(&window_id, time_ms);
                 let frame = AxisFrame::new(time_ms)
                     .source(AxisSource::Continuous)
@@ -204,10 +206,32 @@ impl SmithayCompState {
         }
     }
 
+    /// Release an active Smithay pointer grab (such as the implicit `ClickGrab` created when a
+    /// physical mouse press hits the fullscreen `Board` Shell) before replaying routed tile
+    /// pointer events onto an external window, without disturbing grabs owned by external clients.
+    fn release_shell_pointer_grab(&mut self, time_ms: u32) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if !pointer.is_grabbed() {
+            return;
+        }
+        let grab_is_on_shell = pointer
+            .grab_start_data()
+            .and_then(|start| start.focus.map(|(surf, _)| surf))
+            .or_else(|| pointer.current_focus())
+            .is_some_and(|surf| self.is_shell_surface(&root_surface_of(&surf)));
+        if grab_is_on_shell {
+            let serial = SERIAL_COUNTER.next_serial();
+            pointer.unset_grab(self, serial, time_ms);
+        }
+    }
+
     fn route_pointer_motion_to_window(&mut self, window_id: &str, x: f64, y: f64, time_ms: u32) {
         if self.is_shell_window(window_id) {
             return;
         }
+        self.release_shell_pointer_grab(time_ms);
         let Some(wl_surface) = self
             .mapped_toplevels
             .get(window_id)
@@ -278,7 +302,19 @@ impl SmithayCompState {
                         .is_some_and(|id| id == window_id)
             });
         if !already_on_window {
-            self.route_pointer_motion_to_window(window_id, 0.0, 0.0, time_ms);
+            let (rel_x, rel_y) = self
+                .surface_bridge
+                .tile_geometry(window_id)
+                .map(|tile| {
+                    let max_x = f64::from(tile.width.saturating_sub(1));
+                    let max_y = f64::from(tile.height.saturating_sub(1));
+                    (
+                        (self.pointer_location.x - f64::from(tile.screen_x)).clamp(0.0, max_x),
+                        (self.pointer_location.y - f64::from(tile.screen_y)).clamp(0.0, max_y),
+                    )
+                })
+                .unwrap_or((0.0, 0.0));
+            self.route_pointer_motion_to_window(window_id, rel_x, rel_y, time_ms);
         }
     }
 
