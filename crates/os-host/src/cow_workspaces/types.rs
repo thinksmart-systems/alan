@@ -57,7 +57,8 @@ impl fmt::Display for WorkspaceRef {
 pub enum WorkspaceBacking {
     /// Native OS CoW clone inside `System Store/workspaces/` (`clonefile` on APFS, `FICLONE` on Linux).
     NativeCow,
-    /// Deterministic `git worktree` fallback when cross-volume (`EXDEV`) or non-CoW filesystem.
+    /// Git fallback: a Host-linked worktree, or an independent main worktree
+    /// when a nested fork must outlive its private source repository.
     GitWorktree,
     /// Native OS CoW clone staged on the project's own volume when explicitly permitted.
     SiblingVolumeCow,

@@ -65,11 +65,8 @@ pub(crate) fn materialize_clone(
         .parent()
         .ok_or_else(|| CowWorkspaceError::InvalidInput("workspace_dir has no parent".into()))?;
     let host_meta = fs::symlink_metadata(source)?;
-    if !host_meta.is_dir()
-        || workspace_dir
-            .canonicalize()?
-            .starts_with(source.canonicalize()?)
-    {
+    let source_root = dunce::canonicalize(source)?;
+    if !host_meta.is_dir() || workspace_dir.canonicalize()?.starts_with(&source_root) {
         return Err(CowWorkspaceError::InvalidInput(
             "invalid workspace source".into(),
         ));
@@ -78,17 +75,19 @@ pub(crate) fn materialize_clone(
     let same_device = host_meta.dev() == staging_meta.dev();
     let both_btrfs = !same_device && both_on_linux_btrfs(source, staging_parent);
 
-    // A copied linked-worktree .git file would point at another tree's index.
-    let force_cross_volume = fallback_policy == CloneFallbackPolicy::ForceCrossVolumeFallback
-        || (source_is_git
-            && !source
-                .join(".git")
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir()));
-
+    let force_cross_volume = fallback_policy == CloneFallbackPolicy::ForceCrossVolumeFallback;
     if should_attempt_native_cow(same_device, both_btrfs, force_cross_volume) {
         match native_cow_clone(source, &tree_path)? {
             NativeCloneOutcome::Cloned => {
+                // A linked checkout's .git file still points at its source index.
+                // Replace it in private staging before exposing the copied tree.
+                if source_is_git && !tree_path.join(".git").symlink_metadata()?.is_dir() {
+                    let private = tempfile::tempdir_in(workspace_dir)?;
+                    clone_git_metadata(source, private.path())?;
+                    initialize_index(private.path())?;
+                    fs::remove_file(tree_path.join(".git"))?;
+                    fs::rename(private.path().join(".git"), tree_path.join(".git"))?;
+                }
                 return Ok(MaterializedClone {
                     tree_path,
                     backing_kind: WorkspaceBacking::NativeCow,
@@ -112,7 +111,13 @@ pub(crate) fn materialize_clone(
 
     // Fallback path: git worktree (deterministic) or sibling project-volume staging for non-Git.
     if source_is_git {
-        create_git_worktree(canonical_host_root, &tree_path, source)?;
+        // A private parent may have commits unknown to the Host. A linked
+        // worktree of that parent would break as soon as the parent retires.
+        if source_root != canonical_host_root && source.join(".git").is_dir() {
+            clone_git_metadata(source, &tree_path)?;
+        } else {
+            create_git_worktree(canonical_host_root, &tree_path, source)?;
+        }
         if let Err(err) = populate_worktree(source, &tree_path) {
             let _ = remove_cloned_tree(
                 canonical_host_root,
@@ -168,17 +173,15 @@ pub(crate) fn remove_cloned_tree(
     backing_kind: WorkspaceBacking,
     sibling_root: Option<&Path>,
 ) -> Result<()> {
-    if backing_kind == WorkspaceBacking::GitWorktree && host_root.exists() {
+    if backing_kind == WorkspaceBacking::GitWorktree
+        && host_root.exists()
+        && !tree_path.join(".git").is_dir()
+    {
         let _ = Command::new("git")
             .arg("-C")
             .arg(host_root)
             .args(["worktree", "remove", "--force"])
             .arg(tree_path)
-            .output();
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(host_root)
-            .args(["worktree", "prune"])
             .output();
     }
     if tree_path.exists() {
@@ -452,9 +455,32 @@ fn reflink_walk_inner(
     Ok(())
 }
 
-/// Keep HEAD as the Git index while populating the actual dirty input, including
-/// untracked files, caches and deletions. Never follow input symlinks.
-fn populate_worktree(source: &Path, tree: &Path) -> Result<()> {
+/// Clone only Git metadata, without object hard links, origin or a checkout
+/// that could overwrite dirty input. Git resolves the linked checkout's HEAD.
+fn clone_git_metadata(source: &Path, destination: &Path) -> Result<()> {
+    let clone = Command::new("git")
+        .args([
+            "clone",
+            "--local",
+            "--no-hardlinks",
+            "--no-checkout",
+            "--template=",
+            "--origin=origin",
+        ])
+        .arg(source)
+        .arg(destination)
+        .output()?;
+    anyhow::ensure!(clone.status.success(), "clone private Git metadata failed");
+    let remove = Command::new("git")
+        .arg("-C")
+        .arg(destination)
+        .args(["remote", "remove", "origin"])
+        .output()?;
+    anyhow::ensure!(remove.status.success(), "detach private Git origin failed");
+    Ok(())
+}
+
+fn initialize_index(tree: &Path) -> Result<()> {
     let output = Command::new("git")
         .arg("-C")
         .arg(tree)
@@ -464,6 +490,13 @@ fn populate_worktree(source: &Path, tree: &Path) -> Result<()> {
         output.status.success(),
         "initializing worktree index failed"
     );
+    Ok(())
+}
+
+/// Keep HEAD as the Git index while populating the actual dirty input, including
+/// untracked files, caches and deletions. Never follow input symlinks.
+fn populate_worktree(source: &Path, tree: &Path) -> Result<()> {
+    initialize_index(tree)?;
     copy_input(source, tree, true)
 }
 

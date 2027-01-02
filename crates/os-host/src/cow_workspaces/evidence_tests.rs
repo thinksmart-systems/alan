@@ -1,4 +1,4 @@
-use super::hash::{Sha256, to_hex};
+use super::hash::sha256_hex;
 use super::*;
 use crate::paths::SystemStorePaths;
 use std::os::unix::fs::symlink;
@@ -52,16 +52,13 @@ fn exit_delivery_recovers_exact_results_without_the_clone_or_original_host() {
     let doc: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(doc["version"], 1);
     let changes = &doc["changes"];
-    assert_eq!(
-        changes["large"]["base"]["sha256"],
-        to_hex(&Sha256::digest_bytes(b"original"))
-    );
+    assert_eq!(changes["large"]["base"]["sha256"], sha256_hex(b"original"));
     assert_eq!(changes["link"]["result"]["target"], "large");
     assert!(changes["deleted"]["result"].is_null());
     assert_eq!(changes["deleted"]["base"]["size"], 3);
     for (name, expected) in [("binary", &b"\0xyz"[..]), ("large", b"after")] {
         let hash = changes[name]["result"]["sha256"].as_str().unwrap();
-        assert_eq!(hash, to_hex(&Sha256::digest_bytes(expected)));
+        assert_eq!(hash, sha256_hex(expected));
         assert_eq!(
             fs::read(manifest.parent().unwrap().join(hash)).unwrap(),
             expected
