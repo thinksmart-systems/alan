@@ -54,7 +54,7 @@ pub use reified_namespace::{
 };
 pub use sandbox::{
     ExecResult, NetworkPosture, OutputProgressCallback, PROTECTED_SUBPATHS, Sandbox,
-    SandboxHostMount, SandboxSpec,
+    SandboxHostMount, SandboxSpec, git_subcommand, normalize_shell_line_continuations,
 };
 pub(crate) use sandbox::{parse_standalone_cd, review_command};
 #[cfg(target_os = "linux")]

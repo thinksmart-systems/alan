@@ -43,6 +43,7 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::tools) use shell_syntax::shell_commands;
+pub use shell_syntax::{git_subcommand, normalize_shell_line_continuations};
 pub(crate) use shell_syntax::{parse_standalone_cd, review_command};
 
 const SANDBOX_BACKEND_PATH_GUARD: &str = "host_mount_path_guard";

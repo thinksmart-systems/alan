@@ -1,45 +1,6 @@
 use super::wrappers::command_basename;
 
-fn git_subcommand<'a>(tokens: &'a [&'a str]) -> Option<(usize, &'a str)> {
-    // Match on the basename so path-qualified git (`/usr/bin/git -C repo push`)
-    // is classified like bare `git`; otherwise a push/fetch misses network
-    // classification and runs with the sandbox network deny in force.
-    match tokens.first() {
-        Some(first) if command_basename(first) == "git" => {}
-        _ => return None,
-    }
-
-    let mut idx = 1;
-    while idx < tokens.len() {
-        let token = tokens[idx];
-        if token == "--" {
-            return tokens
-                .get(idx + 1)
-                .copied()
-                .map(|subcommand| (idx + 1, subcommand));
-        }
-        if !token.starts_with('-') {
-            return Some((idx, token));
-        }
-
-        let takes_value = matches!(
-            token,
-            "-c" | "-C"
-                | "--exec-path"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--config-env"
-        );
-        idx += 1;
-        if takes_value && !token.contains('=') && idx < tokens.len() {
-            idx += 1;
-        }
-    }
-
-    None
-}
+use alan_agent_engine::tools::git_subcommand;
 
 pub(super) fn is_git_network_command(tokens: &[&str]) -> bool {
     let Some((_, subcommand)) = git_subcommand(tokens) else {
