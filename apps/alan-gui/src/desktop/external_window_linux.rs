@@ -19,7 +19,7 @@ use alan_ap::surface_bridge::{
     DmaBufPlane, MAX_ROUTED_TEXT_BYTES, RoutedInputEvent, SurfaceBufferKind,
     SurfaceFrameDescriptor, SurfacePixelFormat, WindowRect,
 };
-use gtk::{gdk, glib, graphene, prelude::*};
+use gtk::{gdk, glib, prelude::*};
 use nsh_platform_linux::{Components, FocusDirection, NativeComponent, gtk4 as gtk};
 
 use super::external_window::{IncomingSurfaceFrame, NATIVE_COMPONENT_NAME, hub};

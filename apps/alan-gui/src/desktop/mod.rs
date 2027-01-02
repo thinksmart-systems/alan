@@ -800,6 +800,11 @@ impl Store {
         if let Target::RestoringSlot(slot) = surface::target(*self, id) {
             return self.request_dismiss_slot(&slot, false);
         }
+        if let Target::ExternalWindow(wid) = surface::target(*self, id) {
+            external_window::dismiss_window(&wid);
+            self.dismiss(id, true);
+            return;
+        }
         let has_blank_text = self
             .desktop
             .blank_text

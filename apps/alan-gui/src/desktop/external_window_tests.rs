@@ -415,3 +415,393 @@ fn native_element_builder_typechecks_across_platforms() {
     let _ = super::external_window::build_native_element
         as fn(crate::state::Store, u64, String) -> nsh_core::element::NativeView;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn release_frame_survives_saturated_outbound_queue_and_preserves_exact_seqs() {
+    let sock_dir = short_tmp_dir();
+    let listener = SurfaceBridgeListener::bind(&sock_dir).expect("bind listener");
+    let bridge_path = listener.socket_path().to_path_buf();
+
+    let hub = Arc::new(ExternalWindowHub::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let client_bridge = bridge_path.clone();
+    let client_hub = Arc::clone(&hub);
+    let client_task = tokio::spawn(async move {
+        ExternalWindowClient::connect_and_run_once(&client_bridge, client_hub, shutdown_rx).await
+    });
+
+    let (server, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept");
+    let _hello = server.recv_shell_message().await.expect("recv hello");
+    server
+        .send_compositor_message(
+            &CompositorToShellMessage::HelloAck {
+                protocol_version: SURFACE_BRIDGE_PROTOCOL_VERSION,
+                compositor: "alan-comp".to_string(),
+            },
+            &[],
+        )
+        .await
+        .expect("send hello_ack");
+
+    let mut sync_rx = hub.subscribe_sync();
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !hub.is_connected() {
+        assert!(
+            tokio::time::Instant::now() < connect_deadline,
+            "timed out waiting for hub connected"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
+
+    // Flood outbound_tx well past OUTBOUND_QUEUE_CAPACITY while server isn't reading yet.
+    let mut dropped_any_input = false;
+    for idx in 0..2048u32 {
+        let ok = hub.send_input(RoutedInputEvent::PointerMotion {
+            window_id: "w-1".to_string(),
+            x: f64::from(idx),
+            y: 1.0,
+            time_ms: idx,
+        });
+        if !ok {
+            dropped_any_input = true;
+        }
+    }
+    assert!(
+        dropped_any_input,
+        "expected bursty input to saturate bounded outbound_tx"
+    );
+
+    // Enqueue out-of-order exact ReleaseFrame seqs while outbound_tx is saturated.
+    assert!(hub.send_release_frame("w-1", 3));
+    assert!(hub.send_release_frame("w-1", 1));
+
+    let mut seen_releases = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while seen_releases.len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for ReleaseFrame seqs 1 & 3; saw {seen_releases:?}"
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(1), server.recv_shell_message())
+            .await
+            .expect("recv timeout")
+            .expect("recv shell message");
+        if let ShellToCompositorMessage::ReleaseFrame { window_id, seq } = msg {
+            assert_eq!(window_id, "w-1");
+            seen_releases.insert(seq);
+        }
+    }
+    assert_eq!(seen_releases.into_iter().collect::<Vec<_>>(), vec![1, 3]);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dismiss_window_prevents_recreation_releases_frames_and_writes_sys_win_close() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use alan_ap::{ErrorCode, Fid, FileKind, FileServer, OpenMode, Qid, Stat, export_file_server};
+    use tokio::io::BufReader;
+    use tokio::net::UnixListener;
+
+    type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+    type RecordedWrites = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+    struct MockSysWinFs {
+        writes: RecordedWrites,
+        fids: std::sync::Mutex<std::collections::HashMap<Fid, (String, Vec<u8>)>>,
+    }
+
+    impl FileServer for MockSysWinFs {
+        fn walk<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _fid: Fid,
+            new_fid: Fid,
+            names: &'life1 [String],
+        ) -> BoxFut<'async_trait, Result<Qid, ErrorCode>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let path = names.join("/");
+                self.fids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(new_fid, (path, Vec::new()));
+                Ok(Qid {
+                    kind: FileKind::File,
+                    version: 1,
+                    path: 1,
+                })
+            })
+        }
+        fn open<'life0, 'async_trait>(
+            &'life0 self,
+            _fid: Fid,
+            _mode: OpenMode,
+        ) -> BoxFut<'async_trait, Result<Qid, ErrorCode>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(Qid {
+                    kind: FileKind::File,
+                    version: 1,
+                    path: 1,
+                })
+            })
+        }
+        fn read<'life0, 'async_trait>(
+            &'life0 self,
+            _fid: Fid,
+            _offset: u64,
+            _count: u32,
+        ) -> BoxFut<'async_trait, Result<Vec<u8>, ErrorCode>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn write<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+            _offset: u64,
+            data: &'life1 [u8],
+        ) -> BoxFut<'async_trait, Result<u32, ErrorCode>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if let Some((_, buf)) = self
+                    .fids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&fid)
+                {
+                    buf.extend_from_slice(data);
+                }
+                Ok(data.len() as u32)
+            })
+        }
+        fn stat<'life0, 'async_trait>(
+            &'life0 self,
+            _fid: Fid,
+        ) -> BoxFut<'async_trait, Result<Stat, ErrorCode>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(Stat {
+                    qid: Qid {
+                        kind: FileKind::File,
+                        version: 1,
+                        path: 1,
+                    },
+                    name: "ctl".to_string(),
+                    length: 0,
+                    executable: false,
+                    writable: true,
+                })
+            })
+        }
+        fn clunk<'life0, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+        ) -> BoxFut<'async_trait, Result<(), ErrorCode>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if let Some((path, buf)) = self
+                    .fids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&fid)
+                    && !buf.is_empty()
+                {
+                    self.writes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((path, buf));
+                }
+                Ok(())
+            })
+        }
+        fn remove<'life0, 'async_trait>(
+            &'life0 self,
+            _fid: Fid,
+        ) -> BoxFut<'async_trait, Result<(), ErrorCode>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(ErrorCode::NoAccess) })
+        }
+        fn create<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _fid: Fid,
+            _new_fid: Fid,
+            _name: &'life1 str,
+            _kind: FileKind,
+        ) -> BoxFut<'async_trait, Result<Qid, ErrorCode>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Err(ErrorCode::NoAccess) })
+        }
+    }
+
+    let sock_dir = short_tmp_dir();
+    let win_sock = sock_dir.path().join("sys-win.sock");
+    let win_writes: RecordedWrites = Default::default();
+    let win_listener = UnixListener::bind(&win_sock).expect("bind mock sys-win.sock");
+    let mock_fs = Arc::new(MockSysWinFs {
+        writes: Arc::clone(&win_writes),
+        fids: Default::default(),
+    });
+    let win_server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = win_listener.accept().await {
+            let fs = Arc::clone(&mock_fs);
+            tokio::spawn(async move {
+                let (r, w) = stream.into_split();
+                let _ = export_file_server(fs, BufReader::new(r), w).await;
+            });
+        }
+    });
+
+    let listener = SurfaceBridgeListener::bind(&sock_dir).expect("bind bridge listener");
+    let bridge_path = listener.socket_path().to_path_buf();
+    let hub = Arc::new(ExternalWindowHub::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let client_bridge = bridge_path.clone();
+    let client_hub = Arc::clone(&hub);
+    let client_task = tokio::spawn(async move {
+        ExternalWindowClient::connect_and_run_once(&client_bridge, client_hub, shutdown_rx).await
+    });
+
+    let (server, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept");
+    let _ = server.recv_shell_message().await.expect("recv hello");
+    server
+        .send_compositor_message(
+            &CompositorToShellMessage::HelloAck {
+                protocol_version: SURFACE_BRIDGE_PROTOCOL_VERSION,
+                compositor: "alan-comp".to_string(),
+            },
+            &[],
+        )
+        .await
+        .expect("send hello_ack");
+
+    let mut backing = tempfile::tempfile().expect("backing");
+    backing.write_all(&[0u8; 16]).expect("write");
+    let make_frame = |seq: u64| {
+        CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+            window_id: "w-1".to_string(),
+            seq,
+            width: 2,
+            height: 2,
+            scale: 1.0,
+            format: SurfacePixelFormat::Argb8888,
+            buffer: SurfaceBufferKind::Shm {
+                stride: 8,
+                offset: 0,
+                size: 16,
+            },
+            content_rect: None,
+            privacy_redacted: false,
+        })
+    };
+
+    let mut sync_rx = hub.subscribe_sync();
+    server
+        .send_compositor_message(&make_frame(1), &[backing.as_fd()])
+        .await
+        .expect("send frame 1");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.visible_window_entries().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
+
+    // Dismiss w-1: hidden from visible_window_entries, unconsumed frame 1 released immediately.
+    let resolved_dir = hub.dismiss_window("w-1").expect("socket dir");
+    assert_eq!(resolved_dir, sock_dir.path());
+    assert!(hub.visible_window_entries().is_empty());
+    assert_eq!(
+        server.recv_shell_message().await.expect("recv release 1"),
+        ShellToCompositorMessage::ReleaseFrame {
+            window_id: "w-1".to_string(),
+            seq: 1,
+        }
+    );
+
+    // Subsequent FrameReady ticks for dismissed w-1 do NOT recreate it and immediately release.
+    server
+        .send_compositor_message(&make_frame(2), &[backing.as_fd()])
+        .await
+        .expect("send frame 2");
+    assert_eq!(
+        server.recv_shell_message().await.expect("recv release 2"),
+        ShellToCompositorMessage::ReleaseFrame {
+            window_id: "w-1".to_string(),
+            seq: 2,
+        }
+    );
+    assert!(hub.visible_window_entries().is_empty());
+
+    // Writing "close" to sys-win.sock targets windows/w-1/ctl.
+    assert!(super::external_window::write_sys_win_close(&win_sock, "w-1").await);
+    win_server_task.abort();
+    assert_eq!(
+        *win_writes.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![("windows/w-1/ctl".to_string(), b"close".to_vec())]
+    );
+
+    // WindowRemoved clears dismissed marker so a future window with id "w-1" appears again.
+    server
+        .send_compositor_message(
+            &CompositorToShellMessage::WindowRemoved {
+                window_id: "w-1".to_string(),
+            },
+            &[],
+        )
+        .await
+        .expect("send window removed");
+    let remove_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.window_entry("w-1").is_some() {
+        assert!(tokio::time::Instant::now() < remove_deadline);
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
+    server
+        .send_compositor_message(&make_frame(3), &[backing.as_fd()])
+        .await
+        .expect("send frame 3");
+    let reappear_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while hub.visible_window_entries().is_empty() {
+        assert!(tokio::time::Instant::now() < reappear_deadline);
+        let _ = tokio::time::timeout(Duration::from_millis(50), sync_rx.changed()).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+}

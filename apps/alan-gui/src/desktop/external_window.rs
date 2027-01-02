@@ -7,7 +7,7 @@
 //! `ReleaseFrame`, and `RouteInput` back to `alan-comp`, and renders each external window inside
 //! `Board` via the registered `"alan/external-window"` [`nsh_platform_linux::NativeComponent`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use alan_ap::surface_bridge::{
 #[cfg(unix)]
 use alan_ap::surface_bridge::{SurfaceBridgeError, SurfaceBridgeStream};
 use nsh_core::prelude::*;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::components::*;
 use crate::state::Store;
@@ -85,32 +85,20 @@ pub(crate) struct IncomingSurfaceFrame {
 /// Callback invoked whenever a new frame arrives for `window_id` (used by Linux GTK widgets).
 pub(crate) type FrameWakeHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Default)]
 struct HubState {
     connected: bool,
     compositor: Option<String>,
+    bridge_socket_dir: Option<PathBuf>,
     windows: BTreeMap<String, ExternalWindowEntry>,
+    dismissed_windows: HashSet<String>,
     popups: HashMap<String, PopupSurfaceState>,
     pending_frames: HashMap<String, IncomingSurfaceFrame>,
+    pending_releases: HashMap<String, BTreeSet<u64>>,
     frame_versions: HashMap<String, u64>,
     outbound_tx: Option<mpsc::Sender<ShellToCompositorMessage>>,
     wake_hooks: HashMap<u64, FrameWakeHook>,
     next_hook_id: u64,
-}
-
-impl Default for HubState {
-    fn default() -> Self {
-        Self {
-            connected: false,
-            compositor: None,
-            windows: BTreeMap::new(),
-            popups: HashMap::new(),
-            pending_frames: HashMap::new(),
-            frame_versions: HashMap::new(),
-            outbound_tx: None,
-            wake_hooks: HashMap::new(),
-            next_hook_id: 1,
-        }
-    }
 }
 
 /// Process-local shared registry connecting the background `SurfaceBridgeStream` worker,
@@ -118,6 +106,7 @@ impl Default for HubState {
 pub(crate) struct ExternalWindowHub {
     state: Mutex<HubState>,
     sync_tx: watch::Sender<u64>,
+    release_notify: Arc<Notify>,
 }
 
 impl ExternalWindowHub {
@@ -127,6 +116,7 @@ impl ExternalWindowHub {
         Self {
             state: Mutex::new(HubState::default()),
             sync_tx,
+            release_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -150,8 +140,8 @@ impl ExternalWindowHub {
     )]
     pub(crate) fn register_frame_wake(&self, hook: FrameWakeHook) -> u64 {
         let mut st = self.lock_state();
-        let id = st.next_hook_id;
-        st.next_hook_id = st.next_hook_id.wrapping_add(1).max(1);
+        let id = st.next_hook_id.wrapping_add(1).max(1);
+        st.next_hook_id = id;
         st.wake_hooks.insert(id, hook);
         id
     }
@@ -189,9 +179,14 @@ impl ExternalWindowHub {
             .collect()
     }
 
-    /// Snapshot all currently tracked external Wayland windows in deterministic order.
-    pub(crate) fn window_entries(&self) -> Vec<ExternalWindowEntry> {
-        self.lock_state().windows.values().cloned().collect()
+    /// Snapshot all non-dismissed external Wayland windows in deterministic order for `Board`.
+    pub(crate) fn visible_window_entries(&self) -> Vec<ExternalWindowEntry> {
+        let st = self.lock_state();
+        st.windows
+            .values()
+            .filter(|e| !st.dismissed_windows.contains(&e.window_id))
+            .cloned()
+            .collect()
     }
 
     /// Lookup metadata for one external window by ID.
@@ -236,12 +231,76 @@ impl ExternalWindowHub {
         }
     }
 
-    /// Acknowledge and release frame `seq` for `window_id`.
+    /// Acknowledge and release exact frame `seq` for `window_id`.
+    ///
+    /// Stored in a dedicated per-window `BTreeSet<u64>` drained ahead of `outbound_rx` so bursty
+    /// pointer/input traffic can never drop a `ReleaseFrame` acknowledgement or leave an
+    /// out-of-order DMA-BUF `wl_buffer` pinned in `alan-comp`.
     pub(crate) fn send_release_frame(&self, window_id: impl Into<String>, seq: u64) -> bool {
-        self.send_message(ShellToCompositorMessage::ReleaseFrame {
-            window_id: window_id.into(),
-            seq,
-        })
+        let window_id = window_id.into();
+        let queued = {
+            let mut st = self.lock_state();
+            if !st.connected {
+                false
+            } else {
+                st.pending_releases
+                    .entry(window_id)
+                    .or_default()
+                    .insert(seq);
+                true
+            }
+        };
+        if queued {
+            self.release_notify.notify_one();
+        }
+        queued
+    }
+
+    #[cfg(unix)]
+    fn has_pending_release(&self) -> bool {
+        self.lock_state()
+            .pending_releases
+            .values()
+            .any(|seqs| !seqs.is_empty())
+    }
+
+    #[cfg(unix)]
+    fn take_pending_release(&self) -> Option<(String, u64)> {
+        let mut st = self.lock_state();
+        let wid = st
+            .pending_releases
+            .iter()
+            .find_map(|(k, seqs)| (!seqs.is_empty()).then(|| k.clone()))?;
+        let seqs = st.pending_releases.get_mut(&wid)?;
+        let seq = seqs.pop_first()?;
+        if seqs.is_empty() {
+            st.pending_releases.remove(&wid);
+        }
+        Some((wid, seq))
+    }
+
+    /// Record explicit user dismissal of `window_id` so subsequent `FrameReady` ticks never
+    /// recreate its `Board` tile, immediately release any unconsumed pending frame, and return
+    /// the `/mnt/sys/*` socket directory so callers can forward `"close"` over `sys-win.sock`.
+    pub(crate) fn dismiss_window(&self, window_id: &str) -> Option<PathBuf> {
+        let (pending_seq, socket_dir) = {
+            let mut st = self.lock_state();
+            st.dismissed_windows.insert(window_id.to_string());
+            let seq = st
+                .pending_frames
+                .remove(window_id)
+                .map(|frame| frame.descriptor.seq);
+            let dir = st
+                .bridge_socket_dir
+                .clone()
+                .or_else(resolve_sysfs_socket_dir);
+            (seq, dir)
+        };
+        if let Some(seq) = pending_seq {
+            let _ = self.send_release_frame(window_id, seq);
+        }
+        self.bump_sync();
+        socket_dir
     }
 
     /// Synchronize a `Board` tile's logical dimensions, screen origin, and Direct Scanout eligibility.
@@ -304,12 +363,14 @@ impl ExternalWindowHub {
     fn set_connected(
         &self,
         compositor: String,
+        bridge_socket_dir: Option<PathBuf>,
         outbound_tx: mpsc::Sender<ShellToCompositorMessage>,
     ) {
         {
             let mut st = self.lock_state();
             st.connected = true;
             st.compositor = Some(compositor);
+            st.bridge_socket_dir = bridge_socket_dir;
             st.outbound_tx = Some(outbound_tx);
         }
         self.bump_sync();
@@ -320,10 +381,13 @@ impl ExternalWindowHub {
             let mut st = self.lock_state();
             st.connected = false;
             st.compositor = None;
+            st.bridge_socket_dir = None;
             st.outbound_tx = None;
             st.windows.clear();
+            st.dismissed_windows.clear();
             st.popups.clear();
             st.pending_frames.clear();
+            st.pending_releases.clear();
             st.frame_versions.clear();
         }
         self.bump_sync();
@@ -343,10 +407,10 @@ impl ExternalWindowHub {
                     .content_rect
                     .map_or((desc.width, desc.height), |rect| (rect.width, rect.height));
                 let superseded_seq: Option<u64>;
-                let is_new_window: bool;
+                let is_dismissed: bool;
                 {
                     let mut st = self.lock_state();
-                    is_new_window = !st.windows.contains_key(&window_id);
+                    is_dismissed = st.dismissed_windows.contains(&window_id);
                     let entry = st.windows.entry(window_id.clone()).or_insert_with(|| {
                         ExternalWindowEntry {
                             window_id: window_id.clone(),
@@ -364,26 +428,29 @@ impl ExternalWindowHub {
                     entry.privacy_redacted = desc.privacy_redacted;
                     entry.last_seq = Some(seq);
 
-                    superseded_seq = st
-                        .pending_frames
-                        .insert(
-                            window_id.clone(),
-                            IncomingSurfaceFrame {
-                                descriptor: desc,
-                                fds,
-                            },
-                        )
-                        .map(|old| old.descriptor.seq);
-                    let ver = st.frame_versions.entry(window_id.clone()).or_insert(0);
-                    *ver = ver.wrapping_add(1);
+                    if is_dismissed {
+                        drop(fds);
+                        superseded_seq = Some(seq);
+                    } else {
+                        superseded_seq = st
+                            .pending_frames
+                            .insert(
+                                window_id.clone(),
+                                IncomingSurfaceFrame {
+                                    descriptor: desc,
+                                    fds,
+                                },
+                            )
+                            .map(|old| old.descriptor.seq);
+                        let ver = st.frame_versions.entry(window_id.clone()).or_insert(0);
+                        *ver = ver.wrapping_add(1);
+                    }
                 }
-                if let Some(old_seq) = superseded_seq {
-                    let _ = self.send_release_frame(window_id.clone(), old_seq);
+                if let Some(release_seq) = superseded_seq {
+                    let _ = self.send_release_frame(window_id.clone(), release_seq);
                 }
-                self.notify_frame_hooks(&window_id);
-                if is_new_window {
-                    self.bump_sync();
-                } else {
+                if !is_dismissed {
+                    self.notify_frame_hooks(&window_id);
                     // Bump sync so NSH prop `frameSeq` propagates even without Linux hooks.
                     self.bump_sync();
                 }
@@ -392,7 +459,9 @@ impl ExternalWindowHub {
                 {
                     let mut st = self.lock_state();
                     st.windows.remove(&window_id);
+                    st.dismissed_windows.remove(&window_id);
                     st.pending_frames.remove(&window_id);
+                    st.pending_releases.remove(&window_id);
                     st.frame_versions.remove(&window_id);
                     st.popups.retain(|_, p| p.parent_window_id != window_id);
                 }
@@ -492,7 +561,11 @@ impl ExternalWindowClient {
 
         let (outbound_tx, mut outbound_rx) =
             mpsc::channel::<ShellToCompositorMessage>(OUTBOUND_QUEUE_CAPACITY);
-        hub.set_connected(compositor, outbound_tx);
+        hub.set_connected(
+            compositor,
+            bridge_path.parent().map(Path::to_path_buf),
+            outbound_tx,
+        );
 
         // Run inbound receive and outbound send as two independent full-duplex loops sharing
         // `Arc<SurfaceBridgeStream>` so outbound commands never cancel an in-flight mid-frame
@@ -535,11 +608,33 @@ impl ExternalWindowClient {
         };
 
         let outbound_stream = Arc::clone(&stream);
+        let outbound_hub = Arc::clone(&hub);
+        let release_notify = Arc::clone(&outbound_hub.release_notify);
         let outbound_loop = async move {
-            while let Some(msg) = outbound_rx.recv().await {
-                outbound_stream.send_shell_message(&msg).await?;
+            loop {
+                while let Some((window_id, seq)) = outbound_hub.take_pending_release() {
+                    outbound_stream
+                        .send_shell_message(&ShellToCompositorMessage::ReleaseFrame {
+                            window_id,
+                            seq,
+                        })
+                        .await?;
+                }
+                let notified = release_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if outbound_hub.has_pending_release() {
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    () = &mut notified => continue,
+                    maybe_msg = outbound_rx.recv() => match maybe_msg {
+                        Some(msg) => outbound_stream.send_shell_message(&msg).await?,
+                        None => return Ok(()),
+                    },
+                }
             }
-            Ok(())
         };
 
         let shutdown_wait = async move {
@@ -607,8 +702,7 @@ async fn fetch_sys_win_meta(win_sock: &Path, window_id: &str) -> Option<SysWinMe
     use tokio::io::BufReader;
     use tokio::net::UnixStream;
 
-    let stream = UnixStream::connect(win_sock).await.ok()?;
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = UnixStream::connect(win_sock).await.ok()?.into_split();
     let client = ImportedFileServer::new(BufReader::new(read_half), write_half);
     let fid = Fid::fresh();
     let names = vec![
@@ -626,15 +720,11 @@ async fn fetch_sys_win_meta(win_sock: &Path, window_id: &str) -> Option<SysWinMe
     loop {
         match client.read(fid, offset, 8192).await {
             Ok(chunk) if chunk.is_empty() => break,
-            Ok(chunk) => {
-                if raw.len().saturating_add(chunk.len()) > 64 * 1024 {
-                    let _ = client.clunk(fid).await;
-                    return None;
-                }
+            Ok(chunk) if raw.len().saturating_add(chunk.len()) <= 64 * 1024 => {
                 offset = offset.saturating_add(chunk.len() as u64);
                 raw.extend_from_slice(&chunk);
             }
-            Err(_) => {
+            _ => {
                 let _ = client.clunk(fid).await;
                 return None;
             }
@@ -642,6 +732,49 @@ async fn fetch_sys_win_meta(win_sock: &Path, window_id: &str) -> Option<SysWinMe
     }
     let _ = client.clunk(fid).await;
     serde_json::from_slice(&raw).ok()
+}
+
+/// Write `"close"` to `/mnt/sys/win/windows/<window_id>/ctl` over `sys-win.sock` (commit-on-clunk).
+#[cfg(unix)]
+pub(crate) async fn write_sys_win_close(win_sock: &Path, window_id: &str) -> bool {
+    use alan_ap::{Fid, FileServer, ImportedFileServer, OpenMode};
+    use tokio::io::BufReader;
+    use tokio::net::UnixStream;
+
+    let Ok(stream) = UnixStream::connect(win_sock).await else {
+        return false;
+    };
+    let (read_half, write_half) = stream.into_split();
+    let client = ImportedFileServer::new(BufReader::new(read_half), write_half);
+    let fid = Fid::fresh();
+    let names = vec![
+        "windows".to_string(),
+        window_id.to_string(),
+        "ctl".to_string(),
+    ];
+    if client.walk(Fid::ROOT, fid, &names).await.is_err() {
+        return false;
+    }
+    let wrote = client.open(fid, OpenMode::Write).await.is_ok()
+        && client.write(fid, 0, b"close").await.is_ok();
+    client.clunk(fid).await.is_ok() && wrote
+}
+
+/// Dismiss an external window tile in `Board` and ask `alan-comp` to close it via `/mnt/sys/win`.
+pub(super) fn dismiss_window(window_id: &str) {
+    let dir = hub().dismiss_window(window_id);
+    #[cfg(unix)]
+    if let Some(win_sock) = dir
+        .map(|d| d.join(SYS_WIN_SOCKET_NAME))
+        .filter(|p| p.exists())
+    {
+        let wid = window_id.to_string();
+        crate::state::spawn_detached(async move {
+            let _ = write_sys_win_close(&win_sock, &wid).await;
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Start the surface-bridge background monitor when `sys-surface-bridge.sock` (or `ALAN_SYSFS_DIR`)
@@ -693,7 +826,7 @@ pub(super) fn install(store: Store) {
 
 /// Reconcile `Board` `Target::ExternalWindow` tiles with `ExternalWindowHub`'s live window set.
 pub(crate) fn sync_board_tiles(store: Store, hub_ref: &ExternalWindowHub) {
-    let entries = hub_ref.window_entries();
+    let entries = hub_ref.visible_window_entries();
     let live_ids: std::collections::HashSet<&str> =
         entries.iter().map(|e| e.window_id.as_str()).collect();
     let d = store.desktop;
