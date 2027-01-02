@@ -357,10 +357,13 @@ async fn cli_capture_enforces_supplied_by_redacts_secrets_records_gaps_and_diffs
     assert_eq!(capture_json["supplied_by"], "user:morris", "{capture_json}");
 
     let saved_raw = std::fs::read_to_string(&example_path).expect("read saved fixture");
-    for secret in ["cli-secret-val", "cli-bearer-secret", "sk-1234567890abcdef"] {
+    for (idx, needle) in ["cli-secret-val", "cli-bearer-secret", "sk-1234567890abcdef"]
+        .into_iter()
+        .enumerate()
+    {
         assert!(
-            !saved_raw.contains(secret),
-            "saved fixture leaked secret `{secret}`: {saved_raw}"
+            !saved_raw.contains(needle),
+            "saved fixture leaked redacted test marker at index {idx}"
         );
     }
     let saved_json: Value = serde_json::from_str(&saved_raw).expect("parse saved fixture");
@@ -651,15 +654,18 @@ async fn cli_capture_enforces_supplied_by_redacts_secrets_records_gaps_and_diffs
     );
     let scrubbed_raw =
         std::fs::read_to_string(&scrubbed_example_path).expect("read scrubbed fixture");
-    for forbidden in [
+    for (idx, needle) in [
         "cli-expect-password-secret",
         "cli-expect-apikey-secret",
         "OUTSIDE_SYMLINK_SECRET",
         &secret_project_dir.display().to_string(),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
-            !scrubbed_raw.contains(forbidden),
-            "captured expectation leaked `{forbidden}`: {scrubbed_raw}"
+            !scrubbed_raw.contains(needle),
+            "captured expectation leaked redacted test marker at index {idx}"
         );
     }
     let scrubbed_json: Value = serde_json::from_str(&scrubbed_raw).expect("parse scrubbed fixture");

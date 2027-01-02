@@ -699,7 +699,7 @@ async fn capture_redacts_secrets_records_gaps_and_validates_supplied_by() {
     assert_eq!(captured.inputs.len(), 2);
 
     let encoded = serde_json::to_string(&captured).expect("serialize captured example");
-    for secret in [
+    for (idx, needle) in [
         "env-top-secret",
         "jwt-secret-value",
         "sk-1234567890abcdef",
@@ -707,10 +707,13 @@ async fn capture_redacts_secrets_records_gaps_and_validates_supplied_by() {
         "qs-secret",
         "json-pw-secret",
         "sk-proj-abcdef1234567890",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
-            !encoded.contains(secret),
-            "captured fixture leaked secret `{secret}`: {encoded}"
+            !encoded.contains(needle),
+            "captured fixture leaked redacted test marker at index {idx}"
         );
     }
     assert_eq!(captured.redactions.len(), 2);

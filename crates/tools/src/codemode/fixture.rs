@@ -781,15 +781,18 @@ mod tests {
         .expect("capture example");
 
         let encoded = serde_json::to_string(&example).expect("encode example");
-        for forbidden in [
+        for (idx, needle) in [
             "plain-password-secret",
             "raw-key-secret",
             "nested-proposal-secret",
             "/Users/private/repo",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !encoded.contains(forbidden),
-                "captured example leaked `{forbidden}`: {encoded}"
+                !encoded.contains(needle),
+                "captured example leaked redacted test marker at index {idx}"
             );
         }
         assert_eq!(
