@@ -131,8 +131,8 @@ impl HostDirFs {
     /// Invalidate this export, including existing fids and uncommitted writes.
     ///
     /// Revocation and filesystem mutations share the state lock: no buffered save,
-    /// create or remove can commit after this returns. An already admitted read
-    /// may finish; subsequent requests fail with `NoAccess`.
+    /// create or remove can commit after this returns. An in-flight disk read
+    /// must recheck authority before handing its bytes to the caller.
     pub fn revoke(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.active = false;
@@ -429,6 +429,7 @@ impl HostDirFs {
         let mut bytes = vec![0; read_count as usize];
         let read = file.read(&mut bytes).await.map_err(|_| ErrorCode::Io)?;
         bytes.truncate(read);
+        let _live = self.live_state()?;
         Ok(bytes)
     }
 
