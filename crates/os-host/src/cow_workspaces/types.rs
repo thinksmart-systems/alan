@@ -80,6 +80,38 @@ impl fmt::Display for WorkspaceBacking {
     }
 }
 
+/// Default minimum free disk space required before materializing a workspace (64 MiB).
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How the isolated workspace captures its initial source tree from `host_root`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceIsolationMode {
+    /// Snapshot the current Host working tree (including uncommitted edits and caches).
+    /// Records `source_was_dirty` honestly; cannot silently satisfy a clean Git branch/commit request.
+    #[default]
+    WorkingTreeSnapshot,
+    /// Require a verified Git commit or branch and materialize a strictly clean detached
+    /// `git worktree` at that exact commit without copying uncommitted Host edits.
+    CleanGitBase {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_rev: Option<String>,
+        #[serde(default)]
+        require_clean_host_tree: bool,
+    },
+}
+
+/// Policy controlling fail-closed safe reclamation of an owned isolated workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimPolicy {
+    /// Permit reclaiming a workspace with unapplied edits when a verified flushed
+    /// `.patch` artifact already exists in System Store evidence.
+    pub allow_flushed_evidence: bool,
+    /// Permit explicit operator discard of a `Conflict` outcome when a freshly verified
+    /// `.patch` artifact covers the entire working tree and no unapplied sync journal exists.
+    pub allow_conflicted_with_flushed_evidence: bool,
+}
+
 /// Policy controlling CoW clone creation and fallback behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +135,7 @@ pub struct CowWorkspaceConfig {
     pub allow_sibling_project_volume_staging: bool,
     pub max_base_blob_bytes_per_file: u64,
     pub max_total_base_blobs_bytes: u64,
+    pub min_free_disk_bytes: u64,
 }
 
 impl CowWorkspaceConfig {
@@ -124,15 +157,31 @@ impl CowWorkspaceConfig {
             allow_sibling_project_volume_staging: false,
             max_base_blob_bytes_per_file: 4 * 1024 * 1024,
             max_total_base_blobs_bytes: 128 * 1024 * 1024,
+            min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
         })
     }
 }
 
 /// Options when creating a new isolated CoW workspace.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CreateWorkspaceOptions {
     pub extra_excludes: Vec<String>,
     pub fallback_policy: CloneFallbackPolicy,
+    pub source_mode: SourceIsolationMode,
+    /// When `false`, creating a Git commit/branch from this workspace is prohibited
+    /// while preserving unsubmitted workspace edits and `.patch` handoff.
+    pub allow_commit: bool,
+}
+
+impl Default for CreateWorkspaceOptions {
+    fn default() -> Self {
+        Self {
+            extra_excludes: Vec::new(),
+            fallback_policy: CloneFallbackPolicy::Auto,
+            source_mode: SourceIsolationMode::WorkingTreeSnapshot,
+            allow_commit: true,
+        }
+    }
 }
 
 /// Opaque summary of a CoW workspace safe to expose to Ring 3/4 callers (`ADR-0050`).
@@ -141,12 +190,22 @@ pub struct CowWorkspaceSummary {
     pub workspace_ref: WorkspaceRef,
     pub backing_kind: WorkspaceBacking,
     pub source_is_git: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_git_head: Option<String>,
+    #[serde(default)]
+    pub source_was_dirty: bool,
+    #[serde(default = "default_allow_commit")]
+    pub allow_commit: bool,
     pub created_at_ms: u128,
     pub applied_to_host: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_grant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_namespace_path: Option<String>,
+}
+
+const fn default_allow_commit() -> bool {
+    true
 }
 
 /// Lightweight local intent provenance attached to sync-back records, patches, and Git commits.
@@ -299,20 +358,38 @@ pub struct GcReport {
     pub swept_instances: Vec<String>,
     pub swept_workspaces: usize,
     pub skipped_live_instances: Vec<String>,
+    pub retained_unsafe_workspaces: usize,
 }
 
 /// Typed error surface for CoW workspace lifecycle and sync-back operations.
 #[derive(Debug)]
 pub enum CowWorkspaceError {
-    ActiveCapacityReached { active: usize, max: usize },
+    ActiveCapacityReached {
+        active: usize,
+        max: usize,
+    },
     UnknownWorkspace(String),
     CrossVolumeNonGitUnsupported,
     NativeCowRequiredButUnavailable(String),
     UnbornGitHead,
     NotAGitRepository,
+    DirtySourceTree,
+    DirtySourceForCleanBranch,
+    BaseRevisionMismatch {
+        expected: String,
+        actual: String,
+    },
+    CommitProhibited,
+    InsufficientDiskSpace {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    UnsafeReclamation(String),
     BranchAlreadyExists(String),
     NoChangesToExport,
-    SyncConflict { conflicts: Vec<SyncConflict> },
+    SyncConflict {
+        conflicts: Vec<SyncConflict>,
+    },
     InvalidInput(String),
     Io(std::io::Error),
     Other(anyhow::Error),
@@ -339,6 +416,32 @@ impl fmt::Display for CowWorkspaceError {
                 )
             }
             Self::NotAGitRepository => write!(f, "target directory is not a Git repository"),
+            Self::DirtySourceTree => write!(
+                f,
+                "source repository contains uncommitted edits while a clean Git base was required"
+            ),
+            Self::DirtySourceForCleanBranch => write!(
+                f,
+                "cannot export a clean Git branch from a CoW snapshot captured on a dirty working tree"
+            ),
+            Self::BaseRevisionMismatch { expected, actual } => write!(
+                f,
+                "repository base mismatch: expected `{expected}`, observed `{actual}`"
+            ),
+            Self::CommitProhibited => write!(
+                f,
+                "creating Git commits or branches is prohibited for this workspace; preserve edits as uncommitted or patch evidence"
+            ),
+            Self::InsufficientDiskSpace {
+                available_bytes,
+                required_bytes,
+            } => write!(
+                f,
+                "insufficient disk space for workspace staging ({available_bytes} bytes available, {required_bytes} required)"
+            ),
+            Self::UnsafeReclamation(reason) => {
+                write!(f, "withheld unsafe workspace cleanup: {reason}")
+            }
             Self::BranchAlreadyExists(branch) => write!(f, "Git branch `{branch}` already exists"),
             Self::NoChangesToExport => write!(f, "workspace has no source changes to export"),
             Self::SyncConflict { conflicts } => write!(

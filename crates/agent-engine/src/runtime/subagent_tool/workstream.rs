@@ -20,8 +20,9 @@ use super::super::project_workstreams::{
     resume_workstream, upsert_workstream,
 };
 use super::super::write_isolation::{
-    IsolatedWorkspaceAllocation, IsolatedWorkspaceRequest, SharedWriteQueueRegistry,
-    WorkspaceIsolationPort, WorkspaceMergeHandoff, resolve_effective_write_mode,
+    IsolatedSourceMode, IsolatedWorkspaceAllocation, IsolatedWorkspaceRequest, OpaqueResourcePath,
+    SharedWriteQueueRegistry, WorkspaceIsolationPort, WorkspaceMergeHandoff,
+    resolve_effective_write_mode_with_resources, resolve_write_resources,
 };
 use super::SubagentSpawnRequest;
 use super::batch::PrelaunchFailure;
@@ -100,7 +101,7 @@ impl IsolatedWorkspaceContext {
 pub(in crate::runtime) struct PreparedWriteIsolation {
     pub(in crate::runtime) write_mode: WorkstreamWriteMode,
     pub(in crate::runtime) queue: SharedWriteQueueRegistry,
-    pub(in crate::runtime) shared_write_grants: Vec<String>,
+    pub(in crate::runtime) shared_write_resources: Vec<OpaqueResourcePath>,
     pub(in crate::runtime) isolated_workspace: Option<IsolatedWorkspaceContext>,
 }
 
@@ -661,36 +662,32 @@ async fn prepare_write_isolation(
     rollout_ref: Option<&str>,
 ) -> std::result::Result<PreparedWriteIsolation, Box<PrelaunchFailure>> {
     let queue = runtime.write_isolation_queue().clone();
+    let rw_resources = resolve_write_resources(&request.host_mounts, runtime.workspace_isolation());
     let requested_write_mode = request.write_mode.or(default_write_mode);
-    let write_mode = resolve_effective_write_mode(
+    let can_escalate = request.long_running && runtime.workspace_isolation().is_some();
+    let write_mode = resolve_effective_write_mode_with_resources(
         request.read_only,
         requested_write_mode,
-        request.long_running,
+        can_escalate,
         &request.host_mounts,
+        &rw_resources,
         &queue,
     )
     .map_err(|msg| prelaunch_err("write_mode_conflict", msg))?;
-
-    let mut rw_grants: Vec<String> = request
-        .host_mounts
-        .iter()
-        .filter(|m| m.access == SpawnMountAccess::ReadWrite)
-        .map(|m| m.grant.clone())
-        .collect();
-    rw_grants.sort();
-    rw_grants.dedup();
+    let escalated_from_contention =
+        requested_write_mode.is_none() && write_mode == WorkstreamWriteMode::Worktree;
 
     match write_mode {
         WorkstreamWriteMode::ReadOnly => Ok(PreparedWriteIsolation {
             write_mode,
             queue,
-            shared_write_grants: Vec::new(),
+            shared_write_resources: Vec::new(),
             isolated_workspace: None,
         }),
         WorkstreamWriteMode::SharedQueue => Ok(PreparedWriteIsolation {
             write_mode,
             queue,
-            shared_write_grants: rw_grants,
+            shared_write_resources: rw_resources,
             isolated_workspace: None,
         }),
         WorkstreamWriteMode::Worktree => {
@@ -700,16 +697,26 @@ async fn prepare_write_isolation(
                     "Requested `worktree` / `cow_workspace` write isolation, but no WorkspaceIsolationPort is configured.",
                 ));
             };
-            let primary_rw = request
+            let rw_mounts: Vec<_> = request
                 .host_mounts
                 .iter()
-                .find(|m| m.access == SpawnMountAccess::ReadWrite)
-                .ok_or_else(|| {
-                    prelaunch_err(
+                .filter(|m| m.access == SpawnMountAccess::ReadWrite)
+                .collect();
+            let primary_rw = match rw_mounts.as_slice() {
+                [only] => *only,
+                [] => {
+                    return Err(prelaunch_err(
                         "write_mode_conflict",
                         "Worktree write isolation requires a read_write host_mount.",
-                    )
-                })?;
+                    ));
+                }
+                _ => {
+                    return Err(prelaunch_err(
+                        "write_mode_conflict",
+                        "Worktree write isolation supports only one read_write host_mount; use shared_queue for multiple writable mounts.",
+                    ));
+                }
+            };
             let workstream_name = request
                 .stream_name
                 .clone()
@@ -718,25 +725,50 @@ async fn prepare_write_isolation(
                 .scope
                 .clone()
                 .unwrap_or_else(|| request.task.clone());
-            let allocation = port
+            let source_mode = if escalated_from_contention {
+                IsolatedSourceMode::CleanGitBase {
+                    expected_rev: None,
+                    require_clean_host_tree: false,
+                }
+            } else {
+                IsolatedSourceMode::WorkingTreeSnapshot
+            };
+            let allocation = match port
                 .allocate_workspace(IsolatedWorkspaceRequest {
                     workstream_name: workstream_name.clone(),
                     source_grant_id: primary_rw.grant.clone(),
                     source_namespace_path: primary_rw.target.clone(),
                     rollout_ref: rollout_ref.map(str::to_string),
                     why: why.clone(),
+                    source_mode,
+                    allow_commit: true,
                 })
                 .await
-                .map_err(|err| {
-                    prelaunch_err(
+            {
+                Ok(alloc) => alloc,
+                Err(err) if escalated_from_contention => {
+                    warn!(
+                        %err,
+                        "Contention-escalated clean Git worktree unavailable; serializing on shared_queue"
+                    );
+                    return Ok(PreparedWriteIsolation {
+                        write_mode: WorkstreamWriteMode::SharedQueue,
+                        queue,
+                        shared_write_resources: rw_resources,
+                        isolated_workspace: None,
+                    });
+                }
+                Err(err) => {
+                    return Err(prelaunch_err(
                         "workspace_isolation_failed",
                         format!("Failed to allocate isolated workspace: {err:#}"),
-                    )
-                })?;
+                    ));
+                }
+            };
             Ok(PreparedWriteIsolation {
                 write_mode,
                 queue,
-                shared_write_grants: Vec::new(),
+                shared_write_resources: Vec::new(),
                 isolated_workspace: Some(IsolatedWorkspaceContext {
                     port,
                     allocation,

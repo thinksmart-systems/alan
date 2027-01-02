@@ -930,11 +930,11 @@ pub(in crate::runtime) async fn launch_background_workstream_slot(
     let write_isolation = kind.write_isolation.clone();
     let owner_label = stream_name.as_deref().unwrap_or(role.as_str()).to_string();
     let write_guard = if let Some(iso) = write_isolation.as_ref()
-        && !iso.shared_write_grants.is_empty()
+        && !iso.shared_write_resources.is_empty()
     {
         Some(
             iso.queue
-                .acquire_grants_fifo(&iso.shared_write_grants, &owner_label, launch_cancel)
+                .acquire_resources_fifo(&iso.shared_write_resources, &owner_label, launch_cancel)
                 .await
                 .map_err(SlotExecutionError::SpawnOrJoin)?,
         )

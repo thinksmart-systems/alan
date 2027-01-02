@@ -3,54 +3,95 @@
 //! Uses a temporary detached worktree so the Host repository's checked-out branch
 //! and working tree are never modified or clobbered.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use super::clone::is_git_repo_root;
+use super::hash::sha256_hex;
 use super::manifest::{ManifestEntry, TreeManifest, compute_diff_summary};
 use super::types::{
     CowWorkspaceError, FileChangeKind, GitBranchExportReport, IntentProvenance, WorkspaceRef,
 };
+use super::{ManagerState, WorkspaceRecord};
+
+/// RAII guard clearing `record.exporting` on early return or panic.
+pub(super) struct ExportGuard {
+    state: Arc<Mutex<ManagerState>>,
+    workspace_ref: WorkspaceRef,
+}
+
+impl ExportGuard {
+    pub(super) fn new(state: Arc<Mutex<ManagerState>>, workspace_ref: &WorkspaceRef) -> Self {
+        Self {
+            state,
+            workspace_ref: workspace_ref.clone(),
+        }
+    }
+}
+
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = guard.workspaces.get_mut(&self.workspace_ref) {
+            record.exporting = false;
+        }
+    }
+}
+
+fn git_cmd(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("LC_ALL", "C").arg("-C").arg(repo);
+    cmd
+}
 
 pub(crate) fn export_workspace_to_git_branch(
-    workspace_ref: &WorkspaceRef,
-    base: &TreeManifest,
-    workspace_tree: &Path,
-    host_root: &Path,
-    excludes: &[String],
+    record: &WorkspaceRecord,
     branch_name: &str,
     provenance: &IntentProvenance,
-) -> std::result::Result<GitBranchExportReport, CowWorkspaceError> {
-    if !is_git_repo_root(host_root) {
+) -> std::result::Result<(GitBranchExportReport, TreeManifest), CowWorkspaceError> {
+    let workspace_ref = &record.workspace_ref;
+    let base = &record.base_manifest;
+    let workspace_tree = &record.tree_path;
+    let host_root = &record.host_root;
+    let excludes = &record.excludes;
+    if !record.source_is_git || !is_git_repo_root(host_root) {
         return Err(CowWorkspaceError::NotAGitRepository);
     }
+    let Some(expected_base_oid) = record.source_git_head.as_deref() else {
+        return Err(CowWorkspaceError::UnbornGitHead);
+    };
 
     let branch_name = branch_name.trim();
-    if branch_name.is_empty() {
-        return Err(CowWorkspaceError::InvalidInput(
-            "Git branch name must not be empty".to_string(),
-        ));
-    }
-
-    let ref_check = Command::new("git")
-        .arg("-C")
-        .arg(host_root)
-        .args(["check-ref-format", &format!("refs/heads/{branch_name}")])
-        .output()?;
-    if !ref_check.status.success() {
+    if branch_name.is_empty()
+        || branch_name.starts_with('-')
+        || branch_name == "@"
+        || branch_name == "HEAD"
+        || branch_name.starts_with("refs/")
+    {
         return Err(CowWorkspaceError::InvalidInput(format!(
             "invalid Git branch name `{branch_name}`"
         )));
     }
 
-    let exists = Command::new("git")
-        .arg("-C")
-        .arg(host_root)
+    let ref_check = git_cmd(host_root)
+        .args(["check-ref-format", "--branch", branch_name])
+        .output()?;
+    if !ref_check.status.success()
+        || String::from_utf8_lossy(&ref_check.stdout).trim() != branch_name
+    {
+        return Err(CowWorkspaceError::InvalidInput(format!(
+            "invalid Git branch name `{branch_name}`"
+        )));
+    }
+
+    let exists = git_cmd(host_root)
         .args([
             "show-ref",
             "--verify",
@@ -64,13 +105,20 @@ pub(crate) fn export_workspace_to_git_branch(
         ));
     }
 
-    let head_check = Command::new("git")
-        .arg("-C")
-        .arg(host_root)
+    let head_check = git_cmd(host_root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()?;
     if !head_check.status.success() {
         return Err(CowWorkspaceError::UnbornGitHead);
+    }
+    let current_head = String::from_utf8_lossy(&head_check.stdout)
+        .trim()
+        .to_string();
+    if current_head != expected_base_oid {
+        return Err(CowWorkspaceError::BaseRevisionMismatch {
+            expected: expected_base_oid.to_string(),
+            actual: current_head,
+        });
     }
 
     let workspace_now = TreeManifest::scan(workspace_tree, excludes)?;
@@ -81,17 +129,17 @@ pub(crate) fn export_workspace_to_git_branch(
 
     let temp_parent = tempfile::tempdir()?;
     let temp_wt = temp_parent.path().join("branch-export");
-    let add_out = Command::new("git")
-        .arg("-C")
-        .arg(host_root)
+    let add_out = git_cmd(host_root)
         .args(["worktree", "add", "--detach"])
         .arg(&temp_wt)
-        .arg("HEAD")
+        .arg(expected_base_oid)
         .output()?;
     if !add_out.status.success() {
+        drop(temp_parent);
+        let _ = git_cmd(host_root).args(["worktree", "prune"]).output();
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&add_out.stderr).trim()
+            "git worktree add failed with status {}",
+            add_out.status
         )));
     }
 
@@ -105,26 +153,33 @@ pub(crate) fn export_workspace_to_git_branch(
         provenance,
     );
 
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(host_root)
+    let _ = git_cmd(host_root)
         .args(["worktree", "remove", "--force"])
         .arg(&temp_wt)
         .output();
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(host_root)
-        .args(["worktree", "prune"])
-        .output();
+    drop(temp_parent);
+    let _ = git_cmd(host_root).args(["worktree", "prune"]).output();
 
-    let commit_oid = result?;
-    Ok(GitBranchExportReport {
-        workspace_ref: workspace_ref.clone(),
-        branch_name: branch_name.to_string(),
-        commit_oid,
-        diff_summary,
-        provenance: provenance.clone(),
-    })
+    let (commit_oid, staged_paths) = result?;
+    let mut exported_manifest = base.clone();
+    for rel in &staged_paths {
+        if let Some(entry) = workspace_now.entries.get(rel) {
+            exported_manifest.entries.insert(rel.clone(), entry.clone());
+        } else {
+            exported_manifest.entries.remove(rel);
+        }
+    }
+    let committed_diff = compute_diff_summary(base, &exported_manifest);
+    Ok((
+        GitBranchExportReport {
+            workspace_ref: workspace_ref.clone(),
+            branch_name: branch_name.to_string(),
+            commit_oid,
+            diff_summary: committed_diff,
+            provenance: provenance.clone(),
+        },
+        exported_manifest,
+    ))
 }
 
 fn apply_commit_and_branch(
@@ -135,36 +190,69 @@ fn apply_commit_and_branch(
     diff_summary: &super::types::DiffSummary,
     branch_name: &str,
     provenance: &IntentProvenance,
-) -> std::result::Result<String, CowWorkspaceError> {
+) -> std::result::Result<(String, BTreeSet<String>), CowWorkspaceError> {
+    // Apply deletions first (and prune emptied parent dirs) so directory-to-file
+    // replacements (`a/b` deleted, `a` added) never collide with `EISDIR`.
     for changed in &diff_summary.changed_paths {
-        let rel = &changed.path;
-        let dst = temp_wt.join(rel);
-        match changed.kind {
-            FileChangeKind::Deleted => {
-                if dst.symlink_metadata().is_ok() {
-                    fs::remove_file(&dst)?;
+        if changed.kind != FileChangeKind::Deleted {
+            continue;
+        }
+        let dst = temp_wt.join(&changed.path);
+        if dst.symlink_metadata().is_ok() {
+            fs::remove_file(&dst)?;
+            let mut cur = dst.parent();
+            while let Some(dir) = cur {
+                if dir == temp_wt {
+                    break;
                 }
-            }
-            FileChangeKind::Added | FileChangeKind::Modified => {
-                let entry = workspace_now
-                    .entries
-                    .get(rel)
-                    .context("missing changed workspace entry")?;
-                copy_entry_into_worktree(workspace_tree, rel, entry, &dst)?;
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                cur = dir.parent();
             }
         }
     }
+    for changed in &diff_summary.changed_paths {
+        if matches!(
+            changed.kind,
+            FileChangeKind::Added | FileChangeKind::Modified
+        ) {
+            let rel = &changed.path;
+            let dst = temp_wt.join(rel);
+            let entry = workspace_now
+                .entries
+                .get(rel)
+                .context("missing changed workspace entry")?;
+            copy_entry_into_worktree(workspace_tree, rel, entry, &dst)?;
+        }
+    }
 
-    let stage_out = Command::new("git")
-        .arg("-C")
-        .arg(temp_wt)
-        .args(["add", "-A"])
-        .output()?;
+    let stage_out = git_cmd(temp_wt).args(["add", "-A"]).output()?;
     if !stage_out.status.success() {
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
-            "git add failed: {}",
-            String::from_utf8_lossy(&stage_out.stderr).trim()
+            "git add failed with status {}",
+            stage_out.status
         )));
+    }
+    // Use plumbing `diff-index` (never runs rename detection and ignores user
+    // porcelain `diff.*` config) so renamed source paths stay in `staged_paths`.
+    let cached_out = git_cmd(temp_wt)
+        .args(["diff-index", "--cached", "--name-only", "-z", "HEAD"])
+        .output()?;
+    if !cached_out.status.success() {
+        return Err(CowWorkspaceError::Other(anyhow::anyhow!(
+            "git diff-index --cached failed with status {}",
+            cached_out.status
+        )));
+    }
+    let staged_paths: BTreeSet<String> = cached_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect();
+    if staged_paths.is_empty() {
+        return Err(CowWorkspaceError::NoChangesToExport);
     }
 
     let commit_msg = format!(
@@ -172,8 +260,7 @@ fn apply_commit_and_branch(
         provenance.why, provenance.workstream, provenance.rollout_ref
     );
 
-    let mut commit_cmd = Command::new("git");
-    commit_cmd.arg("-C").arg(temp_wt);
+    let mut commit_cmd = git_cmd(temp_wt);
     if !git_config_present(host_root, "user.name") {
         commit_cmd.env("GIT_AUTHOR_NAME", "Alan");
         commit_cmd.env("GIT_COMMITTER_NAME", "Alan");
@@ -182,42 +269,45 @@ fn apply_commit_and_branch(
         commit_cmd.env("GIT_AUTHOR_EMAIL", "alan@local");
         commit_cmd.env("GIT_COMMITTER_EMAIL", "alan@local");
     }
-    let commit_out = commit_cmd
-        .args(["commit", "--allow-empty", "-m", &commit_msg])
-        .output()?;
+    let commit_out = commit_cmd.args(["commit", "-m", &commit_msg]).output()?;
     if !commit_out.status.success() {
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&commit_out.stderr).trim()
+            "git commit failed with status {}",
+            commit_out.status
         )));
     }
 
-    let oid_out = Command::new("git")
-        .arg("-C")
-        .arg(temp_wt)
-        .args(["rev-parse", "HEAD"])
-        .output()?;
+    let oid_out = git_cmd(temp_wt).args(["rev-parse", "HEAD"]).output()?;
     if !oid_out.status.success() {
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
-            "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&oid_out.stderr).trim()
+            "git rev-parse HEAD failed with status {}",
+            oid_out.status
         )));
     }
     let commit_oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
 
-    let branch_out = Command::new("git")
-        .arg("-C")
-        .arg(temp_wt)
-        .args(["branch", branch_name, &commit_oid])
+    // Create the branch ref atomically only when it does not already exist (empty oldvalue "").
+    let full_ref = format!("refs/heads/{branch_name}");
+    let ref_out = git_cmd(host_root)
+        .args(["update-ref", &full_ref, &commit_oid, ""])
         .output()?;
-    if !branch_out.status.success() {
+    if !ref_out.status.success() {
+        let already_exists = git_cmd(host_root)
+            .args(["show-ref", "--verify", "--quiet", &full_ref])
+            .status()
+            .is_ok_and(|s| s.success());
+        if already_exists {
+            return Err(CowWorkspaceError::BranchAlreadyExists(
+                branch_name.to_string(),
+            ));
+        }
         return Err(CowWorkspaceError::Other(anyhow::anyhow!(
-            "git branch failed: {}",
-            String::from_utf8_lossy(&branch_out.stderr).trim()
+            "git update-ref failed with status {}",
+            ref_out.status
         )));
     }
 
-    Ok(commit_oid)
+    Ok((commit_oid, staged_paths))
 }
 
 fn copy_entry_into_worktree(
@@ -230,8 +320,14 @@ fn copy_entry_into_worktree(
         fs::create_dir_all(parent)?;
     }
     match entry {
-        ManifestEntry::File { mode, .. } => {
+        ManifestEntry::File {
+            mode, sha256, size, ..
+        } => {
             let bytes = fs::read(workspace_tree.join(rel))?;
+            ensure!(
+                bytes.len() as u64 == *size && sha256_hex(&bytes) == *sha256,
+                "workspace file changed during Git branch export"
+            );
             if let Ok(meta) = fs::symlink_metadata(dst)
                 && meta.file_type().is_symlink()
             {
@@ -247,6 +343,11 @@ fn copy_entry_into_worktree(
             fs::set_permissions(dst, fs::Permissions::from_mode(*mode))?;
         }
         ManifestEntry::Symlink { target } => {
+            let actual = fs::read_link(workspace_tree.join(rel))?;
+            ensure!(
+                actual == *target,
+                "workspace symlink changed during Git branch export"
+            );
             if fs::symlink_metadata(dst).is_ok() {
                 fs::remove_file(dst)?;
             }
@@ -257,9 +358,7 @@ fn copy_entry_into_worktree(
 }
 
 fn git_config_present(repo: &Path, key: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    git_cmd(repo)
         .args(["config", "--get", key])
         .output()
         .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())

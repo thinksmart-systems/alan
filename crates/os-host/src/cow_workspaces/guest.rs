@@ -208,7 +208,7 @@ impl CowWorkspaceIsolationAdapter {
         files: Vec<(PathBuf, Vec<u8>)>,
     ) -> Result<(input::ArenaInput, String)> {
         let manager = &self.manager;
-        let source_grants = &self.source_grants;
+        let managed_workspaces = &self.managed_workspaces;
         let (instance, store, workspace) = {
             let state = manager.state.lock().unwrap_or_else(|e| e.into_inner());
             let projected = state
@@ -224,11 +224,11 @@ impl CowWorkspaceIsolationAdapter {
         // CoW children share the original project's vetted packages, never a
         // project selected by the command, its cwd string or a reusable grant ID.
         let source = match workspace {
-            Some(id) => source_grants
+            Some(id) => managed_workspaces
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(id.as_str())
-                .cloned()
+                .map(|meta| meta.source_grant_id.clone())
                 .unwrap_or(source),
             None => source,
         };

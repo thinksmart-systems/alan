@@ -47,9 +47,9 @@ impl CowWorkspaceManager {
                 .workspaces
                 .get_mut(id)
                 .ok_or_else(|| CowWorkspaceError::UnknownWorkspace(id.to_string()))?;
-            if record.delivering || record.syncing {
+            if record.delivering || record.syncing || record.exporting || record.reclaiming {
                 return Err(CowWorkspaceError::InvalidInput(
-                    "delivery already active".into(),
+                    "delivery already active or workspace reclaiming".into(),
                 ));
             }
             let pending = record.workspace_dir.join(PENDING);
@@ -68,10 +68,17 @@ impl CowWorkspaceManager {
             if outcome.is_err() {
                 record.delivery = Some(super::DeliveryStatus::RecoveryRequired);
             }
-            if let Ok(evidence) = &outcome {
-                if !exiting {
-                    record.handoff = evidence.clone();
-                    record.delivery = evidence.as_ref().map(|_| super::DeliveryStatus::Prepared);
+            if let Ok(captured) = &outcome {
+                if let Some((evidence, manifest)) = captured {
+                    record.verified_flushed_manifest =
+                        Some((evidence.patch_file_name.clone(), manifest.clone()));
+                    if !exiting {
+                        record.handoff = Some(evidence.clone());
+                        record.delivery = Some(super::DeliveryStatus::Prepared);
+                    }
+                } else if !exiting {
+                    record.handoff = None;
+                    record.delivery = None;
                 }
                 fs::rename(
                     record.workspace_dir.join(PENDING),
@@ -79,7 +86,9 @@ impl CowWorkspaceManager {
                 )?;
             }
         }
-        outcome.map_err(Into::into)
+        outcome
+            .map(|captured| captured.map(|(evidence, _)| evidence))
+            .map_err(Into::into)
     }
 }
 
@@ -90,7 +99,7 @@ impl WorkspaceRecord {
         provenance: &IntentProvenance,
         scorecard: Option<&str>,
         exiting: bool,
-    ) -> Result<Option<FlushedWorkspaceEvidence>> {
+    ) -> Result<Option<(FlushedWorkspaceEvidence, TreeManifest)>> {
         let current = TreeManifest::scan(&self.tree_path, &self.excludes)?;
         let id = &self.workspace_ref;
         let mut report = generate_patch(self, &current, provenance)?;
@@ -164,13 +173,16 @@ impl WorkspaceRecord {
             },
             "evidence summary",
         )?;
-        Ok(Some(FlushedWorkspaceEvidence {
-            workspace_ref: id.clone(),
-            backing_kind: self.backing_kind,
-            patch_file_name,
-            summary_file_name,
-            diff_summary: report.diff_summary,
-            provenance: provenance.clone(),
-        }))
+        Ok(Some((
+            FlushedWorkspaceEvidence {
+                workspace_ref: id.clone(),
+                backing_kind: self.backing_kind,
+                patch_file_name,
+                summary_file_name,
+                diff_summary: report.diff_summary,
+                provenance: provenance.clone(),
+            },
+            verified,
+        )))
     }
 }

@@ -12,14 +12,12 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub(super) fn sha256_file(path: &Path) -> Result<(String, u64)> {
-    let mut file = File::open(path).with_context(|| format!("open file {}", path.display()))?;
+    let mut file = File::open(path).context("open workspace file")?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("read file {}", path.display()))?;
+        let n = file.read(&mut buf).context("read workspace file")?;
         if n == 0 {
             break;
         }
