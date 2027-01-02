@@ -16,12 +16,24 @@ async fn distinct_files_and_link_entries_have_distinct_paths() {
             .await
             .unwrap();
         assert!(paths.insert(qid.path), "duplicate identity for {name}");
-        if name == "a" {
-            fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
-            assert_eq!(fs.read(Fid::new(1), 0, 128 * 1024).await.unwrap(), b"same");
-        }
         fs.clunk(Fid::new(1)).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn buffered_reads_accept_the_documented_limit_but_reject_larger_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("note"), b"old").unwrap();
+    let fs = HostDirFs::new(tmp.path(), HostDirAccess::ReadWrite).unwrap();
+    let fid = Fid::new(1);
+    fs.walk(Fid::ROOT, fid, &["note".into()]).await.unwrap();
+    fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+    fs.write(fid, 0, b"new").await.unwrap();
+    // With a staged edit, the read returns a slice without allocating the requested count.
+    let limit = 64 * 1024 * 1024;
+    assert_eq!(fs.read(fid, 0, limit).await.unwrap(), b"new");
+    assert_eq!(fs.read(fid, 0, limit + 1).await, Err(ErrorCode::BadRequest));
+    fs.clunk(fid).await.unwrap();
 }
 
 #[test]
