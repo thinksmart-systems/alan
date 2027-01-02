@@ -63,29 +63,6 @@ impl MemorySearchHit {
     pub const MAX_BYTES: u64 = 256 * 1024;
     /// Maximum excerpt length before JSON encoding.
     pub const MAX_SNIPPET_CHARS: usize = 1_200;
-
-    /// Decode the complete Store response before projecting any document paths.
-    pub fn decode(bytes: &[u8]) -> Result<Vec<Self>, &'static str> {
-        const INVALID: &str = "invalid Memory Store recall response";
-        if bytes.len() as u64 > Self::MAX_BYTES {
-            return Err(INVALID);
-        }
-        let hits: Vec<Self> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-        let component =
-            |s: &str| !matches!(s, "" | "." | "..") && !s.contains(['/', '\r', '\n', '\0']);
-        if hits.len() > Self::MAX_HITS
-            || hits.iter().any(|hit| {
-                !component(&hit.domain)
-                    || !hit.relative_path.split('/').all(component)
-                    || hit.relative_path.starts_with("recall/")
-                    || hit.snippet.chars().count() > Self::MAX_SNIPPET_CHARS
-                    || hit.score <= 0.0
-            })
-        {
-            return Err(INVALID);
-        }
-        Ok(hits)
-    }
 }
 
 /// Validate one literal UTF-8 path component before building a recall path.
@@ -124,18 +101,6 @@ mod tests {
             &"字".repeat(342),
         ] {
             assert!(memory_recall_query(invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn recall_requires_a_complete_array_with_relative_identities() {
-        assert_eq!(MemorySearchHit::decode(b"[]"), Ok(vec![]));
-        for invalid in [b"[".as_slice(), br#"{"hits":[]}"#, br#"[{"id":"prefs"}]"#] {
-            assert!(MemorySearchHit::decode(invalid).is_err());
-        }
-        for path in ["../x", "/x", "x//y", "x/..", "recall/other"] {
-            let hits = serde_json::json!([{"domain":"personal", "relative_path":path, "score":1.0, "recency":1, "snippet":"text"}]);
-            assert!(MemorySearchHit::decode(hits.to_string().as_bytes()).is_err());
         }
     }
 }
