@@ -568,6 +568,17 @@ impl Session {
                 &status,
                 &result,
             );
+            if receipt.accepts_program()
+                && let Ok(bytes) = self
+                    .preview_bytes(
+                        &format!("{base}/output"),
+                        (2 * crate::method::program::LIMIT + 1) as u64,
+                        std::time::Duration::from_secs(2),
+                    )
+                    .await
+            {
+                receipt.evaluation = receipt.checked_output(&result, &bytes);
+            }
             // A dispatch title only contains role, PID and state. Read the
             // answer after final publication, never the initial launch note.
             if receipt.child_run.is_some()
@@ -713,6 +724,34 @@ mod tests {
             boot_id: "test".into(),
             runtime_dir: PathBuf::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn checked_output_comes_from_action_bytes_even_when_preview_is_cut_off() {
+        let session = fixture().await;
+        let p:crate::method::program::Program=serde_json::from_value(serde_json::json!({
+            "run":"size","definitions":{"size":{"input":"text","output":"int","body":{"typescript":"(s:string)=>s.length"}}},
+            "examples":[{"input":"ab","want":2,"run":"size"}]
+        })).unwrap();
+        let payload = serde_json::json!({"proposal":p,"revision":p.revision().unwrap(),"result":3});
+        let meta = serde_json::json!({"exit_code":0,"call_id":"tool","submission_id":"sent","preview_truncated":true,"result_preview":"not the source"});
+        for (file, value) in [
+            ("name", "check_command".into()),
+            ("status", "completed".into()),
+            ("result", meta.to_string()),
+            ("output", payload.to_string()),
+        ] {
+            session
+                .shell
+                .write(&format!("/agent/actions/a1/{file}"), value.as_bytes())
+                .await
+                .unwrap();
+        }
+        let rows = session.actions("/agent", &mut Vec::new(), &mut []).await.0;
+        let checked = rows[0].evaluation.as_ref().unwrap();
+        assert_eq!(checked.action, "a1");
+        assert_eq!(checked.submission, "sent");
+        assert_eq!(checked.source, serde_json::to_string(&p).unwrap());
     }
 
     #[tokio::test]

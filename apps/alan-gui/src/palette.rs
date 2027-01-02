@@ -17,6 +17,9 @@ use crate::components::*;
 use crate::state::{StageTab, Store, ThemeMode};
 use crate::tactile;
 
+mod bindings;
+pub(crate) use bindings::shortcuts;
+
 fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
     use Command::*;
     match command {
@@ -85,6 +88,9 @@ pub(crate) fn register_palette_controls(store: Store) {
                         {
                             return Err(format!("command `{raw}` requires `{guarded_id}`"));
                         }
+                        if let Some(reason) = item.command.disabled(store) {
+                            return Err(reason.into());
+                        }
                         run(store, &item.command);
                         Ok(())
                     },
@@ -92,8 +98,7 @@ pub(crate) fn register_palette_controls(store: Store) {
                 .items_fn(move || {
                     untracked(|| crate::desktop::island::quick_matches(store))
                         .into_iter()
-                        .filter(|item| guarded_control_for_command(&item.command).is_none())
-                        .map(|item| AgentItem::new(format!("{:?}", item.command), item.label))
+                        .filter_map(|item| item.agent_item(store))
                         .collect()
                 })
                 .query_fn(move || untracked(|| store.palette_query.try_get()).unwrap_or_default())
@@ -194,7 +199,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
     let mut out = vec![
         Item {
             label: "Show or restore desktop".into(),
-            hint: chrome.mod_key("0"),
+            hint: String::new(),
             command: Command::ToggleDesktop,
         },
         Item {
@@ -234,7 +239,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         },
         Item {
             label: "Open project…".into(),
-            hint: chrome.mod_key("O"),
+            hint: String::new(),
             command: Command::OpenProject,
         },
         Item {
@@ -374,10 +379,10 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         }
     }
     out.append(&mut desktop);
-    if !store.attention().is_empty() {
+    if searching || !store.attention().is_empty() {
         out.push(Item {
             label: "Go to next decision waiting for you".into(),
-            hint: chrome.mod_key("J"),
+            hint: String::new(),
             command: Command::NextYield,
         });
     }
@@ -470,11 +475,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         }
     });
     for (label, hint, command) in [
-        (
-            "Rescan projects and Hosts",
-            chrome.mod_key("R"),
-            Command::Scan,
-        ),
+        ("Rescan projects and Hosts", String::new(), Command::Scan),
         (
             "Show Chat",
             "Esc".into(),
@@ -554,6 +555,9 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
     if store.focused().is_none() && store.focused_project().is_none() {
         out.retain(|i| !matches!(i.command, Command::Stage(_)));
     }
+    for item in &mut out {
+        item.resolve(store);
+    }
     out.sort_by_key(|item| item.command.section().0);
     out
 }
@@ -585,6 +589,13 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 }
 
 pub(crate) fn run(store: Store, command: &Command) {
+    if let Some(reason) = command.disabled(store) {
+        store.toast.set(Some((reason.into(), false)));
+        return;
+    }
+    dispatch(store, command, true);
+}
+fn dispatch(store: Store, command: &Command, from_palette: bool) {
     match command {
         Command::Window(id) => crate::desktop::restore(store, *id),
         Command::Decision(key, path, id) => {
@@ -675,7 +686,9 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::Quartermaster => store.open_quartermaster(),
         Command::Memory => store.open_memory(),
         Command::OpenProject => {
-            store.settings_open.set(false);
+            if from_palette {
+                store.settings_open.set(false);
+            }
             store.pick_project();
         }
         Command::UnboundView => {
@@ -724,7 +737,9 @@ pub(crate) fn run(store: Store, command: &Command) {
             }
         }
         Command::Scan => {
-            store.settings_open.set(false);
+            if from_palette {
+                store.settings_open.set(false);
+            }
             store.scan();
             store.refresh_projects();
         }
@@ -747,7 +762,9 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::CopyAttach => store.copy_attach(),
         Command::Stop => store.interrupt(),
     }
-    store.close_palette();
+    if from_palette {
+        store.close_palette();
+    }
 }
 
 pub(crate) fn move_highlight_index(current: usize, len: usize, key: &str) -> Option<usize> {

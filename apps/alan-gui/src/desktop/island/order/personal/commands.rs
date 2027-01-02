@@ -191,7 +191,7 @@ pub(super) fn controls(
 
 // Ordinary edits touch only function source. Keep the complete document
 // visible first for an incoming proposal, including its other definitions.
-fn function(text: &str) -> Option<(serde_json::Value, String, &'static str)> {
+pub(super) fn function(text: &str) -> Option<(serde_json::Value, String, &'static str)> {
     if text.len() > LIMIT {
         return None;
     }

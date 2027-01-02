@@ -473,6 +473,7 @@ impl Store {
 }
 
 pub(crate) fn shortcuts(store: Store) {
+    crate::palette::shortcuts(store);
     store.workbench_key("mod+k", move || {
         if store.palette_open.get_untracked() {
             store.close_palette();
@@ -484,8 +485,6 @@ pub(crate) fn shortcuts(store: Store) {
     store.workbench_key("mod+e", move || store.quick("Agent"));
     store.workbench_key("mod+shift+e", move || store.quick("Go to"));
     store.workbench_key("mod+shift+m", move || store.toggle_mount_picker());
-    store.workbench_key("mod+o", move || store.pick_project());
-    store.workbench_key("mod+0", move || store.toggle_desktop());
     store.workbench_key("mod+,", move || {
         if store.settings_open.get_untracked() {
             store.close_settings();
@@ -503,18 +502,7 @@ pub(crate) fn shortcuts(store: Store) {
         };
         store.open_stage_tab(next);
     });
-    store.workbench_key("mod+.", move || {
-        if !store.stage_obscured() {
-            store.interrupt();
-        }
-    });
-    store.workbench_key("mod+j", move || store.cycle_and_jump_yield());
-    store.workbench_key("mod+shift+c", move || store.copy_attach());
     store.workbench_key("mod+shift+l", move || store.cycle_theme());
-    store.workbench_key("mod+r", move || {
-        store.scan();
-        store.refresh_projects();
-    });
     for n in 1..=9usize {
         store.workbench_key(format!("mod+{n}").as_str(), move || {
             let project_key = store

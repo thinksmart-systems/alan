@@ -97,7 +97,7 @@ pub(super) fn outcome(
             "revision": reply.get("revision").cloned().unwrap_or(Value::Null),
             "result": reply.get("result").cloned().unwrap_or(Value::Null),
         },
-        "review": "The example and input passed. Nothing is installed or saved. Test a different input with check_command using this same program. For review return only the exact proposal as raw JSON.",
+        "review": "The example and input passed. Nothing is installed or saved. Test a different input with check_command using this same program. Summarize the result. The desktop can review the proposal from this Action.",
     });
     if serde_json::to_vec(&command).map_or(usize::MAX, |bytes| bytes.len()) > max_output_bytes {
         return Err(refuse(format!(

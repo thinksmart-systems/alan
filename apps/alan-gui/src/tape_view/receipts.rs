@@ -53,6 +53,18 @@ pub(super) fn receipt(store: Source, scope: String, a: ActionReceipt) -> View {
     } else {
         evidence = evidence.child(small(detail).min_w(px(0.)).flex_1().truncate());
     }
+    if let Some(result) = a.evaluation
+        && store.current().is_some_and(|i| {
+            tape_scope(&i) == scope
+                && store
+                    .host
+                    .with_focused(|active| tape_scope(active) == scope)
+                    == Some(true)
+        })
+        && let Some(action) = crate::desktop::island::review_evaluation(store.host, result)
+    {
+        evidence = evidence.child(action);
+    }
     if a.child_reply.is_some() {
         evidence = evidence.child(link("Output ↗", "output"));
     }

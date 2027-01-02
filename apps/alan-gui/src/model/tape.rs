@@ -29,6 +29,7 @@ pub struct Message {
 /// One Action receipt (`actions/<id>`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActionReceipt {
+    pub(crate) evaluation: Option<std::sync::Arc<super::Evaluation>>,
     pub child_run: Option<(u64, String)>,
     /// One bounded line from a finished background action's output.
     pub child_reply: Option<String>,
@@ -132,6 +133,7 @@ impl ActionReceipt {
             title,
             command,
             diff_stats,
+            evaluation: None,
             input_number: None,
             in_current_turn: true,
         }
