@@ -208,6 +208,7 @@ pub struct ToolExecutionObservations {
     mcp_calls: Vec<String>,
     seen_mcp_calls: HashSet<String>,
     codemode_proposals: Vec<serde_json::Value>,
+    codemode_evaluation_manifest: Option<serde_json::Value>,
 }
 
 impl ToolExecutionObservations {
@@ -299,6 +300,16 @@ impl ToolExecutionObservations {
     /// Return Host-validated, unredacted `codemode` proposals collected for this invocation.
     pub fn codemode_proposals(&self) -> &[serde_json::Value] {
         &self.codemode_proposals
+    }
+
+    /// Record a compact, redacted `codemode` Action Evaluation Manifest for durable persistence.
+    pub fn record_codemode_evaluation_manifest(&mut self, manifest: serde_json::Value) {
+        self.codemode_evaluation_manifest = Some(manifest);
+    }
+
+    /// Return the compact, redacted `codemode` Action Evaluation Manifest recorded for this run.
+    pub fn codemode_evaluation_manifest(&self) -> Option<&serde_json::Value> {
+        self.codemode_evaluation_manifest.as_ref()
     }
 }
 
@@ -476,6 +487,27 @@ impl ToolContext {
                     .codemode_proposals()
                     .to_vec()
             })
+    }
+
+    /// Record a compact, redacted `codemode` Action Evaluation Manifest on this invocation's side-channel.
+    pub fn record_codemode_evaluation_manifest(&self, manifest: serde_json::Value) {
+        if let Some(observations) = &self.observations {
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_codemode_evaluation_manifest(manifest);
+        }
+    }
+
+    /// Return the compact, redacted `codemode` Action Evaluation Manifest recorded during this run.
+    pub fn codemode_evaluation_manifest(&self) -> Option<serde_json::Value> {
+        self.observations.as_ref().and_then(|observations| {
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .codemode_evaluation_manifest()
+                .cloned()
+        })
     }
 
     /// Attach a Host-owned secret resolver hook for confined packaged Tool execution.

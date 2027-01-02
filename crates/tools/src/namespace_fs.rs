@@ -7,11 +7,16 @@
 
 #[cfg(feature = "codemode")]
 mod budget;
+mod paths;
 mod walk;
+use paths::{
+    ensure_regular_file, join_child, join_components, parse_dir_names, special_file_error,
+    split_path,
+};
+pub(crate) use paths::{file_kind_label, resolve_namespace_path};
+#[cfg(feature = "codemode")]
+pub(crate) use paths::{is_project_grant, project_source_path};
 pub(crate) use walk::{NamespaceWalkEntry, NamespaceWalkVisitor, WalkControl, WalkFuture};
-
-use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
 
 #[cfg(feature = "codemode")]
 use budget::ReadBudgetReservation;
@@ -78,71 +83,6 @@ enum ReadBoundedError {
     },
 }
 
-/// Normalize a raw path (or default cwd when `raw` is `None`) against `namespace_cwd`
-/// into a canonical absolute alan9 namespace path, rejecting `..` escapes past root.
-pub(crate) fn resolve_namespace_path(namespace_cwd: &Path, raw: Option<&str>) -> Result<String> {
-    let joined = match raw {
-        Some("") => bail!("Path must not be empty"),
-        Some(raw) => {
-            if raw.contains(['\0', '\n', '\r']) {
-                bail!("Namespace path contains invalid control characters");
-            }
-            let path = Path::new(raw);
-            if path.is_absolute() {
-                PathBuf::from(path)
-            } else {
-                namespace_cwd.join(path)
-            }
-        }
-        None => namespace_cwd.to_path_buf(),
-    };
-
-    if !joined.is_absolute() {
-        bail!(
-            "Process working directory '{}' is not an absolute namespace path",
-            namespace_cwd.display()
-        );
-    }
-
-    let mut components = Vec::new();
-    for component in joined.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Prefix(_) => bail!("Namespace path must not contain a host prefix"),
-            Component::ParentDir => {
-                if components.pop().is_none() {
-                    bail!("Namespace path escapes root");
-                }
-            }
-            Component::Normal(part) => {
-                let segment = part
-                    .to_str()
-                    .context("Namespace path must be valid UTF-8")?;
-                components.push(segment.to_string());
-            }
-        }
-    }
-
-    Ok(join_components(&components))
-}
-
-/// Whether the Process cwd is inside an open project grant.
-#[cfg(feature = "codemode")]
-pub(crate) fn is_project_grant(cwd: &Path) -> bool {
-    cwd.starts_with("/mnt/grants") && cwd.components().count() >= 4
-}
-
-/// Resolve a project-relative source path and require it to stay inside the grant.
-#[cfg(feature = "codemode")]
-pub(crate) fn project_source_path(cwd: &Path, file: &str) -> Result<String> {
-    let path = resolve_namespace_path(cwd, Some(file))?;
-    anyhow::ensure!(
-        Path::new(&path).starts_with(cwd),
-        "Source outside the current project"
-    );
-    Ok(path)
-}
-
 #[derive(Clone)]
 pub(crate) struct NamespaceFs {
     transport: InProcessTransport,
@@ -206,7 +146,7 @@ impl NamespaceFs {
         offset: u64,
         max_bytes: usize,
         reject_if_exceeds: bool,
-    ) -> std::result::Result<Vec<u8>, ReadCoreError> {
+    ) -> std::result::Result<(Vec<u8>, Stat), ReadCoreError> {
         let (fid, qid) = self
             .walk_to(path)
             .await
@@ -222,8 +162,10 @@ impl NamespaceFs {
                 return Err(ReadCoreError::Protocol(ReadStage::Stat, err));
             }
         };
-        self.read_regular_file_from_stat(path, fid, &stat, offset, max_bytes, reject_if_exceeds)
-            .await
+        let bytes = self
+            .read_regular_file_from_stat(path, fid, &stat, offset, max_bytes, reject_if_exceeds)
+            .await?;
+        Ok((bytes, stat))
     }
 
     async fn read_regular_file_from_stat(
@@ -303,16 +245,17 @@ impl NamespaceFs {
         }
     }
 
-    /// Read a byte slice of a regular file (`FileKind::File`) starting at `offset`.
+    /// Read a byte slice of a regular file (`FileKind::File`) starting at `offset`,
+    /// returning both the read bytes and the file's `Stat` metadata.
     /// Never opens directories, streams, or clone control files.
     #[cfg(feature = "codemode")]
-    pub(crate) async fn read_file_slice(
+    pub(crate) async fn read_file_slice_with_stat(
         &self,
         path: &str,
         offset: u64,
         max_bytes: usize,
         reject_if_exceeds: bool,
-    ) -> std::result::Result<Vec<u8>, NamespaceReadSliceError> {
+    ) -> std::result::Result<(Vec<u8>, Stat), NamespaceReadSliceError> {
         self.read_regular_file_core(path, offset, max_bytes, reject_if_exceeds)
             .await
             .map_err(|err| match err {
@@ -327,11 +270,27 @@ impl NamespaceFs {
             })
     }
 
+    /// Read a byte slice of a regular file (`FileKind::File`) starting at `offset`.
+    /// Never opens directories, streams, or clone control files.
+    #[cfg(feature = "codemode")]
+    pub(crate) async fn read_file_slice(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: usize,
+        reject_if_exceeds: bool,
+    ) -> std::result::Result<Vec<u8>, NamespaceReadSliceError> {
+        self.read_file_slice_with_stat(path, offset, max_bytes, reject_if_exceeds)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
     /// Read a regular file (`FileKind::File`) up to `max_bytes`.
     /// Never opens directories, streams, or clone files.
     pub(crate) async fn read_file_bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         self.read_regular_file_core(path, 0, max_bytes, true)
             .await
+            .map(|(bytes, _)| bytes)
             .map_err(|err| map_read_core_error(path, err))
     }
 
@@ -876,70 +835,6 @@ fn alloc_fid() -> Fid {
     Fid::fresh()
 }
 
-fn split_path(path: &str) -> Vec<String> {
-    path.split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn join_components(components: &[String]) -> String {
-    if components.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", components.join("/"))
-    }
-}
-
-fn join_child(parent: &str, child: &str) -> String {
-    if parent == "/" {
-        format!("/{child}")
-    } else {
-        format!("{parent}/{child}")
-    }
-}
-
-fn special_file_error(path: &str, kind: FileKind) -> anyhow::Error {
-    match kind {
-        FileKind::File => anyhow!("Path '{path}' is not accessible as a regular file"),
-        FileKind::Dir => anyhow!("Path '{path}' is a directory, not a regular file"),
-        FileKind::Stream => {
-            anyhow!("Path '{path}' is a live stream and cannot be accessed as a regular file")
-        }
-        FileKind::Clone => {
-            anyhow!(
-                "Path '{path}' is a clone control file and cannot be accessed as a regular file"
-            )
-        }
-    }
-}
-
-fn ensure_regular_file(path: &str, kind: FileKind) -> Result<()> {
-    match kind {
-        FileKind::File => Ok(()),
-        other => Err(special_file_error(path, other)),
-    }
-}
-
-fn parse_dir_names(text: &str, max_entries: usize) -> (Vec<String>, bool) {
-    let mut unique = BTreeSet::new();
-    let mut truncated = false;
-    for line in text.lines() {
-        if line.is_empty() || line == "." || line == ".." || line.contains('/') {
-            continue;
-        }
-        if unique.len() >= max_entries {
-            if !unique.contains(line) {
-                truncated = true;
-                break;
-            }
-            continue;
-        }
-        unique.insert(line.to_string());
-    }
-    (unique.into_iter().collect(), truncated)
-}
-
 fn map_read_core_error(path: &str, err: ReadCoreError) -> anyhow::Error {
     match err {
         ReadCoreError::Protocol(ReadStage::Walk, err) => {
@@ -971,15 +866,6 @@ fn format_read_error(path: &str, op: &str, err: ErrorCode) -> anyhow::Error {
         )
     } else {
         anyhow!("Failed to {op} '{path}': {err}")
-    }
-}
-
-pub(crate) fn file_kind_label(kind: FileKind) -> &'static str {
-    match kind {
-        FileKind::Dir => "directory",
-        FileKind::File => "file",
-        FileKind::Stream => "stream",
-        FileKind::Clone => "clone",
     }
 }
 

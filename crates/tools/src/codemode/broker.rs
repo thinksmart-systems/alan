@@ -22,6 +22,9 @@ use super::CodemodeScript;
 use super::command;
 use super::intelligence::{handle_llm_decide, handle_mcp_read_only};
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
+use super::manifest::{
+    CodemodeExecutionMode, ObservedInputLedger, build_evaluation_manifest, sha256_hex,
+};
 use super::ops::execute_ns_op;
 use super::propose::ProposalLedger;
 use super::protocol::{
@@ -63,6 +66,7 @@ pub(super) struct BrokerShared {
     pub(super) read_budget: NamespaceReadBudget,
     pub(super) deadline: tokio::time::Instant,
     rejected_limit_calls: Arc<AtomicUsize>,
+    pub(super) observed_inputs: Arc<ObservedInputLedger>,
     pub(super) cancel: CancellationToken,
 }
 
@@ -96,7 +100,57 @@ pub(super) async fn run_codemode(
         return Err(anyhow!("codemode requires an attached process namespace"));
     };
 
+    let mode = if script.pure {
+        CodemodeExecutionMode::PureFile
+    } else {
+        CodemodeExecutionMode::AsyncAp
+    };
+    let script_sha256 = sha256_hex(script.code.as_bytes());
+    let source_ref = script.source_ref.clone();
+    let manifest_cwd = initial_cwd.clone();
+    let observed_inputs = Arc::new(ObservedInputLedger::new());
+    if script.pure
+        && let Some(ref src_path) = source_ref
+    {
+        observed_inputs.record(
+            src_path.clone(),
+            "file",
+            Some(script.code.len() as u64),
+            Some(format!("sha256:{script_sha256}")),
+        );
+    }
+
+    let record_manifest = |success: bool,
+                           error_code: Option<CodemodeErrorCode>,
+                           proposals: &[Value],
+                           stats: BrokerStats| {
+        let manifest = build_evaluation_manifest(
+            ctx,
+            mode,
+            script_sha256.clone(),
+            source_ref.clone(),
+            manifest_cwd.clone(),
+            success,
+            error_code,
+            &observed_inputs,
+            proposals,
+            start.elapsed().as_millis() as u64,
+            stats,
+        );
+        if let Ok(mut value) = serde_json::to_value(manifest) {
+            ctx.project_value(&mut value);
+            redact_json_secrets_nested(&mut value, false);
+            ctx.record_codemode_evaluation_manifest(value);
+        }
+    };
+
     if cancel.is_cancelled() {
+        record_manifest(
+            false,
+            Some(CodemodeErrorCode::Cancelled),
+            &[],
+            BrokerStats::default(),
+        );
         return Ok(finalize_error_envelope(
             ctx,
             CodemodeErrorCode::Cancelled,
@@ -110,6 +164,12 @@ pub(super) async fn run_codemode(
     let mut child = match spawn_confined_worker(launch, ctx.trust_posture()) {
         Ok(child) => child,
         Err(SpawnError::SandboxUnavailable(message)) => {
+            record_manifest(
+                false,
+                Some(CodemodeErrorCode::SandboxUnavailable),
+                &[],
+                BrokerStats::default(),
+            );
             return Ok(finalize_error_envelope(
                 ctx,
                 CodemodeErrorCode::SandboxUnavailable,
@@ -120,6 +180,12 @@ pub(super) async fn run_codemode(
             ));
         }
         Err(SpawnError::LaunchFailed(message)) => {
+            record_manifest(
+                false,
+                Some(CodemodeErrorCode::WorkerCrashed),
+                &[],
+                BrokerStats::default(),
+            );
             return Ok(finalize_error_envelope(
                 ctx,
                 CodemodeErrorCode::WorkerCrashed,
@@ -134,6 +200,12 @@ pub(super) async fn run_codemode(
     let Some(mut child_stdin) = child.stdin.take() else {
         let _ = child.kill().await;
         let _ = child.wait().await;
+        record_manifest(
+            false,
+            Some(CodemodeErrorCode::WorkerCrashed),
+            &[],
+            BrokerStats::default(),
+        );
         return Ok(finalize_error_envelope(
             ctx,
             CodemodeErrorCode::WorkerCrashed,
@@ -146,6 +218,12 @@ pub(super) async fn run_codemode(
     let Some(child_stdout) = child.stdout.take() else {
         let _ = child.kill().await;
         let _ = child.wait().await;
+        record_manifest(
+            false,
+            Some(CodemodeErrorCode::WorkerCrashed),
+            &[],
+            BrokerStats::default(),
+        );
         return Ok(finalize_error_envelope(
             ctx,
             CodemodeErrorCode::WorkerCrashed,
@@ -217,6 +295,7 @@ pub(super) async fn run_codemode(
         read_budget,
         deadline,
         rejected_limit_calls: Arc::new(AtomicUsize::new(0)),
+        observed_inputs: Arc::clone(&observed_inputs),
         cancel: broker_cancel.clone(),
     };
 
@@ -460,6 +539,12 @@ pub(super) async fn run_codemode(
                     {
                         Ok(command) => {
                             if !command_survives_projection(ctx, &command) {
+                                record_manifest(
+                                    false,
+                                    Some(CodemodeErrorCode::InvalidArgs),
+                                    &[],
+                                    stats,
+                                );
                                 return Ok(finalize_error_envelope(
                                     ctx,
                                     CodemodeErrorCode::InvalidArgs,
@@ -473,6 +558,7 @@ pub(super) async fn run_codemode(
                         }
                         Err((error_code, message)) => {
                             // Refusal: no source, proposal or logs leave this call.
+                            record_manifest(false, Some(error_code), &[], stats);
                             return Ok(finalize_error_envelope(
                                 ctx,
                                 error_code,
@@ -498,6 +584,7 @@ pub(super) async fn run_codemode(
                 // before presentation projection/redaction mutates the preview/evidence copy.
                 ctx.record_codemode_proposals(collected_proposals.clone());
             }
+            record_manifest(true, None, &collected_proposals, stats);
             let mut env = json!({
                 "success": true,
                 "value": bounded_value,
@@ -528,6 +615,7 @@ pub(super) async fn run_codemode(
             // Abort-discard guarantee: drop all collected proposals on script failure.
             drop(proposals);
             let code = error_code.unwrap_or(CodemodeErrorCode::JsRuntimeError);
+            record_manifest(false, Some(code), &[], stats);
             let msg = bound_error_message(
                 message.unwrap_or_else(|| code.as_str().to_string()),
                 limits.max_output_bytes,
@@ -541,6 +629,7 @@ pub(super) async fn run_codemode(
         } => {
             // Abort-discard guarantee: drop all collected proposals on timeout/OOM/cancel/crash.
             drop(proposals);
+            record_manifest(false, Some(error_code), &[], stats);
             finalize_error_envelope(ctx, error_code, message, Vec::new(), start, stats)
         }
     };

@@ -23,6 +23,23 @@ pub struct ToolProcessRunner {
 
 type ProcessToolsMap = HashMap<u64, HashMap<String, Arc<dyn Tool>>>;
 
+#[derive(Default)]
+struct FlushedToolObservations {
+    read_paths: Vec<String>,
+    mcp_calls: Vec<String>,
+    codemode_proposals: Vec<Value>,
+    codemode_evaluation_manifest: Option<Value>,
+}
+
+impl FlushedToolObservations {
+    fn is_empty(&self) -> bool {
+        self.read_paths.is_empty()
+            && self.mcp_calls.is_empty()
+            && self.codemode_proposals.is_empty()
+            && self.codemode_evaluation_manifest.is_none()
+    }
+}
+
 struct ToolProcessRunnerInner {
     tools: HashMap<String, Arc<dyn Tool>>,
     config: Arc<Config>,
@@ -36,9 +53,7 @@ struct ToolProcessRunnerInner {
         Mutex<HashMap<u64, Arc<dyn crate::tools::CodemodeMcpReadOnlyPort>>>,
     process_tool_policies: Mutex<HashMap<u64, crate::tools::ProcessToolPolicyState>>,
     read_only_receipts: Mutex<BTreeMap<u64, (u64, String, String)>>,
-    observed_reads: Mutex<BTreeMap<u64, (u64, Vec<String>)>>,
-    observed_mcp_calls: Mutex<BTreeMap<u64, (u64, Vec<String>)>>,
-    codemode_proposals: Mutex<BTreeMap<u64, (u64, Vec<Value>)>>,
+    flushed_observations: Mutex<BTreeMap<u64, (u64, FlushedToolObservations)>>,
     active_observations: Mutex<HashMap<u64, Arc<Mutex<ToolExecutionObservations>>>>,
     progress_sinks:
         Mutex<HashMap<u64, crate::tools::sandbox::command_process::OutputProgressCallback>>,
@@ -53,48 +68,27 @@ struct ObservedReadsFlushGuard {
 
 impl Drop for ObservedReadsFlushGuard {
     fn drop(&mut self) {
-        let (paths, mcp_calls, proposals) = {
+        let snapshot = {
             let guard = self
                 .observations
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                guard.read_paths().to_vec(),
-                guard.mcp_calls().to_vec(),
-                guard.codemode_proposals().to_vec(),
-            )
+            FlushedToolObservations {
+                read_paths: guard.read_paths().to_vec(),
+                mcp_calls: guard.mcp_calls().to_vec(),
+                codemode_proposals: guard.codemode_proposals().to_vec(),
+                codemode_evaluation_manifest: guard.codemode_evaluation_manifest().cloned(),
+            }
         };
-        if !paths.is_empty() {
-            let mut observed = self
+        if !snapshot.is_empty() {
+            let mut flushed = self
                 .inner
-                .observed_reads
+                .flushed_observations
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            observed.insert(self.pid, (self.authority_pid, paths));
-            while observed.len() > 256 {
-                observed.pop_first();
-            }
-        }
-        if !mcp_calls.is_empty() {
-            let mut observed = self
-                .inner
-                .observed_mcp_calls
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            observed.insert(self.pid, (self.authority_pid, mcp_calls));
-            while observed.len() > 256 {
-                observed.pop_first();
-            }
-        }
-        if !proposals.is_empty() {
-            let mut recorded = self
-                .inner
-                .codemode_proposals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            recorded.insert(self.pid, (self.authority_pid, proposals));
-            while recorded.len() > 256 {
-                recorded.pop_first();
+            flushed.insert(self.pid, (self.authority_pid, snapshot));
+            while flushed.len() > 256 {
+                flushed.pop_first();
             }
         }
         self.inner
@@ -147,9 +141,7 @@ impl ToolProcessRunner {
                 process_mcp_read_only_ports: Mutex::new(HashMap::new()),
                 process_tool_policies: Mutex::new(HashMap::new()),
                 read_only_receipts: Mutex::new(BTreeMap::new()),
-                observed_reads: Mutex::new(BTreeMap::new()),
-                observed_mcp_calls: Mutex::new(BTreeMap::new()),
-                codemode_proposals: Mutex::new(BTreeMap::new()),
+                flushed_observations: Mutex::new(BTreeMap::new()),
                 active_observations: Mutex::new(HashMap::new()),
                 progress_sinks: Mutex::new(HashMap::new()),
             }),
@@ -287,33 +279,39 @@ impl ToolProcessRunner {
         (owner == parent && tool == name).then_some(scope)
     }
 
+    fn take_flushed_field<T>(
+        &self,
+        pid: u64,
+        take_fn: impl FnOnce(&mut FlushedToolObservations) -> T,
+    ) -> Option<T> {
+        let mut flushed = self
+            .inner
+            .flushed_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = flushed.get_mut(&pid)?;
+        let taken = take_fn(&mut entry.1);
+        if entry.1.is_empty() {
+            flushed.remove(&pid);
+        }
+        Some(taken)
+    }
+
     pub(crate) fn take_observed_reads(&self, pid: u64) -> Vec<String> {
-        let mut paths = Vec::new();
-        // Check active observations BEFORE removing flushed reads so a concurrent
-        // Drop guard that flushes then removes from `active_observations` can never
-        // be missed between the two lookups.
-        let active = self
+        let mut paths = self
             .inner
             .active_observations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
-            .cloned();
-        if let Some(observations) = active {
-            let live = observations
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .read_paths()
-                .to_vec();
-            paths.extend(live);
-        }
-        if let Some((_, flushed)) = self
-            .inner
-            .observed_reads
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&pid)
-        {
+            .cloned()
+            .map_or_else(Vec::new, |obs| {
+                obs.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .read_paths()
+                    .to_vec()
+            });
+        if let Some(flushed) = self.take_flushed_field(pid, |f| std::mem::take(&mut f.read_paths)) {
             for path in flushed {
                 if !paths.contains(&path) {
                     paths.push(path);
@@ -324,29 +322,20 @@ impl ToolProcessRunner {
     }
 
     pub(crate) fn take_observed_mcp_calls(&self, pid: u64) -> Vec<String> {
-        let mut calls = Vec::new();
-        let active = self
+        let mut calls = self
             .inner
             .active_observations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
-            .cloned();
-        if let Some(observations) = active {
-            let live = observations
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .mcp_calls()
-                .to_vec();
-            calls.extend(live);
-        }
-        if let Some((_, flushed)) = self
-            .inner
-            .observed_mcp_calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&pid)
-        {
+            .cloned()
+            .map_or_else(Vec::new, |obs| {
+                obs.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .mcp_calls()
+                    .to_vec()
+            });
+        if let Some(flushed) = self.take_flushed_field(pid, |f| std::mem::take(&mut f.mcp_calls)) {
             for call in flushed {
                 if !calls.contains(&call) {
                     calls.push(call);
@@ -357,34 +346,45 @@ impl ToolProcessRunner {
     }
 
     pub(crate) fn take_codemode_proposals(&self, pid: u64) -> Vec<Value> {
-        // Check active observations BEFORE removing flushed proposals so a concurrent
-        // Drop guard that flushes then removes from `active_observations` cannot be missed.
-        let active = self
+        let live = self
             .inner
             .active_observations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pid)
-            .cloned();
-        let live = active.map(|observations| {
-            observations
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .codemode_proposals()
-                .to_vec()
-        });
-        let flushed = self
-            .inner
-            .codemode_proposals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&pid)
-            .map(|(_, proposals)| proposals);
+            .cloned()
+            .map(|obs| {
+                obs.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .codemode_proposals()
+                    .to_vec()
+            });
+        let flushed = self.take_flushed_field(pid, |f| std::mem::take(&mut f.codemode_proposals));
         match (flushed, live) {
             (Some(proposals), _) if !proposals.is_empty() => proposals,
             (_, Some(proposals)) => proposals,
             _ => Vec::new(),
         }
+    }
+
+    pub(crate) fn take_codemode_evaluation_manifest(&self, pid: u64) -> Option<Value> {
+        let live = self
+            .inner
+            .active_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pid)
+            .cloned()
+            .and_then(|obs| {
+                obs.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .codemode_evaluation_manifest()
+                    .cloned()
+            });
+        let flushed = self
+            .take_flushed_field(pid, |f| f.codemode_evaluation_manifest.take())
+            .flatten();
+        flushed.or(live)
     }
 
     /// Install a late-bound authority resolver for one Agent Process.
@@ -527,6 +527,11 @@ impl ToolProcessRunner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&pid);
+        inner
+            .flushed_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, (owner, _)| *owner != pid);
     }
 
     /// Register Process-scoped packaged or projected MCP Tools for `pid`.

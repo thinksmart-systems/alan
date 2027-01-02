@@ -20,6 +20,7 @@ use crate::namespace_fs::{
 
 use super::broker::BrokerShared;
 use super::limits::CodemodeErrorCode;
+use super::manifest::sha256_hex;
 use super::protocol::{NsOp, ProtocolError};
 
 const DEFAULT_GLOB_MAX_RESULTS: usize = 500;
@@ -116,6 +117,12 @@ async fn handle_stat(
         .map_err(|code| protocol_error_from_ap(&canonical, code))?;
 
     shared.ctx.record_observed_read_path(&canonical);
+    shared.observed_inputs.record(
+        &canonical,
+        file_kind_label(stat.qid.kind),
+        (stat.qid.kind == FileKind::File).then_some(stat.length),
+        Some(format!("qid:v{}", stat.qid.version)),
+    );
     Ok(json!({
         "path": canonical,
         "kind": file_kind_label(stat.qid.kind),
@@ -147,6 +154,9 @@ async fn handle_list(
         .map_err(|code| protocol_error_from_ap(&canonical, code))?;
 
     shared.ctx.record_observed_read_path(&canonical);
+    shared
+        .observed_inputs
+        .record(&canonical, "directory", None, None);
     let items: Vec<Value> = entries
         .into_iter()
         .map(|entry| {
@@ -181,9 +191,9 @@ async fn handle_read(
         None => (shared.limits.max_per_file_bytes, true),
     };
 
-    let bytes = shared
+    let (bytes, stat) = shared
         .ns
-        .read_file_slice(&canonical, offset, read_cap, reject_if_exceeds)
+        .read_file_slice_with_stat(&canonical, offset, read_cap, reject_if_exceeds)
         .await
         .map_err(|err| match err {
             NamespaceReadSliceError::Protocol(code) => protocol_error_from_ap(&canonical, code),
@@ -200,8 +210,16 @@ async fn handle_read(
             },
         })?;
 
-    // Record taint immediately once bytes have been read from the file.
+    // Record taint and manifest metadata immediately once bytes have been read from the file.
     shared.ctx.record_observed_read_path(&canonical);
+    let revision_or_digest = if offset == 0 && bytes.len() as u64 == stat.length {
+        Some(format!("sha256:{}", sha256_hex(&bytes)))
+    } else {
+        Some(format!("qid:v{}", stat.qid.version))
+    };
+    shared
+        .observed_inputs
+        .record(&canonical, "file", Some(stat.length), revision_or_digest);
 
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
@@ -263,8 +281,14 @@ async fn handle_glob(
     }
 
     shared.ctx.record_observed_read_path(&base_path);
+    shared.observed_inputs.record(
+        &base_path,
+        file_kind_label(stat.qid.kind),
+        (stat.qid.kind == FileKind::File).then_some(stat.length),
+        Some(format!("qid:v{}", stat.qid.version)),
+    );
 
-    let mut found = Vec::new();
+    let mut found: Vec<(String, u64)> = Vec::new();
     if stat.qid.kind == FileKind::Dir {
         let base = Path::new(&base_path);
         let (files, _truncated) = shared
@@ -274,16 +298,24 @@ async fn handle_glob(
             })
             .await
             .map_err(walk_error_to_protocol)?;
-        found.extend(files.into_iter().map(|file| file.path));
+        found.extend(files.into_iter().map(|file| (file.path, file.size)));
     }
 
-    found.sort();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     found.truncate(max_results);
-    for matched_path in &found {
+    for (matched_path, size) in &found {
         shared.ctx.record_observed_read_path(matched_path);
+        shared
+            .observed_inputs
+            .record(matched_path, "file", Some(*size), None);
     }
 
-    Ok(Value::Array(found.into_iter().map(Value::String).collect()))
+    Ok(Value::Array(
+        found
+            .into_iter()
+            .map(|(path, _)| Value::String(path))
+            .collect(),
+    ))
 }
 
 async fn handle_grep(
@@ -336,6 +368,12 @@ async fn handle_grep(
     }
 
     shared.ctx.record_observed_read_path(&root);
+    shared.observed_inputs.record(
+        &root,
+        file_kind_label(stat.qid.kind),
+        (stat.qid.kind == FileKind::File).then_some(stat.length),
+        Some(format!("qid:v{}", stat.qid.version)),
+    );
 
     let mut matches = Vec::new();
     let root_path = Path::new(&root);
@@ -379,12 +417,12 @@ async fn grep_single_file(
     max_matches: usize,
     matches: &mut Vec<Value>,
 ) -> std::result::Result<(), ProtocolError> {
-    let bytes = match shared
+    let (bytes, stat) = match shared
         .ns
-        .read_file_slice(path, 0, shared.limits.max_per_file_bytes, true)
+        .read_file_slice_with_stat(path, 0, shared.limits.max_per_file_bytes, true)
         .await
     {
-        Ok(bytes) => bytes,
+        Ok(res) => res,
         Err(NamespaceReadSliceError::TooLarge { limit }) => {
             return Err(ProtocolError {
                 error_code: CodemodeErrorCode::ReadLimit,
@@ -403,6 +441,14 @@ async fn grep_single_file(
     };
 
     shared.ctx.record_observed_read_path(path);
+    let revision_or_digest = if bytes.len() as u64 == stat.length {
+        Some(format!("sha256:{}", sha256_hex(&bytes)))
+    } else {
+        Some(format!("qid:v{}", stat.qid.version))
+    };
+    shared
+        .observed_inputs
+        .record(path, "file", Some(stat.length), revision_or_digest);
 
     if bytes.contains(&0) {
         return Ok(());

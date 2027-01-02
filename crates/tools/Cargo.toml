@@ -12,17 +12,19 @@ required-features = ["codemode"]
 
 [features]
 default = []
-codemode = ["dep:personal-method-command", "dep:nshs", "dep:serde", "dep:tokio-util"]
+codemode = ["dep:hex", "dep:personal-method-command", "dep:nshs", "dep:serde", "dep:sha2", "dep:tokio-util"]
 
 [dependencies]
 alan-agent-engine.workspace = true
 alan-agent-protocol.workspace = true
 anyhow.workspace = true
 # Code Mode checks TypeScript on every worker platform. Only macOS registers check_command.
+hex = { workspace = true, optional = true }
 personal-method-command = { path = "../../apps/alan-gui/src/method", optional = true }
 nshs = {version = "=0.0.2", default-features = false, features = ["vm"], optional = true}
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-util = { workspace = true, optional = true }
 regex.workspace = true
