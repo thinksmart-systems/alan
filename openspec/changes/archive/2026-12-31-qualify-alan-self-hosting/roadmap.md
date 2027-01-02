@@ -294,16 +294,15 @@ in parallel and exclude these trials from formal intake.
 
 ### Decisions after the trial
 
-- **6.5 · Live programming.** Follow the [ordered acceptance tasks](../../edit-live-evaluations/tasks.md). First recover the checked Action, then compare on the original input, then change the interaction. Keep reuse and independent measurement in P1. Point at a result, change the producing
-  TypeScript or Rust in context, compare on captured work and undo it
-  without leaving that work. Measure time to the first useful difference.
-  Try “show only regressions between these two runs” beside the original
-  result. Preserve the selected item and its evidence while changing the
-  view. Show actions, explanations for unavailable actions and key hints
-  from the active bindings. A second project with different artifacts
-  must work without a new core widget or per-Tile help. Offer reuse only
-  after review. This exercise grants no access to other projects and does
-  not reopen paused Live Apps work.
+- **6.5 · Live programming.** [Trials and limits](../2027-01-02-edit-live-evaluations/results.md)
+  and [acceptance](../2027-01-02-edit-live-evaluations/tasks.md). From a completed checked
+  Action, open its entry function, compare TypeScript or typed Rust on
+  the original input, try it locally and undo. Save a named copy for
+  Quick Open and supply fresh input. Desktop bindings expose available
+  operations and disabled reasons. The isolated NSH experiment preserved
+  host selection and lost component-local state. Keep distributed Live
+  Apps paused. Native UI replacement inside Alan still needs separate
+  qualification.
 - **7 · Programmable Alan.** Reuse that command in a different surface
   with its own input and grant. Prove that a new surface can participate
   without bespoke explanation buttons or a new rule language.

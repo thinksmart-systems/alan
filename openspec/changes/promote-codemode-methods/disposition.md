@@ -1,6 +1,6 @@
 # Disposition
 
-[Phase 6.5](../edit-live-evaluations/proposal.md) consumes already checked pure results. It does not depend on or authorize asynchronous replay or publication.
+[Phase 6.5](../archive/2027-01-02-edit-live-evaluations/proposal.md) consumes already checked pure results. It does not depend on or authorize asynchronous replay or publication.
 
 Gated on Phase 2 (`add-codemode-proposals-and-intelligence`) and ADR-0077
 return-path readiness. Do not begin implementation until Phase 2 is merged,

@@ -53,7 +53,7 @@ for crash recovery. The host owns rollback, input and evidence. Account for
 import resolution, capabilities, budgets and callbacks. Keep the experiment
 outside product dependency resolution. No QuickJS fallback.
 
-[Live Apps](../add-nsh-live-apps-runtime/proposal.md) stays paused.
-[Async replay and publication](../promote-codemode-methods/disposition.md)
-retain their prerequisites. [Root](../plan-work-through-root/proposal.md)
+[Live Apps](../../add-nsh-live-apps-runtime/proposal.md) stays paused.
+[Async replay and publication](../../promote-codemode-methods/disposition.md)
+retain their prerequisites. [Root](../../plan-work-through-root/proposal.md)
 owns coordination and verification. These trials do not qualify daily use.
