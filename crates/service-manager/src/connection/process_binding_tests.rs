@@ -6,6 +6,8 @@ use alan_agent_engine::runtime::model_binding::ConnectionAuthority;
 
 #[path = "process_binding_tests/pool_capture.rs"]
 mod pool_capture;
+#[path = "process_binding_tests/session_switch.rs"]
+mod session_switch;
 
 #[tokio::test]
 async fn managed_none_catalog_exact_restore_preserves_full_authority() {
@@ -70,6 +72,7 @@ async fn managed_none_catalog_exact_restore_preserves_full_authority() {
             guardian_profile: None,
             smart_evaluator_profile: None,
             allow_profile_switch: false,
+            persist_profile_switch: false,
             selected_profile: std::sync::Mutex::new(None),
         };
         let captured = authority.capture_initial().await.unwrap().unwrap();
@@ -179,6 +182,7 @@ async fn process_initial_binding_classifies_injection_and_preserves_managed_vali
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let captured = injected.capture_initial().await.unwrap().unwrap();
@@ -207,6 +211,7 @@ async fn process_initial_binding_classifies_injection_and_preserves_managed_vali
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     assert!(missing.capture_initial().await.unwrap().is_none());
@@ -248,6 +253,7 @@ async fn process_initial_binding_classifies_injection_and_preserves_managed_vali
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let captured = managed.capture_initial().await.unwrap().unwrap();
@@ -344,6 +350,7 @@ async fn catalog_observes_published_authority_without_recapturing_on_idle_polls(
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let published = authority.catalog().await.unwrap();
@@ -545,6 +552,7 @@ async fn evaluation_capture_checks_callable_capability_and_preserves_generation_
                 guardian_profile: None,
                 smart_evaluator_profile: None,
                 allow_profile_switch: false,
+                persist_profile_switch: false,
                 selected_profile: std::sync::Mutex::new(None),
             };
             assert!(authority.capture_evaluation("eval").await.is_err());
@@ -651,6 +659,7 @@ async fn unconfigured_isolated_store_captures_its_injected_connection() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: Mutex::new(None),
     };
     let captured = authority.capture_initial().await.unwrap().unwrap();
@@ -844,6 +853,7 @@ async fn connection_reload_preserves_a_childs_withheld_generation_role() {
         namespace: LiveNamespace::new(namespace),
         role_mounts: Some(Arc::new(Mutex::new(withheld))),
         allow_profile_switch: false,
+        persist_profile_switch: false,
         ..root
     };
 

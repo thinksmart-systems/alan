@@ -111,12 +111,18 @@ impl RuntimeSubmissionQueues {
                 return Err(NoConfirmedCallable.into());
             }
             let authority = bindings.authority.as_ref().ok_or(NoConfirmedCallable)?;
-            Some(
-                authority
-                    .capture(Some(&model))
-                    .await
-                    .context(NoConfirmedCallable)?,
-            )
+            let captured = match authority.capture(Some(&model)).await {
+                Ok(captured) => captured,
+                Err(error) => {
+                    warn!(
+                        %error,
+                        submission_id = %input.id,
+                        "Per-submission model selection failed at Connection authority"
+                    );
+                    return Err(error.context(NoConfirmedCallable));
+                }
+            };
+            Some(captured)
         } else if let Some(authority) = &bindings.authority {
             authority
                 .capture_admitted(bindings.confirmed.as_ref())

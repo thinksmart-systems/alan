@@ -15,6 +15,7 @@ pub(crate) struct ProcessConnection {
     pub guardian_profile: Option<String>,
     pub smart_evaluator_profile: Option<String>,
     pub allow_profile_switch: bool,
+    pub persist_profile_switch: bool,
     pub selected_profile: std::sync::Mutex<Option<(u64, String)>>,
 }
 
@@ -174,7 +175,7 @@ impl ConnectionAuthority for ProcessConnection {
             self.persist_role_selection(captured).await;
             return;
         }
-        if !self.allow_profile_switch {
+        if !self.persist_profile_switch {
             return;
         }
         let profile = captured.identity.profile.clone();

@@ -315,6 +315,7 @@ async fn warm_disk_cache_hydrates_immediately_before_network_and_respects_accoun
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
 
@@ -373,6 +374,7 @@ async fn warm_disk_cache_hydrates_immediately_before_network_and_respects_accoun
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let fallback_cat = root_b.catalog().await.unwrap();
@@ -448,6 +450,7 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let child = ProcessConnection {
@@ -459,6 +462,7 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
 
@@ -600,6 +604,7 @@ async fn root_model_selection_persists_across_restarts_while_child_and_restore_d
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let booted = restarted_root.capture_initial().await.unwrap().unwrap();
@@ -653,6 +658,7 @@ async fn cold_boot_initial_callable_reconciles_live_catalog_metadata_after_backg
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
 
@@ -885,6 +891,7 @@ async fn boot_catalog_discovery_uses_passive_mode_and_explicit_retry_uses_active
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let captured = authority.capture(Some("gpt-5.5-live")).await.unwrap();
@@ -935,6 +942,7 @@ async fn explicit_selection_during_pending_passive_discovery_retries_active_when
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let auth_a = make_authority();

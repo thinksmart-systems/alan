@@ -57,7 +57,7 @@ impl ProcessConnection {
         let Some(roles) = &self.role_mounts else {
             return Ok(());
         };
-        if !self.allow_profile_switch && self.profile != "default" {
+        if !self.persist_profile_switch {
             return Ok(());
         }
         {
@@ -422,24 +422,27 @@ impl ProcessConnection {
     }
 
     pub(super) async fn persist_role_selection(&self, captured: &mut CapturedCallable) {
-        let existing_effort = self
-            .service
-            .role_bindings()
-            .default
-            .and_then(|role| role.reasoning_effort)
-            .or_else(|| {
-                self.role_mounts.as_ref().and_then(|roles| {
-                    roles
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .default_role()
-                        .and_then(|(_, effort)| effort)
-                })
-            });
+        let existing_effort = if self.persist_profile_switch {
+            self.service
+                .role_bindings()
+                .default
+                .and_then(|role| role.reasoning_effort)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.role_mounts.as_ref().and_then(|roles| {
+                roles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .default_role()
+                    .and_then(|(_, effort)| effort)
+            })
+        });
         let target = if captured.identity.provider == "pool" {
             let target = store::RoleTarget::pool_target(&captured.identity.profile)
                 .with_reasoning_effort(existing_effort);
-            if self.allow_profile_switch {
+            if self.persist_profile_switch {
                 self.service.persist_root_default_role(&target);
             }
             target
@@ -448,7 +451,7 @@ impl ProcessConnection {
             let model = captured.identity.model.clone();
             let target = store::RoleTarget::account_call(&profile, &model)
                 .with_reasoning_effort(existing_effort);
-            if self.allow_profile_switch {
+            if self.persist_profile_switch {
                 let mut persisted = captured.clone();
                 self.service
                     .persist_root_model_selection(&profile, &model, &mut persisted)
@@ -736,6 +739,7 @@ mod tests {
             guardian_profile: None,
             smart_evaluator_profile: None,
             allow_profile_switch: true,
+            persist_profile_switch: true,
             selected_profile: std::sync::Mutex::new(None),
         };
 

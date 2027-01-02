@@ -155,6 +155,7 @@ async fn managed_connection(
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     (service, authority)
@@ -308,6 +309,7 @@ async fn implicit_account_replacement_cannot_select_or_restore_with_old_catalog_
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let rebound = next.capture_initial().await.unwrap().unwrap();
@@ -394,6 +396,7 @@ async fn slow_discovery_does_not_block_published_observation_or_publish_into_rep
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     let catalog = replaced.catalog().await.unwrap();
@@ -457,6 +460,7 @@ async fn openrouter_live_catalogs_and_static_provider_catalogs_publish_cleanly()
             guardian_profile: None,
             smart_evaluator_profile: None,
             allow_profile_switch: false,
+            persist_profile_switch: false,
             selected_profile: std::sync::Mutex::new(None),
         };
         let cat = authority.catalog().await.unwrap();
@@ -534,6 +538,7 @@ async fn openrouter_live_catalogs_and_static_provider_catalogs_publish_cleanly()
             guardian_profile: None,
             smart_evaluator_profile: None,
             allow_profile_switch: false,
+            persist_profile_switch: false,
             selected_profile: std::sync::Mutex::new(None),
         };
         let cat = authority.catalog().await.unwrap();
@@ -578,6 +583,7 @@ async fn reload_connections_redirects_unconfigured_default_after_live_login() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     assert!(authority.capture_initial().await.unwrap().is_none());
@@ -652,6 +658,7 @@ pub(super) async fn unconfigured_role_root(
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: Mutex::new(None),
     }
 }
@@ -813,6 +820,7 @@ async fn default_role_capture_preserves_discovered_openrouter_context_window() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: Mutex::new(None),
     };
     let captured = authority.capture_initial().await.unwrap().unwrap();
@@ -877,6 +885,7 @@ async fn root_profile_switch_redirects_after_live_login_publishes_all_profiles_a
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let child = ProcessConnection {
@@ -888,6 +897,7 @@ async fn root_profile_switch_redirects_after_live_login_publishes_all_profiles_a
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
 

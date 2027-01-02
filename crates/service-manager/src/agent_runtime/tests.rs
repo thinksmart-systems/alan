@@ -3,7 +3,63 @@ use std::sync::Arc;
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, LiveNamespace, Namespace};
 
-use super::{resolve_child_connection, validate_child_memory_mount, validate_process_cwd};
+use super::{
+    RootAgentTemplate, resolve_child_connection, sessions::SessionLaunchOptions,
+    validate_child_memory_mount, validate_process_cwd,
+};
+
+#[test]
+fn for_session_enforces_profile_switch_boundaries() {
+    let process = alan_agent_engine::AgentProcessConfig::default();
+    let launch_context =
+        crate::ProcessLaunchContext::new(Namespace::new(), alan_kernel::Credentials::system(), "/")
+            .unwrap();
+    let generation_capabilities =
+        alan_agent_engine::provider_capabilities_for_config(&alan_agent_engine::Config::default());
+    let root_template = RootAgentTemplate::new(
+        process,
+        launch_context,
+        Default::default(),
+        generation_capabilities,
+        "profile-a".into(),
+        false,
+        None,
+    )
+    .with_allow_profile_switch(true);
+
+    // Interactive desktop/project session inherits allow_profile_switch.
+    let interactive = root_template
+        .for_session(&SessionLaunchOptions::default(), false)
+        .unwrap();
+    assert!(interactive.allow_profile_switch);
+
+    // External trigger, explicit llm_connection, and connection-locked process all strip it.
+    let external = root_template
+        .for_session(
+            &SessionLaunchOptions::default().with_external_trigger(true),
+            false,
+        )
+        .unwrap();
+    assert!(!external.allow_profile_switch);
+
+    let locked_conn = root_template
+        .for_session(
+            &SessionLaunchOptions::default().with_llm_connection("profile-a"),
+            false,
+        )
+        .unwrap();
+    assert!(!locked_conn.allow_profile_switch);
+
+    let mut locked_proc = alan_agent_engine::AgentProcessConfig::default();
+    locked_proc.agent_config.core_config.connection_profile = Some("profile-a".into());
+    let locked_proc_tpl = root_template
+        .for_session(
+            &SessionLaunchOptions::default().with_process(locked_proc),
+            false,
+        )
+        .unwrap();
+    assert!(!locked_proc_tpl.allow_profile_switch);
+}
 
 #[test]
 fn process_cwd_must_be_reachable_after_service_projection() {

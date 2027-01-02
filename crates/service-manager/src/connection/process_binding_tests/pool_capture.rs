@@ -144,6 +144,7 @@ async fn default_pool_capture_is_exact_and_withholding_does_not_use_the_launch_p
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let initial = authority.capture_initial().await.unwrap().unwrap();
@@ -240,6 +241,7 @@ async fn catalog_preserves_healthy_profiles_when_primary_profile_is_unpublished(
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     assert!(locked.catalog().await.is_err());
@@ -253,6 +255,7 @@ async fn catalog_preserves_healthy_profiles_when_primary_profile_is_unpublished(
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let catalog = switchable.catalog().await.unwrap();
@@ -331,6 +334,7 @@ async fn root_can_switch_into_and_out_of_pools_and_child_processes_cannot() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let child_mounts = RoleMounts::root(llmfs.clone(), &service.role_bindings());
@@ -350,6 +354,7 @@ async fn root_can_switch_into_and_out_of_pools_and_child_processes_cannot() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
 
@@ -401,6 +406,7 @@ async fn root_can_switch_into_and_out_of_pools_and_child_processes_cannot() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
     assert!(bound_child.capture(Some("legacy::gpt-5.4")).await.is_err());
@@ -498,6 +504,7 @@ async fn default_role_effort_propagates_to_captured_callable_config() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let captured = authority.capture_initial().await.unwrap().unwrap();
@@ -593,6 +600,7 @@ async fn connection_reload_keeps_child_default_role_effort_isolated() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: true,
+        persist_profile_switch: true,
         selected_profile: std::sync::Mutex::new(None),
     };
     let child = ProcessConnection {
@@ -604,6 +612,7 @@ async fn connection_reload_keeps_child_default_role_effort_isolated() {
         guardian_profile: None,
         smart_evaluator_profile: None,
         allow_profile_switch: false,
+        persist_profile_switch: false,
         selected_profile: std::sync::Mutex::new(None),
     };
 
