@@ -165,3 +165,121 @@ fn live_changes_from_the_action_accept_and_restore_without_an_intent() {
         )
     });
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn live_trial_save_a_copy_and_run_from_quick_open_in_another_project() {
+    use crate::desktop::product_gate::press_in;
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.json");
+    let book = Book::open(Some(path.clone()));
+    let (mut h, s) = AgentCoreHarness::mount_with(move || {
+        let s = Store::new();
+        s.desktop.monitor_rules.set(book);
+        let mut a = work("A", "one", "failed");
+        let action = result("keep", "s");
+        let selected = action.evaluation.clone().unwrap();
+        a.snap.actions = vec![action];
+        s.instances.set(vec![a, work("B", "two", "unknown")]);
+        s.focus.set(Some("A".into()));
+        (
+            column()
+                .child(personal::review_evaluation(s, selected).unwrap())
+                .child(palette::render(s)),
+            s,
+        )
+    });
+    let tick = |h: &mut AgentCoreHarness| {
+        h.core_mut().run_component_tasks();
+        h.core_mut().commit().map(|c| c.items).unwrap_or_default()
+    };
+    let wait = |h: &mut AgentCoreHarness, label: &str| {
+        let start = Instant::now();
+        loop {
+            let items = tick(h);
+            if items
+                .iter()
+                .any(|item| matches!(item,MountItem::Text{text,..} if text.text==label))
+            {
+                return items;
+            }
+            assert!(start.elapsed().as_secs() < 30, "missing {label}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let enter = |h: &mut AgentCoreHarness, items: &[MountItem], text: &str| {
+        let id = items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create { id, .. }
+                    if h.core_mut().listens(*id, EventKind::ChangeText) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no visible input for {text}"));
+        assert!(h.core_mut().component_event(
+            id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: text.into(),
+                count: 1
+            }
+        ));
+    };
+    h.core_mut().remount();
+    press_text(&mut h, "Review command · keep", 0, 1);
+    let frame = tick(&mut h);
+    press_in(&mut h, &frame, "Compare", 0)(&mut h);
+    let frame = wait(&mut h, "Save a copy");
+    let save = press_in(&mut h, &frame, "Save a copy", 0);
+    enter(&mut h, &frame, "Count samples");
+    nsh_ui_sdk::with_agent_action_guard(|| save(&mut h));
+    assert!(!path.exists());
+    save(&mut h);
+    let start = Instant::now();
+    while !path.exists() {
+        tick(&mut h);
+        assert!(start.elapsed().as_secs() < 30, "nothing saved");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    tick(&mut h);
+    let book = Book::open(Some(path.clone()));
+    h.with_agent(move |_| {
+        assert!(!s.palette_open.get_untracked());
+        s.focus.set(Some("B".into()));
+        s.desktop.monitor_rules.set(book);
+        s.palette_query.set("Count samples".into());
+        s.palette_open.set(true);
+    });
+    h.core_mut().remount();
+    press_text(&mut h, "Count samples", 0, 1);
+    let frame = wait(&mut h, "Run on this input");
+    let run = press_in(&mut h, &frame, "Run on this input", 0);
+    enter(&mut h, &frame, "[7,8,9,10]");
+    run(&mut h);
+    wait(&mut h, "Current result · 4");
+    h.with_agent(move |_| {
+        s.close_palette();
+    });
+    h.with_agent(move |_| {
+        s.palette_query.set("Count samples".into());
+        s.palette_open.set(true);
+    });
+    h.core_mut().remount();
+    press_text(&mut h, "Count samples", 0, 1);
+    let frame = wait(&mut h, "Undo save");
+    press_in(&mut h, &frame, "Undo save", 0)(&mut h);
+    assert!(
+        Book::open(Some(path))
+            .rules
+            .library
+            .commands()
+            .next()
+            .is_none()
+    );
+}

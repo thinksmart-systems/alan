@@ -13,7 +13,9 @@ pub(crate) fn method_items(store: Store, out: &mut Vec<Item>) {
         for (site, name, project) in catalog(&book.rules.library) {
             out.push(Item {
                 label: name.into(),
-                hint: if builtins::command(site).is_some() {
+                hint: if site.starts_with("input/") {
+                    "Pinned · enter input".into()
+                } else if builtins::command(site).is_some() {
                     "Built in".into()
                 } else {
                     project.unwrap_or("All projects").into()
@@ -67,6 +69,9 @@ pub(super) fn result(store: Store, from: Origin, base: std::rc::Rc<Book>) -> Vie
     let Some(p) = builtins::resolve(lib, &from.site) else {
         return view().child(caption("Command unavailable"));
     };
+    if let Some(label) = from.site.strip_prefix("input/") {
+        return live::reuse(store, base, label.to_owned(), from.site.clone(), p);
+    }
     let scope = scope(lib, &from.site).flatten().unwrap_or("All projects");
     let edit_mode = signal(false);
     let label = format!("{} · {scope}", p.run);
