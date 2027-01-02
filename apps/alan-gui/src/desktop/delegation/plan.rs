@@ -255,8 +255,9 @@ impl PlanningSnapshot {
 
         // Deduplicate catalog entries case-insensitively by stream name (preferring
         // Focus > Resume > Inspect for the exact same project/stream, while failing
-        // closed to `Ambiguous` on cross-project or case-only name collisions).
-        let mut by_name: BTreeMap<String, (String, WorkstreamCandidate)> = BTreeMap::new();
+        // closed to sticky `Ambiguous` on cross-project, cross-pid, case-only, or
+        // conflicting-checkpoint collisions).
+        let mut by_name: BTreeMap<String, (String, u64, WorkstreamCandidate)> = BTreeMap::new();
         for choice in work.iter().filter(|w| w.root.boot_id == boot_id) {
             let kind = match &choice.destination {
                 Destination::Focus { .. } => WorkstreamCandidateKind::Live,
@@ -290,10 +291,39 @@ impl PlanningSnapshot {
             };
             match by_name.get_mut(&key) {
                 None => {
-                    by_name.insert(key, (choice.root.project_key.clone(), candidate));
+                    by_name.insert(
+                        key,
+                        (
+                            choice.root.project_key.clone(),
+                            choice.root.root_pid,
+                            candidate,
+                        ),
+                    );
                 }
-                Some((existing_project, existing)) => {
-                    if *existing_project != choice.root.project_key || existing.name != choice.name
+                Some((existing_project, existing_pid, existing)) => {
+                    if matches!(
+                        existing.kind,
+                        WorkstreamCandidateKind::Unavailable(
+                            WorkstreamUnavailableReason::Ambiguous
+                        )
+                    ) {
+                        continue;
+                    }
+                    let conflicting_resume = matches!(
+                        (&existing.kind, &candidate.kind),
+                        (
+                            WorkstreamCandidateKind::ResumableCheckpoint {
+                                checkpoint_sha256: a
+                            },
+                            WorkstreamCandidateKind::ResumableCheckpoint {
+                                checkpoint_sha256: b
+                            }
+                        ) if a != b
+                    );
+                    if *existing_project != choice.root.project_key
+                        || *existing_pid != choice.root.root_pid
+                        || existing.name != choice.name
+                        || conflicting_resume
                     {
                         existing.kind = WorkstreamCandidateKind::Unavailable(
                             WorkstreamUnavailableReason::Ambiguous,
@@ -310,7 +340,7 @@ impl PlanningSnapshot {
         Self {
             boot_id: boot_id.to_owned(),
             projects: project_candidates,
-            workstreams: by_name.into_values().map(|(_, c)| c).collect(),
+            workstreams: by_name.into_values().map(|(_, _, c)| c).collect(),
             has_attachments,
             steer,
         }
@@ -400,23 +430,106 @@ pub(crate) fn validate_proposal(
                 ..proposal
             }
         }
-        PlanAction::Clarify => {
-            let target_valid = match proposal.target.as_ref() {
-                None => true,
-                Some(PlanTarget::Project(key)) => snapshot.project(key).is_some(),
-                Some(PlanTarget::Workstream(name)) => snapshot.workstream(name).is_some(),
-            };
-            if !target_valid {
-                return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+        PlanAction::Clarify => match proposal.authority {
+            ProposalAuthority::Blocked(_) => {
+                let target_valid = match proposal.target.as_ref() {
+                    None => true,
+                    Some(PlanTarget::Project(key)) => snapshot.project(key).is_some(),
+                    Some(PlanTarget::Workstream(name)) => snapshot.workstream(name).is_some(),
+                };
+                if !target_valid {
+                    return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+                }
+                proposal
             }
-            match proposal.authority {
-                ProposalAuthority::Blocked(_) | ProposalAuthority::NeedsConfirmation(_) => proposal,
-                _ => blocked(BlockReason::MalformedProposal, "clarify_without_reason"),
-            }
-        }
+            ProposalAuthority::NeedsConfirmation(reason) => match reason {
+                ConfirmationReason::EscalateReadOnlyToWrite => {
+                    let Some(PlanTarget::Project(key)) = proposal.target.as_ref() else {
+                        return blocked(
+                            BlockReason::MalformedProposal,
+                            "escalate_missing_project_target",
+                        );
+                    };
+                    let Some(project) = snapshot.project(key) else {
+                        return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+                    };
+                    if !project.path_exists {
+                        return blocked(BlockReason::StaleBinding, "project_directory_missing");
+                    }
+                    if project.grant_ref.is_some()
+                        && (project.grant_revoked || project.saved_access.is_none())
+                    {
+                        return blocked(
+                            BlockReason::RevokedGrant,
+                            "saved_grant_revoked_or_missing",
+                        );
+                    }
+                    if project.saved_access != Some(PlanAccess::ReadOnly)
+                        || proposal.requested_access != Some(PlanAccess::ReadWrite)
+                    {
+                        return blocked(
+                            BlockReason::MalformedProposal,
+                            "invalid_read_only_escalation",
+                        );
+                    }
+                    proposal
+                }
+                ConfirmationReason::FreshFolderAccess => {
+                    let Some(PlanTarget::Project(key)) = proposal.target.as_ref() else {
+                        return blocked(
+                            BlockReason::MalformedProposal,
+                            "fresh_access_missing_project",
+                        );
+                    };
+                    let Some(project) = snapshot.project(key) else {
+                        return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+                    };
+                    if !project.path_exists {
+                        return blocked(BlockReason::StaleBinding, "project_directory_missing");
+                    }
+                    if project.grant_ref.is_some() {
+                        return if project.grant_revoked || project.saved_access.is_none() {
+                            blocked(BlockReason::RevokedGrant, "saved_grant_revoked_or_missing")
+                        } else {
+                            blocked(
+                                BlockReason::MalformedProposal,
+                                "fresh_access_with_saved_grant",
+                            )
+                        };
+                    }
+                    proposal
+                }
+                ConfirmationReason::CheckpointResumeReview => {
+                    let Some(PlanTarget::Workstream(name)) = proposal.target.as_ref() else {
+                        return blocked(
+                            BlockReason::MalformedProposal,
+                            "checkpoint_review_missing_stream",
+                        );
+                    };
+                    let Some(ws) = snapshot.workstream(name) else {
+                        return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+                    };
+                    match &ws.kind {
+                        WorkstreamCandidateKind::ResumableCheckpoint { .. } => CandidatePlan {
+                            target: Some(PlanTarget::Workstream(ws.name.clone())),
+                            ..proposal
+                        },
+                        WorkstreamCandidateKind::Unavailable(reason) => {
+                            blocked(reason.as_block_reason(), "workstream_unavailable")
+                        }
+                        WorkstreamCandidateKind::Live => {
+                            blocked(BlockReason::MalformedProposal, "checkpoint_review_on_live")
+                        }
+                    }
+                }
+            },
+            _ => blocked(BlockReason::MalformedProposal, "clarify_without_reason"),
+        },
         PlanAction::InspectProgress => {
-            match proposal.target.as_ref() {
-                Some(PlanTarget::Project(key)) if snapshot.project(key).is_some() => {}
+            let canonical_target = match proposal.target.as_ref() {
+                Some(PlanTarget::Project(key)) if snapshot.project(key).is_some() => {
+                    Some(PlanTarget::Project(key.clone()))
+                }
                 Some(PlanTarget::Workstream(name)) => {
                     let Some(ws) = snapshot.workstream(name) else {
                         return blocked(BlockReason::UnknownTarget, "unknown_inspect_target");
@@ -429,10 +542,12 @@ pub(crate) fn validate_proposal(
                     ) {
                         return blocked(BlockReason::AmbiguousOwner, "ambiguous_workstream_target");
                     }
+                    Some(PlanTarget::Workstream(ws.name.clone()))
                 }
                 _ => return blocked(BlockReason::UnknownTarget, "unknown_inspect_target"),
-            }
+            };
             CandidatePlan {
+                target: canonical_target,
                 requested_access: Some(PlanAccess::ReadOnly),
                 authority: ProposalAuthority::NotRequired,
                 ..proposal
@@ -578,13 +693,12 @@ pub(crate) fn observe_shadow(store: Store, draft: &str, steer: bool) -> Option<S
         let scope = crate::canvas::live_scope_key(store);
         let has_attachments = !store.mount_chips.with_untracked(Vec::is_empty)
             || store.composer_chips.with_untracked(|c| c.has_any(&scope));
-        let work: Vec<_> = crate::palette::items_with_work(store, true)
-            .into_iter()
-            .filter_map(|item| match item.command {
-                Command::Work(work) => Some(*work),
-                _ => None,
-            })
-            .collect();
+        let work: Vec<_> = store.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| i.key() == boot)
+                .map(|i| i.snap.work.clone())
+                .unwrap_or_default()
+        });
         store.projects.with_untracked(|projects| {
             store.saved_grants.with_untracked(|grants| {
                 let current =

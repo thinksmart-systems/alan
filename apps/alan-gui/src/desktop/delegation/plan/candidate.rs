@@ -12,10 +12,11 @@ use super::{
         classify_requested_access, find_bounded_matches, has_chinese_owner_cue,
         has_coordinated_unknown_target, has_english_owner_cue, has_unaddressed_project_pronoun,
         has_workstream_context, is_addressed_prohibition, is_analogy_question,
-        is_chinese_project_compound, is_followed_by_workstream_noun, is_generic_project_word,
+        is_chinese_project_compound, is_chinese_project_pronoun_before,
+        is_conceptual_meta_question, is_followed_by_workstream_noun, is_generic_project_word,
         is_generic_stream_word, is_ident_char, is_malformed_empty_address, is_meta_question,
-        is_progress_inspection, is_whole_request_negated, path_ends_with_ci, project_path_suffix,
-        strip_quoted_spans,
+        is_progress_inspection, is_whole_request_negated, normalize_unquoted_lower,
+        path_ends_with_ci, project_path_suffix, strip_quoted_spans,
     },
     is_explicit_bypass, validate_proposal,
 };
@@ -38,7 +39,7 @@ pub(crate) fn evaluate_candidate(snapshot: &PlanningSnapshot, draft: &str) -> Ca
     }
 
     let unquoted = strip_quoted_spans(draft);
-    let lower = unquoted.to_ascii_lowercase();
+    let lower = normalize_unquoted_lower(&unquoted);
     let trimmed = lower.trim();
     if trimmed.is_empty()
         || is_whole_request_negated(trimmed)
@@ -53,27 +54,43 @@ pub(crate) fn evaluate_candidate(snapshot: &PlanningSnapshot, draft: &str) -> Ca
         return direct_answer("malformed_empty_address");
     }
 
-    // Check explicit P8 fast-path address prefix on the unquoted text BEFORE
-    // broad meta-question heuristics so addressed tasks (`In alpha project,
-    // explain why tests fail`, `In missing project, explain ...`) are never swallowed.
+    // Check explicit P8 fast-path address prefix on the unquoted text first.
     let explicit_addr = address(&lower);
-    let framed_addr = if explicit_addr.is_none() {
-        extract_framed_owner_address(snapshot, &lower)
+
+    // Pure conceptual / comparative questions (`What is the difference between a
+    // Django project, and a Rails project?`, `How do I resume an audit?`) stay in
+    // Root unless explicitly addressed via a P8 prefix.
+    if explicit_addr.is_none() && is_conceptual_meta_question(trimmed) {
+        return direct_answer("direct_root_conversation");
+    }
+
+    let framed_addrs = extract_all_framed_owner_addresses(snapshot, &lower);
+    let primary_framed = if explicit_addr.is_none() {
+        framed_addrs.first().copied()
     } else {
         None
     };
 
-    if explicit_addr.is_none() && framed_addr.is_none() && is_meta_question(trimmed) {
+    if explicit_addr.is_none() && primary_framed.is_none() && is_meta_question(trimmed) {
         return direct_answer("direct_root_conversation");
     }
 
-    let extraction = extract_mentions(snapshot, &lower, explicit_addr, framed_addr);
+    // Reject framed addresses that carry no task (`在 maple 项目`, `In the maple project,`).
+    if explicit_addr.is_none()
+        && let Some((_, (start, end))) = primary_framed
+        && framed_addrs.len() == 1
+        && !has_task_outside_span(&lower, start, end)
+    {
+        return direct_answer("empty_framed_task");
+    }
+
+    let extraction = extract_mentions(snapshot, &lower, explicit_addr, &framed_addrs);
 
     if snapshot.has_attachments
         && (!extraction.targets.is_empty()
             || extraction.ambiguity.is_some()
             || explicit_addr.is_some()
-            || framed_addr.is_some())
+            || primary_framed.is_some())
     {
         return clarify_blocked(
             PlanSource::BoundedCandidatePlanner,
@@ -223,6 +240,38 @@ fn clarify_blocked(source: PlanSource, block: BlockReason, reason: &'static str)
     }
 }
 
+fn has_task_outside_span(lower: &str, start: usize, end: usize) -> bool {
+    let before = lower[..start]
+        .trim()
+        .trim_end_matches("the")
+        .trim()
+        .trim_matches(|c: char| matches!(c, ',' | ':' | '.' | '，' | '：' | '。' | ' '));
+    let before_has_task = !before.is_empty()
+        && !matches!(
+            before,
+            "in" | "on" | "for" | "在" | "请" | "请在" | "帮我在" | "请帮我在" | "对"
+        );
+    let after = lower[end..].trim_matches(|c: char| {
+        matches!(
+            c,
+            '中' | '里'
+                | '内'
+                | ','
+                | ':'
+                | '.'
+                | '?'
+                | '!'
+                | '，'
+                | '：'
+                | '。'
+                | '？'
+                | '！'
+                | ' '
+        )
+    });
+    before_has_task || !after.is_empty()
+}
+
 struct MentionExtraction {
     targets: Vec<PlanTarget>,
     ambiguity: Option<(BlockReason, &'static str)>,
@@ -246,15 +295,23 @@ fn has_project_or_prefix_evidence(snapshot: &PlanningSnapshot, token: &str) -> b
     })
 }
 
-/// Extract an explicit addressing/action-framed owner phrase (`<name> workstream`,
-/// `<name> project`, `<name> 工作流`, `<name> 项目`) when the 5 rigid P8
-/// templates did not match, returning the address and its exact byte span.
-fn extract_framed_owner_address<'a>(
+/// Extract ALL explicit addressing/action-framed owner phrases (`<name> workstream`,
+/// `<name> project`, `<name> 工作流`, `<name> 项目`) in textual order.
+fn extract_all_framed_owner_addresses<'a>(
     snapshot: &PlanningSnapshot,
     lower: &'a str,
-) -> Option<(Address<'a>, (usize, usize))> {
-    // 1. Workstream frames first so `<name> workstream` / `<name> 工作流` always enforces stream type.
-    for (marker, is_cn) in [("工作流", true), (" workstream", false), (" stream", false)] {
+) -> Vec<(Address<'a>, (usize, usize))> {
+    let mut found: Vec<(Address<'a>, (usize, usize))> = Vec::new();
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Workstream frames first so `<name> workstream` / `<name> 工作流` enforces stream type.
+    // Bare ` stream` only counts when the preceding token is a known workstream name so
+    // technical phrases (`event stream`, `byte stream`, `audio stream`) are never hijacked.
+    for (marker, is_cn, require_known) in [
+        ("工作流", true, false),
+        (" workstream", false, false),
+        (" stream", false, true),
+    ] {
         for (m_pos, _) in lower.match_indices(marker) {
             let after_end = m_pos + marker.len();
             if !is_cn && lower[after_end..].chars().next().is_some_and(is_ident_char) {
@@ -268,6 +325,13 @@ fn extract_framed_owner_address<'a>(
             if token.is_empty() || is_generic_stream_word(token) {
                 continue;
             }
+            if require_known && snapshot.workstream(token).is_none() {
+                continue;
+            }
+            let span = (token_start, after_end);
+            if occupied.iter().any(|&(s, e)| span.0 < e && span.1 > s) {
+                continue;
+            }
             let prefix = &before[..token_start];
             let ok = if is_cn {
                 has_chinese_owner_cue(prefix, true)
@@ -275,61 +339,116 @@ fn extract_framed_owner_address<'a>(
                 has_english_owner_cue(prefix, &lower[after_end..], true)
             };
             if ok {
-                return Some((Address::Stream(token), (token_start, after_end)));
+                occupied.push(span);
+                found.push((Address::Stream(token), span));
             }
         }
     }
 
-    // 2. Project frames (`in/check/fix [the] <name> project`, `<name> project:`, `检查 <name> 项目`).
-    for (marker, is_cn) in [("项目", true), (" project", false)] {
-        for (m_pos, _) in lower.match_indices(marker) {
-            let after_end = m_pos + marker.len();
-            if !is_cn && lower[after_end..].chars().next().is_some_and(is_ident_char) {
-                continue;
-            }
-            if is_cn && is_chinese_project_compound(&lower[after_end..]) {
-                continue;
-            }
-            let before = lower[..m_pos].trim_end();
-            let token_start = before.rfind(|c: char| !is_ident_char(c)).map_or(0, |idx| {
-                idx + before[idx..].chars().next().map_or(1, char::len_utf8)
-            });
-            let token = &before[token_start..];
-            if token.is_empty() {
-                continue;
-            }
-            if is_generic_project_word(token) && !has_project_or_prefix_evidence(snapshot, token) {
-                continue;
-            }
-            let prefix = &before[..token_start];
-            let ok = if is_cn {
-                has_chinese_owner_cue(prefix, false)
-            } else {
-                has_english_owner_cue(prefix, &lower[after_end..], false)
-            };
-            if ok {
-                return Some((Address::Project(token), (token_start, after_end)));
+    // 2. Project frames (only when bound projects exist so brand-new hosts with zero
+    // bound projects keep plain chat like `Summarize the Alpha project` in Root).
+    if !snapshot.projects.is_empty() {
+        for (marker, is_cn) in [("项目", true), (" project", false)] {
+            for (m_pos, _) in lower.match_indices(marker) {
+                let after_end = m_pos + marker.len();
+                if !is_cn && lower[after_end..].chars().next().is_some_and(is_ident_char) {
+                    continue;
+                }
+                if is_cn
+                    && (is_chinese_project_compound(&lower[after_end..])
+                        || is_chinese_project_pronoun_before(&lower[..m_pos]))
+                {
+                    continue;
+                }
+                let before = lower[..m_pos].trim_end();
+                let token_start = before.rfind(|c: char| !is_ident_char(c)).map_or(0, |idx| {
+                    idx + before[idx..].chars().next().map_or(1, char::len_utf8)
+                });
+                let token = &before[token_start..];
+                if token.is_empty() {
+                    continue;
+                }
+                if is_generic_project_word(token)
+                    && !has_project_or_prefix_evidence(snapshot, token)
+                {
+                    continue;
+                }
+                let span = (token_start, after_end);
+                if occupied.iter().any(|&(s, e)| span.0 < e && span.1 > s) {
+                    continue;
+                }
+                let prefix = &before[..token_start];
+                let ok = if is_cn {
+                    has_chinese_owner_cue(prefix, false)
+                } else {
+                    has_english_owner_cue(prefix, &lower[after_end..], false)
+                };
+                if ok {
+                    occupied.push(span);
+                    found.push((Address::Project(token), span));
+                }
             }
         }
     }
-    None
+
+    found.sort_by_key(|(_, (start, _))| *start);
+    found
+}
+
+fn same_framed_owner(a: Address<'_>, b: Address<'_>) -> bool {
+    match (a, b) {
+        (Address::Project(x), Address::Project(y)) | (Address::Stream(x), Address::Stream(y)) => {
+            x.eq_ignore_ascii_case(y)
+        }
+        _ => false,
+    }
 }
 
 fn extract_mentions(
     snapshot: &PlanningSnapshot,
     lower: &str,
     explicit_addr: Option<(Address<'_>, &str)>,
-    framed_addr: Option<(Address<'_>, (usize, usize))>,
+    framed_addrs: &[(Address<'_>, (usize, usize))],
 ) -> MentionExtraction {
-    // Resolve any explicit or framed owner by both name and owner type BEFORE
-    // accepting incidental mentions in the task body.
     let mut targets: Vec<PlanTarget> = Vec::new();
     let mut occupied: Vec<(usize, usize)> = Vec::new();
     let mut target_spans: Vec<(usize, usize)> = Vec::new();
 
+    // Multiple distinct framed owner addresses (`Fix the maple project and update the missing project`,
+    // `Continue the docs workstream, and resume the missing workstream`) are multi-goal in P9.
+    if let Some(&(first_addr, _)) = framed_addrs.first()
+        && framed_addrs
+            .iter()
+            .skip(1)
+            .any(|&(other, _)| !same_framed_owner(first_addr, other))
+    {
+        return MentionExtraction {
+            targets,
+            ambiguity: None,
+            is_multi_goal: true,
+        };
+    }
+
+    let scan_text = explicit_addr.map_or(lower, |(_, task)| task);
+    let scan_offset = lower.len().saturating_sub(scan_text.len());
+
     if let Some((addr, _)) = explicit_addr {
+        // Any additional framed owner in the task body after an explicit address is multi-goal.
+        if framed_addrs
+            .iter()
+            .any(|&(other, (s, _))| s >= scan_offset && !same_framed_owner(addr, other))
+        {
+            return MentionExtraction {
+                targets,
+                ambiguity: None,
+                is_multi_goal: true,
+            };
+        }
         match resolve_explicit_address(snapshot, addr) {
-            Ok(primary) => targets.push(primary),
+            Ok(primary) => {
+                targets.push(primary);
+                target_spans.push((0, scan_offset));
+            }
             Err(block) => {
                 return MentionExtraction {
                     targets,
@@ -338,7 +457,7 @@ fn extract_mentions(
                 };
             }
         }
-    } else if let Some((addr, span)) = framed_addr {
+    } else if let Some(&(addr, span)) = framed_addrs.first() {
         match resolve_explicit_address(snapshot, addr) {
             Ok(primary) => {
                 targets.push(primary);
@@ -385,18 +504,21 @@ fn extract_mentions(
         ));
     }
 
-    // 3. Unique `project_key` identifiers (e.g. `alpha-shared` alongside `alpha/shared`).
-    let mut key_counts: std::collections::BTreeMap<String, usize> =
+    // 3. Unique `project_key` identifiers (skip if colliding with any other project's display_name).
+    let mut key_or_name_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for p in &snapshot.projects {
-        *key_counts
-            .entry(p.project_key.to_ascii_lowercase())
-            .or_default() += 1;
+        let base = p.display_name.to_ascii_lowercase();
+        let key = p.project_key.to_ascii_lowercase();
+        *key_or_name_counts.entry(base.clone()).or_default() += 1;
+        if key != base {
+            *key_or_name_counts.entry(key).or_default() += 1;
+        }
     }
     for p in &snapshot.projects {
         let key_lower = p.project_key.to_ascii_lowercase();
         let base_lower = p.display_name.to_ascii_lowercase();
-        if key_lower != base_lower && key_counts.get(&key_lower).copied() == Some(1) {
+        if key_lower != base_lower && key_or_name_counts.get(&key_lower).copied() == Some(1) {
             patterns.push((
                 key_lower,
                 SpanMatch::Target(PlanTarget::Project(p.project_key.clone())),
@@ -405,25 +527,18 @@ fn extract_mentions(
     }
 
     // 4. Project basenames (unique vs same-name collision).
-    let mut basename_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    for p in &snapshot.projects {
-        *basename_counts
-            .entry(p.display_name.to_ascii_lowercase())
-            .or_default() += 1;
-    }
     for p in &snapshot.projects {
         let base = p.display_name.to_ascii_lowercase();
-        if basename_counts.get(&base).copied() == Some(1) {
+        if key_or_name_counts.get(&base).copied() == Some(1) {
             patterns.push((
                 base,
                 SpanMatch::Target(PlanTarget::Project(p.project_key.clone())),
             ));
         }
     }
-    for (base, count) in &basename_counts {
+    for (ident, count) in &key_or_name_counts {
         if *count > 1 {
-            patterns.push((base.clone(), SpanMatch::SameNameCollision));
+            patterns.push((ident.clone(), SpanMatch::SameNameCollision));
         }
     }
 
@@ -432,8 +547,6 @@ fn extract_mentions(
     patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
     let mut collision = false;
-    let scan_text = explicit_addr.map_or(lower, |(_, task)| task);
-    let scan_offset = lower.len().saturating_sub(scan_text.len());
     for (needle, kind) in patterns {
         for (rel_start, rel_end) in find_bounded_matches(scan_text, &needle) {
             let start = scan_offset + rel_start;
@@ -441,10 +554,6 @@ fn extract_mentions(
             if occupied.iter().any(|&(s, e)| start < e && end > s) {
                 continue;
             }
-            // Single-word workstream names (like `audit`, `docs`, `release`) collide
-            // with everyday nouns/verbs ("Read-only audit of license headers in cedar").
-            // Require a nearby workstream/checkpoint/task/owner cue unless the stream
-            // name is a compound identifier (contains `-` or `_`).
             if matches!(&kind, SpanMatch::Target(PlanTarget::Workstream(_)))
                 && !needle.contains('-')
                 && !needle.contains('_')
@@ -452,7 +561,6 @@ fn extract_mentions(
             {
                 continue;
             }
-            // Never bind a Project pattern when immediately followed by a workstream noun.
             if matches!(
                 &kind,
                 SpanMatch::Target(PlanTarget::Project(_)) | SpanMatch::SameNameCollision
@@ -473,8 +581,6 @@ fn extract_mentions(
         }
     }
 
-    // Never drop a same-name collision when another target is already present:
-    // e.g., `请在 alpha 项目中核对 shared` or `Fix maple using shared as a reference`.
     if collision {
         if !targets.is_empty() {
             return MentionExtraction {
@@ -493,8 +599,6 @@ fn extract_mentions(
         };
     }
 
-    // Check explicit multi-goal conjunction or second framed address with an
-    // unknown sibling (e.g. `in alpha and missing-repo`, `检查 maple 和 ghost-repo`).
     let has_second_explicit_addr = explicit_addr.is_some_and(|(_, task)| {
         super::PATTERNS.into_iter().any(|(lead, marker, _)| {
             task.rsplit_once(marker.trim_end_matches(','))
