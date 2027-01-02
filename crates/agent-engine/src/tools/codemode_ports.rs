@@ -173,7 +173,7 @@ pub trait CodemodeDecisionPort: Send + Sync {
 
 /// Process-scoped [`CodemodeDecisionPort`] backed by `/mnt/llm/system1` and [`TaskBudgetBinding`].
 #[derive(Clone)]
-pub struct NamespaceSystem1DecisionPort {
+pub(crate) struct NamespaceSystem1DecisionPort {
     root: InProcessTransport,
     operation_cleanup: NamespaceOperationCleanup,
     task_budget_binding: TaskBudgetBinding,
@@ -194,7 +194,8 @@ impl NamespaceSystem1DecisionPort {
     }
 
     /// Build a standalone System 1 decision port over an `aP` namespace root (for tests).
-    pub fn from_namespace_root(
+    #[cfg(test)]
+    pub(crate) fn from_namespace_root(
         root: InProcessTransport,
         task_budget_binding: TaskBudgetBinding,
     ) -> Self {
@@ -571,50 +572,6 @@ pub(crate) fn evaluate_read_only_mcp_policy(
     }
 }
 
-/// Static [`CodemodeMcpPolicyGate`] backed by an explicit [`PolicyEngine`], [`GovernanceConfig`],
-/// and [`TrustPosture`] (useful for standalone services and integration tests).
-pub struct StaticCodemodeMcpPolicyGate {
-    state: ProcessToolPolicyState,
-    trust_posture: TrustPosture,
-}
-
-impl StaticCodemodeMcpPolicyGate {
-    /// Construct a static read-only MCP policy gate.
-    pub fn new(
-        policy_engine: PolicyEngine,
-        governance: GovernanceConfig,
-        trust_posture: TrustPosture,
-        tool_policy_hook: Option<Arc<dyn ToolPolicyHook>>,
-    ) -> Self {
-        Self {
-            state: ProcessToolPolicyState {
-                policy_engine,
-                governance,
-                tool_policy_hook,
-                context_taint: ContextTaintState::default(),
-            },
-            trust_posture,
-        }
-    }
-}
-
-impl CodemodeMcpPolicyGate for StaticCodemodeMcpPolicyGate {
-    fn authorize_read_only_mcp(
-        &self,
-        canonical_tool_name: &str,
-        arguments: &Value,
-        current_cwd: Option<&Path>,
-    ) -> Result<(), String> {
-        evaluate_read_only_mcp_policy(
-            &self.state,
-            self.trust_posture,
-            canonical_tool_name,
-            arguments,
-            current_cwd,
-        )
-    }
-}
-
 /// Host-owned port executing strictly read-only `mcp2fs` queries (`alan.mcp.callReadOnly`)
 /// after verifying mount scope, schema validation, Host-authoritative `ToolCapability::Read`,
 /// and non-yielding active policy authorization.
@@ -632,4 +589,106 @@ pub trait CodemodeMcpReadOnlyPort: Send + Sync {
         cancel: &CancellationToken,
         before_remote_io: &(dyn Fn() + Send + Sync),
     ) -> Result<Value, CodemodeMcpError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct HookDecisionStub(HookDecision);
+
+    impl ToolPolicyHook for HookDecisionStub {
+        fn evaluate(&self, _name: &str, _args: &Value, _cap: ToolCapability) -> HookDecision {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn evaluate_read_only_mcp_policy_allows_clean_read_and_fails_closed_on_escalate_or_deny() {
+        let allow_state = ProcessToolPolicyState {
+            policy_engine: PolicyEngine::autonomous(),
+            governance: GovernanceConfig::default(),
+            tool_policy_hook: None,
+            context_taint: ContextTaintState::default(),
+        };
+        assert!(
+            evaluate_read_only_mcp_policy(
+                &allow_state,
+                TrustPosture::ConfinedSmart,
+                "mcp_docs_search",
+                &json!({"query": "alan9"}),
+                None,
+            )
+            .is_ok()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("escalate-mcp.yaml");
+        std::fs::write(
+            &yaml_path,
+            "rules:\n  - id: escalate-docs-mcp\n    tool: mcp_docs_search\n    action: escalate\n    reason: require human Yield for docs MCP\ndefault_action: allow\n",
+        )
+        .unwrap();
+        let yaml_state = ProcessToolPolicyState {
+            policy_engine: PolicyEngine::load_for_governance_with_default_policy_path(
+                None,
+                Some(&yaml_path),
+                &GovernanceConfig::default(),
+            ),
+            governance: GovernanceConfig::default(),
+            tool_policy_hook: None,
+            context_taint: ContextTaintState::default(),
+        };
+        let yaml_err = evaluate_read_only_mcp_policy(
+            &yaml_state,
+            TrustPosture::ConfinedSmart,
+            "mcp_docs_search",
+            &json!({"query": "secret"}),
+            None,
+        )
+        .unwrap_err();
+        assert!(yaml_err.contains("human Yield"), "{yaml_err}");
+
+        for state in [
+            ProcessToolPolicyState {
+                policy_engine: PolicyEngine::escalate_all(),
+                governance: GovernanceConfig::default(),
+                tool_policy_hook: None,
+                context_taint: ContextTaintState::default(),
+            },
+            ProcessToolPolicyState {
+                policy_engine: PolicyEngine::deny_all(),
+                governance: GovernanceConfig::default(),
+                tool_policy_hook: None,
+                context_taint: ContextTaintState::default(),
+            },
+            ProcessToolPolicyState {
+                policy_engine: PolicyEngine::autonomous(),
+                governance: GovernanceConfig::default(),
+                tool_policy_hook: Some(Arc::new(HookDecisionStub(HookDecision::Escalate(
+                    "hook escalate".into(),
+                )))),
+                context_taint: ContextTaintState::default(),
+            },
+            ProcessToolPolicyState {
+                policy_engine: PolicyEngine::autonomous(),
+                governance: GovernanceConfig::default(),
+                tool_policy_hook: Some(Arc::new(HookDecisionStub(HookDecision::Deny(
+                    "hook deny".into(),
+                )))),
+                context_taint: ContextTaintState::default(),
+            },
+        ] {
+            assert!(
+                evaluate_read_only_mcp_policy(
+                    &state,
+                    TrustPosture::ConfinedSmart,
+                    "mcp_docs_search",
+                    &json!({"query": "secret"}),
+                    None,
+                )
+                .is_err()
+            );
+        }
+    }
 }

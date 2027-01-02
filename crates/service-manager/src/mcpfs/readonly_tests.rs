@@ -5,13 +5,11 @@ use crate::{
 };
 use alan_agent_engine::runtime::mcp::{McpHttpTransportConfig, McpTransportKind};
 use alan_agent_engine::runtime::{HookDecision, ToolPolicyHook};
-use alan_agent_engine::tools::{
-    CancellationToken, CodemodeMcpError, CodemodeMcpPolicyGate, StaticCodemodeMcpPolicyGate,
-};
-use alan_agent_engine::{PolicyEngine, TrustPosture};
-use alan_agent_protocol::{GovernanceConfig, ToolCapability};
+use alan_agent_engine::tools::{CancellationToken, CodemodeMcpError, CodemodeMcpPolicyGate};
+use alan_agent_protocol::ToolCapability;
 use alan_kernel::{LiveNamespace, Namespace, ProcFs};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -246,6 +244,54 @@ impl ToolPolicyHook for EscalateHook {
     }
 }
 
+struct TestPolicyGate {
+    hook: Option<Arc<dyn ToolPolicyHook>>,
+    reject_reason: Option<String>,
+}
+
+impl TestPolicyGate {
+    fn allow() -> Self {
+        Self {
+            hook: None,
+            reject_reason: None,
+        }
+    }
+
+    fn reject(reason: impl Into<String>) -> Self {
+        Self {
+            hook: None,
+            reject_reason: Some(reason.into()),
+        }
+    }
+
+    fn with_hook(hook: Arc<dyn ToolPolicyHook>) -> Self {
+        Self {
+            hook: Some(hook),
+            reject_reason: None,
+        }
+    }
+}
+
+impl CodemodeMcpPolicyGate for TestPolicyGate {
+    fn authorize_read_only_mcp(
+        &self,
+        canonical_tool_name: &str,
+        arguments: &Value,
+        _current_cwd: Option<&Path>,
+    ) -> Result<(), String> {
+        if let Some(reason) = &self.reject_reason {
+            return Err(reason.clone());
+        }
+        if let Some(hook) = &self.hook {
+            match hook.evaluate(canonical_tool_name, arguments, ToolCapability::Read) {
+                HookDecision::Continue | HookDecision::Allow => {}
+                HookDecision::Deny(reason) | HookDecision::Escalate(reason) => return Err(reason),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn mcpfs_read_only_port_enforces_capability_delegation_policy_and_revocation() {
     let home = tempfile::tempdir().unwrap();
@@ -295,12 +341,7 @@ async fn mcpfs_read_only_port_enforces_capability_delegation_policy_and_revocati
             .unwrap();
     }
 
-    let allow_policy: Arc<dyn CodemodeMcpPolicyGate> = Arc::new(StaticCodemodeMcpPolicyGate::new(
-        PolicyEngine::autonomous(),
-        GovernanceConfig::default(),
-        TrustPosture::ConfinedSmart,
-        None,
-    ));
+    let allow_policy: Arc<dyn CodemodeMcpPolicyGate> = Arc::new(TestPolicyGate::allow());
     let port = binding::read_only_port(&context.mcp_mounts, Arc::clone(&allow_policy));
     let cancel = CancellationToken::new();
 
@@ -338,32 +379,13 @@ async fn mcpfs_read_only_port_enforces_capability_delegation_policy_and_revocati
         assert!(!taint_called.load(Ordering::SeqCst));
     }
 
-    // 2. Yield-requiring policy (YAML escalate rule + ToolPolicyHook::Escalate) fails closed
+    // 2. Yield-requiring policy (policy escalation or ToolPolicyHook::Escalate) fails closed
     //    with ApprovalRequired and zero remote I/O.
-    let escalate_policy_path = home.path().join("escalate-mcp.yaml");
-    std::fs::write(
-        &escalate_policy_path,
-        "rules:\n  - id: escalate-docs-mcp\n    tool: mcp_docs_search\n    action: escalate\n    reason: require human Yield for docs MCP\ndefault_action: allow\n",
-    )
-    .unwrap();
-    let yaml_escalate_engine = PolicyEngine::load_for_governance_with_default_policy_path(
-        None,
-        Some(&escalate_policy_path),
-        &GovernanceConfig::default(),
-    );
     for escalate_policy in [
-        Arc::new(StaticCodemodeMcpPolicyGate::new(
-            yaml_escalate_engine,
-            GovernanceConfig::default(),
-            TrustPosture::ConfinedSmart,
-            None,
-        )) as Arc<dyn CodemodeMcpPolicyGate>,
-        Arc::new(StaticCodemodeMcpPolicyGate::new(
-            PolicyEngine::autonomous(),
-            GovernanceConfig::default(),
-            TrustPosture::ConfinedSmart,
-            Some(Arc::new(EscalateHook)),
-        )) as Arc<dyn CodemodeMcpPolicyGate>,
+        Arc::new(TestPolicyGate::reject("require human Yield for docs MCP"))
+            as Arc<dyn CodemodeMcpPolicyGate>,
+        Arc::new(TestPolicyGate::with_hook(Arc::new(EscalateHook)))
+            as Arc<dyn CodemodeMcpPolicyGate>,
     ] {
         let escalate_port = binding::read_only_port(&context.mcp_mounts, escalate_policy);
         let taint_called = Arc::new(AtomicBool::new(false));
@@ -476,12 +498,7 @@ async fn mcpfs_call_read_only_records_taint_before_first_remote_io_even_on_remot
             move || grant.load(Ordering::Acquire)
         }),
     );
-    let allow_policy = StaticCodemodeMcpPolicyGate::new(
-        PolicyEngine::autonomous(),
-        GovernanceConfig::default(),
-        TrustPosture::ConfinedSmart,
-        None,
-    );
+    let allow_policy = TestPolicyGate::allow();
     let cancel = CancellationToken::new();
 
     // 1. before_remote_io fires strictly BEFORE the first HTTP `initialize` request hits the server.
