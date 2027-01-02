@@ -434,32 +434,39 @@ fn external_wayland_client_helper() {
     let _ = queue.roundtrip(&mut app);
 }
 
-async fn connect_ap_unix(path: &Path) -> Result<UnixApClient, ErrorCode> {
-    let stream = UnixStream::connect(path)
-        .await
-        .map_err(|_| ErrorCode::IoError)?;
+async fn connect_ap_unix(path: &Path) -> std::io::Result<UnixApClient> {
+    let stream = UnixStream::connect(path).await?;
     let (read_half, write_half) = stream.into_split();
-    let client = ImportedFileServer::new(BufReader::new(read_half), write_half);
-    client.version(65_536, "aP2026").await?;
-    client.attach(Fid::ROOT, None, "alan", "/").await?;
-    Ok(client)
+    Ok(ImportedFileServer::new(
+        BufReader::new(read_half),
+        write_half,
+    ))
 }
 
 async fn ap_read_all(client: &UnixApClient, path: &[&str]) -> Result<Vec<u8>, ErrorCode> {
-    let fid = Fid::new(300);
-    let _ = client.walk(Fid::ROOT, fid, path).await?;
-    let _ = client.open(fid, OpenMode::Read).await?;
+    let fid = Fid::fresh();
+    let names: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+    client.walk(Fid::ROOT, fid, &names).await?;
+    if let Err(err) = client.open(fid, OpenMode::Read).await {
+        let _ = client.clunk(fid).await;
+        return Err(err);
+    }
     let mut out = Vec::new();
     let mut offset = 0u64;
     loop {
-        let chunk = client.read(fid, offset, 8192).await?;
-        if chunk.is_empty() {
-            break;
+        match client.read(fid, offset, 8192).await {
+            Ok(chunk) if chunk.is_empty() => break,
+            Ok(chunk) => {
+                offset = offset.saturating_add(chunk.len() as u64);
+                out.extend_from_slice(&chunk);
+            }
+            Err(err) => {
+                let _ = client.clunk(fid).await;
+                return Err(err);
+            }
         }
-        offset = offset.saturating_add(chunk.len() as u64);
-        out.extend_from_slice(&chunk);
     }
-    let _ = client.clunk(fid).await;
+    client.clunk(fid).await?;
     Ok(out)
 }
 
@@ -515,11 +522,11 @@ async fn handshake_shell(bridge_sock: &Path, shell_name: &str) -> SurfaceBridgeS
             .await,
         "send Shell Hello",
     );
-    let (ack, fds) = must(
+    let inner = must(
         tokio::time::timeout(Duration::from_secs(5), stream.recv_compositor_message()).await,
         "wait HelloAck",
     );
-    let (ack, fds) = must(ack, "recv HelloAck");
+    let (ack, fds) = must(inner, "recv HelloAck");
     assert!(fds.is_empty());
     assert_eq!(
         ack,
