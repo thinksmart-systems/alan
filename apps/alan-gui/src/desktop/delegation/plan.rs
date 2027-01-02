@@ -3,7 +3,7 @@
 //! read-only shadow observer.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,7 @@ use crate::{
 #[cfg(test)]
 mod baseline_tests;
 pub(crate) mod candidate;
+mod candidate_match;
 mod candidate_text;
 #[cfg(test)]
 mod shadow_tests;
@@ -162,10 +163,17 @@ pub(crate) struct ProjectCandidate {
     pub(crate) project_key: String,
     pub(crate) canonical_root_path: PathBuf,
     pub(crate) display_name: String,
-    pub(crate) path_exists: bool,
+    pub(crate) path_exists: Option<bool>,
     pub(crate) grant_ref: Option<String>,
     pub(crate) saved_access: Option<PlanAccess>,
     pub(crate) grant_revoked: bool,
+}
+
+impl ProjectCandidate {
+    pub(crate) fn path_exists(&self) -> bool {
+        self.path_exists
+            .unwrap_or_else(|| self.canonical_root_path.is_dir())
+    }
 }
 
 /// Why an indexed Workstream cannot currently be resumed or reused.
@@ -216,6 +224,7 @@ pub(crate) struct PlanningSnapshot {
 }
 
 impl PlanningSnapshot {
+    #[cfg(test)]
     pub(crate) fn from_inputs(
         boot_id: &str,
         projects: &[ProjectRecordDto],
@@ -224,28 +233,52 @@ impl PlanningSnapshot {
         has_attachments: bool,
         steer: bool,
     ) -> Self {
+        Self::from_inputs_with_existence(
+            boot_id,
+            projects,
+            saved_grants,
+            work,
+            None,
+            has_attachments,
+            steer,
+        )
+    }
+
+    pub(crate) fn from_inputs_with_existence(
+        boot_id: &str,
+        projects: &[ProjectRecordDto],
+        saved_grants: &[SavedGrantDto],
+        work: &[Choice],
+        cached_exists: Option<&HashMap<String, bool>>,
+        has_attachments: bool,
+        steer: bool,
+    ) -> Self {
         let project_candidates = projects
             .iter()
             .map(|p| {
                 let (saved_access, grant_revoked) = match p.grant_ref.as_deref() {
                     None => (None, false),
-                    Some(grant_id) => match saved_grants.iter().find(|g| g.id == grant_id) {
-                        Some(grant)
-                            if !grant.revoked && grant.canonical_path == p.canonical_root_path =>
-                        {
-                            match parse_saved_grant_access(&grant.access) {
-                                Some(access) => (Some(access), false),
-                                None => (None, true),
+                    Some(grant_id) => {
+                        let mut matches = saved_grants.iter().filter(|g| g.id == grant_id);
+                        match (matches.next(), matches.next()) {
+                            (Some(grant), None)
+                                if !grant.revoked
+                                    && grant.canonical_path == p.canonical_root_path =>
+                            {
+                                match parse_saved_grant_access(&grant.access) {
+                                    Some(access) => (Some(access), false),
+                                    None => (None, true),
+                                }
                             }
+                            _ => (None, true),
                         }
-                        _ => (None, true),
-                    },
+                    }
                 };
                 ProjectCandidate {
                     project_key: p.project_key.clone(),
                     canonical_root_path: p.canonical_root_path.clone(),
                     display_name: p.display_name(),
-                    path_exists: p.path_exists(),
+                    path_exists: cached_exists.and_then(|m| m.get(&p.project_key).copied()),
                     grant_ref: p.grant_ref.clone(),
                     saved_access,
                     grant_revoked,
@@ -253,11 +286,11 @@ impl PlanningSnapshot {
             })
             .collect();
 
-        // Deduplicate catalog entries case-insensitively by stream name (preferring
-        // Focus > Resume > Inspect for the exact same project/stream, while failing
-        // closed to sticky `Ambiguous` on cross-project, cross-pid, case-only, or
-        // conflicting-checkpoint collisions).
-        let mut by_name: BTreeMap<String, (String, u64, WorkstreamCandidate)> = BTreeMap::new();
+        // Deduplicate catalog entries case-insensitively by stream name. Only exact
+        // duplicates (same project, root_pid, case, and Destination) collapse; any
+        // conflicting primary entries fail closed to sticky `Ambiguous`.
+        let mut by_name: BTreeMap<String, (String, u64, Destination, WorkstreamCandidate)> =
+            BTreeMap::new();
         for choice in work.iter().filter(|w| w.root.boot_id == boot_id) {
             let kind = match &choice.destination {
                 Destination::Focus { .. } => WorkstreamCandidateKind::Live,
@@ -296,11 +329,12 @@ impl PlanningSnapshot {
                         (
                             choice.root.project_key.clone(),
                             choice.root.root_pid,
+                            choice.destination.clone(),
                             candidate,
                         ),
                     );
                 }
-                Some((existing_project, existing_pid, existing)) => {
+                Some((existing_project, existing_pid, existing_dest, existing)) => {
                     if matches!(
                         existing.kind,
                         WorkstreamCandidateKind::Unavailable(
@@ -309,29 +343,14 @@ impl PlanningSnapshot {
                     ) {
                         continue;
                     }
-                    let conflicting_resume = matches!(
-                        (&existing.kind, &candidate.kind),
-                        (
-                            WorkstreamCandidateKind::ResumableCheckpoint {
-                                checkpoint_sha256: a
-                            },
-                            WorkstreamCandidateKind::ResumableCheckpoint {
-                                checkpoint_sha256: b
-                            }
-                        ) if a != b
-                    );
                     if *existing_project != choice.root.project_key
                         || *existing_pid != choice.root.root_pid
                         || existing.name != choice.name
-                        || conflicting_resume
+                        || *existing_dest != choice.destination
                     {
                         existing.kind = WorkstreamCandidateKind::Unavailable(
                             WorkstreamUnavailableReason::Ambiguous,
                         );
-                    } else if workstream_priority(&candidate.kind)
-                        > workstream_priority(&existing.kind)
-                    {
-                        *existing = candidate;
                     }
                 }
             }
@@ -340,7 +359,7 @@ impl PlanningSnapshot {
         Self {
             boot_id: boot_id.to_owned(),
             projects: project_candidates,
-            workstreams: by_name.into_values().map(|(_, _, c)| c).collect(),
+            workstreams: by_name.into_values().map(|(_, _, _, c)| c).collect(),
             has_attachments,
             steer,
         }
@@ -370,14 +389,6 @@ fn is_valid_sha256_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn workstream_priority(kind: &WorkstreamCandidateKind) -> u8 {
-    match kind {
-        WorkstreamCandidateKind::Live => 3,
-        WorkstreamCandidateKind::ResumableCheckpoint { .. } => 2,
-        WorkstreamCandidateKind::Unavailable(_) => 1,
-    }
 }
 
 /// Fail-closed proposal validator.
@@ -413,10 +424,11 @@ pub(crate) fn validate_proposal(
     }
 
     if snapshot.has_attachments
-        && matches!(
+        && (matches!(
             proposal.action,
             PlanAction::ReuseLive | PlanAction::ResumeCheckpoint | PlanAction::StartNew
-        )
+        ) || (proposal.action == PlanAction::Clarify
+            && matches!(proposal.authority, ProposalAuthority::NeedsConfirmation(_))))
     {
         return blocked(BlockReason::AttachmentsPresent, "attachments_present");
     }
@@ -432,15 +444,24 @@ pub(crate) fn validate_proposal(
         }
         PlanAction::Clarify => match proposal.authority {
             ProposalAuthority::Blocked(_) => {
-                let target_valid = match proposal.target.as_ref() {
-                    None => true,
-                    Some(PlanTarget::Project(key)) => snapshot.project(key).is_some(),
-                    Some(PlanTarget::Workstream(name)) => snapshot.workstream(name).is_some(),
+                let canonical_target = match proposal.target.as_ref() {
+                    None => None,
+                    Some(PlanTarget::Project(key)) if snapshot.project(key).is_some() => {
+                        Some(PlanTarget::Project(key.clone()))
+                    }
+                    Some(PlanTarget::Workstream(name)) => match snapshot.workstream(name) {
+                        Some(ws) => Some(PlanTarget::Workstream(ws.name.clone())),
+                        None => {
+                            return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+                        }
+                    },
+                    _ => return blocked(BlockReason::UnknownTarget, "unknown_clarify_target"),
                 };
-                if !target_valid {
-                    return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
+                CandidatePlan {
+                    target: canonical_target,
+                    requested_access: None,
+                    ..proposal
                 }
-                proposal
             }
             ProposalAuthority::NeedsConfirmation(reason) => match reason {
                 ConfirmationReason::EscalateReadOnlyToWrite => {
@@ -453,7 +474,7 @@ pub(crate) fn validate_proposal(
                     let Some(project) = snapshot.project(key) else {
                         return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
                     };
-                    if !project.path_exists {
+                    if !project.path_exists() {
                         return blocked(BlockReason::StaleBinding, "project_directory_missing");
                     }
                     if project.grant_ref.is_some()
@@ -484,7 +505,13 @@ pub(crate) fn validate_proposal(
                     let Some(project) = snapshot.project(key) else {
                         return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
                     };
-                    if !project.path_exists {
+                    if proposal.requested_access.is_none() {
+                        return blocked(
+                            BlockReason::MalformedProposal,
+                            "fresh_access_missing_requested_access",
+                        );
+                    }
+                    if !project.path_exists() {
                         return blocked(BlockReason::StaleBinding, "project_directory_missing");
                     }
                     if project.grant_ref.is_some() {
@@ -509,11 +536,25 @@ pub(crate) fn validate_proposal(
                     let Some(ws) = snapshot.workstream(name) else {
                         return blocked(BlockReason::UnknownTarget, "unknown_clarify_target");
                     };
+                    if proposal.requested_access != Some(PlanAccess::ReadOnly) {
+                        return blocked(
+                            BlockReason::MalformedProposal,
+                            "checkpoint_review_requires_read_only",
+                        );
+                    }
                     match &ws.kind {
-                        WorkstreamCandidateKind::ResumableCheckpoint { .. } => CandidatePlan {
-                            target: Some(PlanTarget::Workstream(ws.name.clone())),
-                            ..proposal
-                        },
+                        WorkstreamCandidateKind::ResumableCheckpoint { checkpoint_sha256 }
+                            if is_valid_sha256_hex(checkpoint_sha256) =>
+                        {
+                            CandidatePlan {
+                                target: Some(PlanTarget::Workstream(ws.name.clone())),
+                                requested_access: Some(PlanAccess::ReadOnly),
+                                ..proposal
+                            }
+                        }
+                        WorkstreamCandidateKind::ResumableCheckpoint { .. } => {
+                            blocked(BlockReason::StaleCheckpoint, "invalid_checkpoint_digest")
+                        }
                         WorkstreamCandidateKind::Unavailable(reason) => {
                             blocked(reason.as_block_reason(), "workstream_unavailable")
                         }
@@ -608,7 +649,7 @@ pub(crate) fn validate_proposal(
             let Some(project) = snapshot.project(key) else {
                 return blocked(BlockReason::UnknownTarget, "unknown_project_target");
             };
-            if !project.path_exists {
+            if !project.path_exists() {
                 return blocked(BlockReason::StaleBinding, "stale_project_binding");
             }
             if project.grant_revoked {
@@ -699,31 +740,30 @@ pub(crate) fn observe_shadow(store: Store, draft: &str, steer: bool) -> Option<S
                 .map(|i| i.snap.work.clone())
                 .unwrap_or_default()
         });
-        store.projects.with_untracked(|projects| {
-            store.saved_grants.with_untracked(|grants| {
-                let current =
-                    evaluate_current_rules(draft, steer, has_attachments, &boot, projects, &work);
-                let (current_action, current_target) = current.action_and_target();
-                let snapshot = PlanningSnapshot::from_inputs(
-                    &boot,
-                    projects,
-                    grants,
-                    &work,
-                    has_attachments,
-                    steer,
-                );
-                let candidate = candidate::evaluate_candidate(&snapshot, draft);
-                let agreed =
-                    current_action == candidate.action && current_target == candidate.target;
-                ShadowComparison {
-                    boot_id: boot.clone(),
-                    current_action,
-                    current_target,
-                    candidate,
-                    agreed,
-                }
-            })
-        })
+        let projects = store.projects.with_untracked(Clone::clone);
+        let grants = store.saved_grants.with_untracked(Clone::clone);
+        let cached_exists = store.desktop.project_paths_exist.get();
+        let current =
+            evaluate_current_rules(draft, steer, has_attachments, &boot, &projects, &work);
+        let (current_action, current_target) = current.action_and_target();
+        let snapshot = PlanningSnapshot::from_inputs_with_existence(
+            &boot,
+            &projects,
+            &grants,
+            &work,
+            (!cached_exists.is_empty()).then_some(&cached_exists),
+            has_attachments,
+            steer,
+        );
+        let candidate = candidate::evaluate_candidate(&snapshot, draft);
+        let agreed = current_action == candidate.action && current_target == candidate.target;
+        ShadowComparison {
+            boot_id: boot,
+            current_action,
+            current_target,
+            candidate,
+            agreed,
+        }
     };
     tracing::debug!(
         boot_id = %comparison.boot_id,

@@ -8,15 +8,17 @@
 use super::{
     Address, BlockReason, CandidatePlan, ConfirmationReason, PlanAccess, PlanAction, PlanSource,
     PlanTarget, PlanningSnapshot, ProposalAuthority, WorkstreamCandidateKind, address,
+    candidate_match::{
+        find_bounded_matches, has_chinese_owner_cue, has_coordinated_unknown_target,
+        has_english_owner_cue, has_workstream_context, is_chinese_project_compound,
+        is_chinese_project_pronoun_before, is_followed_by_workstream_noun, is_generic_project_word,
+        is_generic_stream_word, is_ident_char, path_ends_with_ci, project_path_suffix,
+    },
     candidate_text::{
-        classify_requested_access, find_bounded_matches, has_chinese_owner_cue,
-        has_coordinated_unknown_target, has_english_owner_cue, has_unaddressed_project_pronoun,
-        has_workstream_context, is_addressed_prohibition, is_analogy_question,
-        is_chinese_project_compound, is_chinese_project_pronoun_before,
-        is_conceptual_meta_question, is_followed_by_workstream_noun, is_generic_project_word,
-        is_generic_stream_word, is_ident_char, is_malformed_empty_address, is_meta_question,
-        is_progress_inspection, is_whole_request_negated, normalize_unquoted_lower,
-        path_ends_with_ci, project_path_suffix, strip_quoted_spans,
+        classify_requested_access, has_unaddressed_project_pronoun, is_addressed_prohibition,
+        is_analogy_question, is_conceptual_meta_question, is_malformed_empty_address,
+        is_meta_question, is_progress_inspection, is_whole_request_negated,
+        normalize_unquoted_lower, strip_quoted_spans,
     },
     is_explicit_bypass, validate_proposal,
 };
@@ -41,10 +43,7 @@ pub(crate) fn evaluate_candidate(snapshot: &PlanningSnapshot, draft: &str) -> Ca
     let unquoted = strip_quoted_spans(draft);
     let lower = normalize_unquoted_lower(&unquoted);
     let trimmed = lower.trim();
-    if trimmed.is_empty()
-        || is_whole_request_negated(trimmed)
-        || is_addressed_prohibition(trimmed)
-        || is_analogy_question(trimmed)
+    if trimmed.is_empty() || is_whole_request_negated(trimmed) || is_addressed_prohibition(trimmed)
     {
         return direct_answer("direct_root_conversation");
     }
@@ -57,10 +56,17 @@ pub(crate) fn evaluate_candidate(snapshot: &PlanningSnapshot, draft: &str) -> Ca
     // Check explicit P8 fast-path address prefix on the unquoted text first.
     let explicit_addr = address(&lower);
 
-    // Pure conceptual / comparative questions (`What is the difference between a
-    // Django project, and a Rails project?`, `How do I resume an audit?`) stay in
-    // Root unless explicitly addressed via a P8 prefix.
-    if explicit_addr.is_none() && is_conceptual_meta_question(trimmed) {
+    // Pure conceptual / comparative / analogy questions stay in Root unless
+    // explicitly addressed via a real P8 prefix (not an analogy phrase like `在 maple 这种小型项目里`).
+    let analogy_in_addr = explicit_addr.is_some_and(|(addr, _)| {
+        let raw = match addr {
+            Address::Project(n) | Address::Stream(n) => n,
+        };
+        raw.contains("这种") || raw.contains("这类")
+    });
+    if (explicit_addr.is_none() || analogy_in_addr)
+        && (is_conceptual_meta_question(trimmed) || is_analogy_question(trimmed))
+    {
         return direct_answer("direct_root_conversation");
     }
 
@@ -249,7 +255,21 @@ fn has_task_outside_span(lower: &str, start: usize, end: usize) -> bool {
     let before_has_task = !before.is_empty()
         && !matches!(
             before,
-            "in" | "on" | "for" | "在" | "请" | "请在" | "帮我在" | "请帮我在" | "对"
+            "in" | "on"
+                | "for"
+                | "please in"
+                | "please on"
+                | "please for"
+                | "在"
+                | "让"
+                | "请"
+                | "请在"
+                | "请让"
+                | "帮我在"
+                | "帮我让"
+                | "请帮我在"
+                | "请帮我让"
+                | "对"
         );
     let after = lower[end..].trim_matches(|c: char| {
         matches!(
@@ -495,6 +515,11 @@ fn extract_mentions(
             ));
         }
     }
+    for (q, count) in &qualified_counts {
+        if *count > 1 {
+            patterns.push((q.clone(), SpanMatch::SameNameCollision));
+        }
+    }
 
     // 2. Named Workstreams on this boot.
     for ws in &snapshot.workstreams {
@@ -547,6 +572,7 @@ fn extract_mentions(
     patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
     let mut collision = false;
+    let mut cross_kind_ambiguous = false;
     for (needle, kind) in patterns {
         for (rel_start, rel_end) in find_bounded_matches(scan_text, &needle) {
             let start = scan_offset + rel_start;
@@ -554,12 +580,22 @@ fn extract_mentions(
             if occupied.iter().any(|&(s, e)| start < e && end > s) {
                 continue;
             }
-            if matches!(&kind, SpanMatch::Target(PlanTarget::Workstream(_)))
-                && !needle.contains('-')
-                && !needle.contains('_')
-                && !has_workstream_context(scan_text, rel_start, rel_end)
-            {
-                continue;
+            if matches!(&kind, SpanMatch::Target(PlanTarget::Workstream(_))) {
+                let explicit_ws = has_workstream_context(scan_text, rel_start, rel_end);
+                if key_or_name_counts.contains_key(&needle) && !explicit_ws {
+                    let after_trimmed = scan_text[rel_end..].trim_start();
+                    let explicit_proj =
+                        after_trimmed.starts_with("project") || after_trimmed.starts_with("项目");
+                    if explicit_proj {
+                        continue;
+                    }
+                    occupied.push((start, end));
+                    cross_kind_ambiguous = true;
+                    continue;
+                }
+                if !needle.contains('-') && !needle.contains('_') && !explicit_ws {
+                    continue;
+                }
             }
             if matches!(
                 &kind,
@@ -581,7 +617,7 @@ fn extract_mentions(
         }
     }
 
-    if collision {
+    if collision || cross_kind_ambiguous {
         if !targets.is_empty() {
             return MentionExtraction {
                 targets,
@@ -589,12 +625,20 @@ fn extract_mentions(
                 is_multi_goal: true,
             };
         }
-        return MentionExtraction {
-            targets,
-            ambiguity: Some((
+        let ambiguity = if cross_kind_ambiguous {
+            (
+                BlockReason::AmbiguousOwner,
+                "ambiguous_project_or_workstream",
+            )
+        } else {
+            (
                 BlockReason::SameNameCollision,
                 "same_name_project_collision",
-            )),
+            )
+        };
+        return MentionExtraction {
+            targets,
+            ambiguity: Some(ambiguity),
             is_multi_goal: false,
         };
     }

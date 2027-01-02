@@ -234,14 +234,6 @@ fn p9_2_shadow_qualification_meets_all_frozen_thresholds() {
     let mut latencies_us = Vec::with_capacity(corpus.cases.len());
 
     for case in &corpus.cases {
-        let snapshot = PlanningSnapshot::from_inputs(
-            &corpus.world.boot_id,
-            &projects,
-            &grants,
-            &work,
-            case.has_attachments,
-            case.steer,
-        );
         let current = evaluate_current_rules(
             &case.input,
             case.steer,
@@ -253,6 +245,14 @@ fn p9_2_shadow_qualification_meets_all_frozen_thresholds() {
         let (cur_action, cur_target) = current.action_and_target();
 
         let started = Instant::now();
+        let snapshot = PlanningSnapshot::from_inputs(
+            &corpus.world.boot_id,
+            &projects,
+            &grants,
+            &work,
+            case.has_attachments,
+            case.steer,
+        );
         let proposal = evaluate_candidate(&snapshot, &case.input);
         latencies_us.push(started.elapsed().as_micros() as u64);
 

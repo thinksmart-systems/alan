@@ -1,7 +1,7 @@
 //! Pure text normalization, quote masking, and bounded lexical cue helpers for
 //! the P9.2 Root candidate planner.
 
-use std::path::Path;
+use super::candidate_match::{find_bounded_matches, is_chinese_project_compound, is_ident_char};
 
 /// Remove quoted spans (`"..."` with `\"` escapes, `'...'` and `‘...’` preserving
 /// inner contractions like `it's`/`don’t`, nested `“...”`, and CommonMark
@@ -81,7 +81,13 @@ pub(super) fn strip_quoted_spans(input: &str) -> String {
                             && chars[j - 1].is_ascii_alphanumeric()
                             && j + 1 < chars.len()
                             && chars[j + 1].is_ascii_alphanumeric();
-                        if !inner_contraction {
+                        let plural_possessive = !inner_contraction
+                            && j > i + 1
+                            && matches!(chars[j - 1], 's' | 'S')
+                            && j + 1 < chars.len()
+                            && chars[j + 1].is_whitespace()
+                            && remaining_non_contraction_quotes(&chars, j + 1, '\'') % 2 == 1;
+                        if !inner_contraction && !plural_possessive {
                             closed = Some(j + 1);
                             break;
                         }
@@ -95,14 +101,19 @@ pub(super) fn strip_quoted_spans(input: &str) -> String {
                 }
             }
         }
-        if ch == '“' {
+        if let Some(close_ch) = match ch {
+            '“' => Some('”'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            _ => None,
+        } {
             let mut depth = 1usize;
             let mut j = i + 1;
             let mut closed = None;
             while j < chars.len() {
-                if chars[j] == '“' {
+                if chars[j] == ch {
                     depth += 1;
-                } else if chars[j] == '”' {
+                } else if chars[j] == close_ch {
                     depth -= 1;
                     if depth == 0 {
                         closed = Some(j + 1);
@@ -129,7 +140,13 @@ pub(super) fn strip_quoted_spans(input: &str) -> String {
                         && chars[j - 1].is_ascii_alphanumeric()
                         && j + 1 < chars.len()
                         && chars[j + 1].is_ascii_alphanumeric();
-                    if !inner_contraction {
+                    let plural_possessive = !inner_contraction
+                        && j > i + 1
+                        && matches!(chars[j - 1], 's' | 'S')
+                        && j + 1 < chars.len()
+                        && chars[j + 1].is_whitespace()
+                        && smart_single_surplus_closes(&chars, j + 1, depth);
+                    if !inner_contraction && !plural_possessive {
                         depth -= 1;
                         if depth == 0 {
                             closed = Some(j + 1);
@@ -149,6 +166,46 @@ pub(super) fn strip_quoted_spans(input: &str) -> String {
         i += 1;
     }
     out
+}
+
+fn remaining_non_contraction_quotes(chars: &[char], mut idx: usize, q: char) -> usize {
+    let mut count = 0;
+    while idx < chars.len() {
+        if chars[idx] == '\\' {
+            idx += 2;
+            continue;
+        }
+        if chars[idx] == q {
+            let inner = idx > 0
+                && chars[idx - 1].is_ascii_alphanumeric()
+                && idx + 1 < chars.len()
+                && chars[idx + 1].is_ascii_alphanumeric();
+            if !inner {
+                count += 1;
+            }
+        }
+        idx += 1;
+    }
+    count
+}
+
+fn smart_single_surplus_closes(chars: &[char], idx: usize, current_depth: usize) -> bool {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    for k in idx..chars.len() {
+        if chars[k] == '‘' {
+            opens += 1;
+        } else if chars[k] == '’' {
+            let inner = k > 0
+                && chars[k - 1].is_ascii_alphanumeric()
+                && k + 1 < chars.len()
+                && chars[k + 1].is_ascii_alphanumeric();
+            if !inner {
+                closes += 1;
+            }
+        }
+    }
+    closes >= opens + current_depth
 }
 
 /// Normalize remaining typographic apostrophes (`’` -> `'`) and lowercase ASCII
@@ -174,8 +231,10 @@ pub(super) fn strip_polite_prefix(mut s: &str) -> &str {
 }
 
 pub(super) fn is_negated_task_clause(task: &str) -> bool {
-    let task = strip_polite_prefix(task.trim_start_matches([' ', '，', ',', '：', ':']));
-    [
+    let task = strip_polite_prefix(
+        task.trim_start_matches([' ', '，', ',', '：', ':', '；', ';', '—', '-']),
+    );
+    const PREFIXES: &[&str] = &[
         "千万不要",
         "千万别",
         "先不要",
@@ -187,9 +246,8 @@ pub(super) fn is_negated_task_clause(task: &str) -> bool {
         "do not ",
         "don't ",
         "never ",
-    ]
-    .iter()
-    .any(|prefix| task.starts_with(prefix))
+    ];
+    PREFIXES.iter().any(|prefix| task.starts_with(prefix))
 }
 
 pub(super) fn is_whole_request_negated(lower: &str) -> bool {
@@ -203,31 +261,50 @@ pub(super) fn is_addressed_prohibition(lower: &str) -> bool {
         if let Some(body) = trimmed.strip_prefix(lead)
             && let Some((_, task)) = body.strip_prefix("the ").unwrap_or(body).split_once(marker)
         {
-            let task = task.trim_start_matches(['中', '里', '内', ' ', '，', ',', '：', ':']);
+            let task = task
+                .trim_start_matches(['中', '里', '内', ' ', '，', ',', '：', ':', '；', ';', '—']);
             if is_negated_task_clause(task) {
                 return true;
             }
         }
     }
+    // Bare owner header (`maple: don't ...`, `maple：千万不要...`, `ci-triage: don't resume yet`).
+    if let Some((head, task)) = trimmed.split_once([':', '：', ';', '；', '—'])
+        && !head.trim().is_empty()
+        && head.split_whitespace().count() <= 4
+        && head.chars().count() <= 32
+        && is_negated_task_clause(task)
+    {
+        return true;
+    }
     // Flexible paraphrased English preambles: `In maple, never ...`,
-    // `In the maple project don't ...`, `maple project: don't ...`.
+    // `In the maple project; don't ...`, `In maple don't ...`.
     for lead in ["in ", "on ", "for "] {
         if let Some(body) = trimmed.strip_prefix(lead) {
-            if let Some((head, task)) = body.split_once([',', ':'])
+            if let Some((head, task)) = body.split_once([',', ':', ';', '—'])
                 && !head.trim().is_empty()
                 && head.split_whitespace().count() <= 4
                 && is_negated_task_clause(task)
             {
                 return true;
             }
-            for marker in [" project ", " workstream ", " stream "] {
-                if let Some((head, task)) = body.split_once(marker)
+            for marker in [" project", " workstream", " stream"] {
+                if let Some((head, rest)) = body.split_once(marker)
                     && !head.trim().is_empty()
                     && head.split_whitespace().count() <= 3
-                    && is_negated_task_clause(task)
+                    && rest.chars().next().is_some_and(|c| !is_ident_char(c))
+                    && is_negated_task_clause(rest)
                 {
                     return true;
                 }
+            }
+            let body_no_the = body.strip_prefix("the ").unwrap_or(body);
+            if let Some((head, task)) = body_no_the.split_once(char::is_whitespace)
+                && !head.is_empty()
+                && head.chars().all(is_ident_char)
+                && is_negated_task_clause(task)
+            {
+                return true;
             }
         }
     }
@@ -238,21 +315,48 @@ pub(super) fn is_addressed_prohibition(lower: &str) -> bool {
             && head.split_whitespace().count() <= 2
             && head.chars().count() <= 32
         {
-            let task = rest.trim_start_matches(['里', '中', '内', ' ', '，', ',', '：', ':']);
+            let task = rest
+                .trim_start_matches(['里', '中', '内', ' ', '，', ',', '：', ':', '；', ';', '—']);
             if is_negated_task_clause(task) {
                 return true;
             }
         }
     }
-    // Flexible paraphrased Chinese preambles: `在 maple 里，千万不要...`, `在 maple 中不要...`.
+    // Flexible paraphrased Chinese preambles: `在 maple 里，千万不要...`, `在 maple 不要...`.
     for lead in ["在", "对"] {
-        if let Some(body) = trimmed.strip_prefix(lead)
-            && let Some((head, task)) = body.split_once(['里', '中', '内', '，', ',', '：', ':'])
-            && !head.trim().is_empty()
-            && head.chars().count() <= 32
-            && is_negated_task_clause(task)
-        {
-            return true;
+        if let Some(body) = trimmed.strip_prefix(lead) {
+            if let Some((head, task)) =
+                body.split_once(['里', '中', '内', '，', ',', '：', ':', '；', ';', '—'])
+                && !head.trim().is_empty()
+                && head.chars().count() <= 32
+                && is_negated_task_clause(task)
+            {
+                return true;
+            }
+            for neg in [
+                "千万不要",
+                "千万别",
+                "先不要",
+                "先别",
+                "不要",
+                "别",
+                "切勿",
+                "禁止",
+            ] {
+                if let Some((head, _)) = body.split_once(neg) {
+                    let owner = head
+                        .trim()
+                        .trim_end_matches("项目")
+                        .trim_end_matches("工作流")
+                        .trim();
+                    if !owner.is_empty()
+                        && owner.chars().count() <= 32
+                        && owner.chars().all(is_ident_char)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -286,6 +390,20 @@ pub(super) fn is_meta_question(lower: &str) -> bool {
 }
 
 pub(super) fn is_malformed_empty_address(lower: &str) -> bool {
+    const EN_PROJECT_COMPOUNDS: &[&str] = &[
+        " settings",
+        " config",
+        " configuration",
+        " structure",
+        " files",
+        " file",
+        " directory",
+        " layout",
+        " root",
+        " template",
+        " logs",
+        " tests",
+    ];
     let trimmed = strip_polite_prefix(lower);
     [
         ("在", "项目"),
@@ -299,24 +417,133 @@ pub(super) fn is_malformed_empty_address(lower: &str) -> bool {
         trimmed
             .strip_prefix(lead)
             .and_then(|rest| rest.split_once(marker))
-            .is_some_and(|(name, _)| name.trim().trim_start_matches("the").trim().is_empty())
+            .is_some_and(|(name, after)| {
+                if !name.trim().trim_start_matches("the").trim().is_empty() {
+                    return false;
+                }
+                if marker == "项目" && is_chinese_project_compound(after) {
+                    return false;
+                }
+                if marker == " project" && EN_PROJECT_COMPOUNDS.iter().any(|c| after.starts_with(c))
+                {
+                    return false;
+                }
+                true
+            })
     })
 }
 
-fn is_preceded_by_negation(lower: &str, start: usize) -> bool {
-    let before = lower[..start].trim_end();
-    [
-        "don't", "do not", "never", "without", "not", "不要", "别", "不", "勿", "切勿", "禁止",
-    ]
-    .iter()
-    .any(|neg| before.ends_with(neg))
+fn ends_with_neg_marker(clause: &str) -> bool {
+    const CN_NEG: &[&str] = &[
+        "千万不要",
+        "千万别",
+        "先不要",
+        "先别",
+        "不要",
+        "别",
+        "勿",
+        "切勿",
+        "禁止",
+        "不准",
+        "不得",
+        "不可",
+        "不",
+    ];
+    if CN_NEG.iter().any(|n| clause.ends_with(n)) {
+        return true;
+    }
+    const ASCII_NEG: &[&str] = &[
+        "don't",
+        "do not",
+        "does not",
+        "doesn't",
+        "did not",
+        "didn't",
+        "cannot",
+        "can not",
+        "can't",
+        "will not",
+        "won't",
+        "would not",
+        "wouldn't",
+        "could not",
+        "couldn't",
+        "should not",
+        "shouldn't",
+        "is not",
+        "isn't",
+        "are not",
+        "aren't",
+        "was not",
+        "were not",
+        "never",
+        "without",
+        "not",
+    ];
+    ASCII_NEG.iter().any(|neg| {
+        clause.strip_suffix(neg).is_some_and(|prefix| {
+            prefix
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+fn is_verb_negated_in_clause(lower: &str, start: usize) -> bool {
+    let before = &lower[..start];
+    let clause_start = before
+        .rfind(['\n', ',', '，', ';', '；', '.', '。', '?', '？', '!', '！'])
+        .map_or(0, |idx| {
+            idx + before[idx..].chars().next().map_or(1, char::len_utf8)
+        });
+    let mut clause = before[clause_start..].trim_end();
+    if ends_with_neg_marker(clause) {
+        return true;
+    }
+    // Propagate clause-local negation across coordinated verb lists
+    // (`don't edit or delete`, `without modifying or updating`, `不要编辑或删除`).
+    for _ in 0..4 {
+        let stripped_conj = [" or", " and", "或", "或者", "和", "及", "、"]
+            .iter()
+            .find_map(|c| clause.strip_suffix(c).map(str::trim_end));
+        let Some(prev) = stripped_conj else {
+            break;
+        };
+        let next_clause = if prev
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            let ws = prev
+                .rfind(|c: char| !c.is_ascii_alphabetic())
+                .map_or(0, |i| {
+                    i + prev[i..].chars().next().map_or(1, char::len_utf8)
+                });
+            prev[..ws].trim_end()
+        } else {
+            const CN_VERBS: &[&str] = &[
+                "修改", "编辑", "删除", "删掉", "移除", "写入", "更新", "改动", "更改", "提交",
+                "部署", "运行", "执行", "重构", "添加", "新增", "动",
+            ];
+            let Some(rest) = CN_VERBS.iter().find_map(|v| prev.strip_suffix(v)) else {
+                break;
+            };
+            rest.trim_end()
+        };
+        if ends_with_neg_marker(next_clause) {
+            return true;
+        }
+        clause = next_clause;
+    }
+    false
 }
 
 fn has_unnegated_ascii_verb(lower: &str, verbs: &[&str]) -> bool {
     verbs.iter().any(|verb| {
         find_bounded_matches(lower, verb)
             .into_iter()
-            .any(|(start, _)| !is_preceded_by_negation(lower, start))
+            .any(|(start, _)| !is_verb_negated_in_clause(lower, start))
     })
 }
 
@@ -324,12 +551,12 @@ fn has_unnegated_cn_verb(lower: &str, verbs: &[&str]) -> bool {
     verbs.iter().any(|verb| {
         lower
             .match_indices(verb)
-            .any(|(start, _)| !is_preceded_by_negation(lower, start))
+            .any(|(start, _)| !is_verb_negated_in_clause(lower, start))
     })
 }
 
-pub(super) fn has_explicit_read_only_constraint(lower: &str) -> bool {
-    if [
+pub(super) fn has_unnegated_write_intent(lower: &str) -> bool {
+    const READ_ONLY_MODES: &[&str] = &[
         "只读审计",
         "只读检查",
         "只读查看",
@@ -340,60 +567,15 @@ pub(super) fn has_explicit_read_only_constraint(lower: &str) -> bool {
         "read only audit",
         "read only check",
         "without starting",
-    ]
-    .iter()
-    .any(|cue| lower.contains(cue))
-    {
-        return true;
-    }
-    let cn_neg_write = [
-        "修改", "编辑", "删除", "删掉", "写入", "改动", "更改", "更新", "动",
     ];
-    if cn_neg_write.iter().any(|verb| {
-        lower
-            .match_indices(verb)
-            .any(|(start, _)| is_preceded_by_negation(lower, start))
-    }) {
-        return true;
-    }
-    let ascii_neg_write = [
-        "modify",
-        "modifying",
-        "edit",
-        "editing",
-        "write",
-        "writing",
-        "delete",
-        "deleting",
-        "change",
-        "changing",
-        "update",
-        "updating",
-        "touch",
-        "touching",
-        "mutate",
-        "mutating",
-        "patch",
-        "patching",
-        "alter",
-        "altering",
-    ];
-    ascii_neg_write.iter().any(|verb| {
-        find_bounded_matches(lower, verb)
-            .into_iter()
-            .any(|(start, _)| is_preceded_by_negation(lower, start))
-    })
-}
-
-pub(super) fn has_unnegated_write_intent(lower: &str) -> bool {
-    if has_explicit_read_only_constraint(lower) {
+    if READ_ONLY_MODES.iter().any(|cue| lower.contains(cue)) {
         return false;
     }
-    let cn_write_cues = [
+    const CN_WRITE: &[&str] = &[
         "修复", "修好", "修改", "编辑", "重构", "实现", "新增", "添加", "删除", "删掉", "移除",
         "写入", "更新", "改动",
     ];
-    let ascii_write_cues = [
+    const ASCII_WRITE: &[&str] = &[
         "fix",
         "edit",
         "modify",
@@ -410,8 +592,7 @@ pub(super) fn has_unnegated_write_intent(lower: &str) -> bool {
         "remove",
         "change",
     ];
-    has_unnegated_cn_verb(lower, &cn_write_cues)
-        || has_unnegated_ascii_verb(lower, &ascii_write_cues)
+    has_unnegated_cn_verb(lower, CN_WRITE) || has_unnegated_ascii_verb(lower, ASCII_WRITE)
 }
 
 pub(super) fn is_progress_inspection(lower: &str) -> bool {
@@ -427,7 +608,7 @@ pub(super) fn is_progress_inspection(lower: &str) -> bool {
         || has_unnegated_ascii_verb(lower, &["continue", "resume"])
         || lower
             .match_indices("pick up ")
-            .any(|(start, _)| !is_preceded_by_negation(lower, start));
+            .any(|(start, _)| !is_verb_negated_in_clause(lower, start));
     let has_where_left_off =
         lower.contains("where ") && lower.contains("left off") && !has_unnegated_resume;
     if has_progress_word || has_where_left_off {
@@ -476,489 +657,4 @@ pub(super) fn has_unaddressed_project_pronoun(lower: &str) -> bool {
     ]
     .iter()
     .any(|cue| lower.contains(cue))
-}
-
-pub(super) fn is_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '/')
-}
-
-pub(super) fn find_bounded_matches(text: &str, needle: &str) -> Vec<(usize, usize)> {
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let mut spans = Vec::new();
-    for (start, _) in text.match_indices(needle) {
-        let end = start + needle.len();
-        let before_ok = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_ident_char(c));
-        let after_ok = text[end..].chars().next().is_none_or(|c| !is_ident_char(c));
-        if before_ok && after_ok {
-            spans.push((start, end));
-        }
-    }
-    spans
-}
-
-pub(super) fn project_path_suffix(path: &Path, segments: usize) -> Option<String> {
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|c| c.as_os_str().to_str().map(str::to_ascii_lowercase))
-        .collect();
-    if parts.len() < segments {
-        return None;
-    }
-    Some(parts[parts.len() - segments..].join("/"))
-}
-
-pub(super) fn path_ends_with_ci(path: &Path, suffix: &str) -> bool {
-    let wanted: Vec<&str> = suffix.split('/').filter(|s| !s.is_empty()).collect();
-    if wanted.is_empty() {
-        return false;
-    }
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|c| c.as_os_str().to_str().map(str::to_ascii_lowercase))
-        .collect();
-    if parts.len() < wanted.len() {
-        return false;
-    }
-    parts[parts.len() - wanted.len()..]
-        .iter()
-        .zip(wanted.iter())
-        .all(|(a, b)| a == b)
-}
-
-pub(super) fn is_generic_project_word(token: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "the", "this", "that", "a", "an", "my", "our", "your", "new", "old", "one", "good", "side",
-        "small", "large", "personal", "sample", "example", "demo", "test", "open", "source",
-        "other", "another", "whole", "entire", "single", "multi", "rust", "cli", "web", "cargo",
-        "node", "python", "go", "ts", "js", "swift",
-    ];
-    WORDS.contains(&token)
-}
-
-pub(super) fn is_generic_stream_word(token: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "the", "this", "that", "a", "an", "my", "our", "your", "new", "active", "running", "live",
-        "saved", "current", "any", "all", "some", "each", "every", "one", "other", "another",
-        "which", "what",
-    ];
-    WORDS.contains(&token)
-}
-
-pub(super) fn has_chinese_owner_cue(before_token: &str, is_stream: bool) -> bool {
-    let trimmed = before_token.trim_end();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let cues: &[&str] = if is_stream {
-        &[
-            "继续",
-            "恢复",
-            "重启",
-            "检查",
-            "查看",
-            "看看",
-            "让",
-            "给",
-            "汇报",
-            "在",
-            "把",
-            "上次的",
-            "正在跑的",
-            "活跃的",
-            "当前运行的",
-            "当前",
-            "和",
-            "与",
-            "、",
-        ]
-    } else {
-        &[
-            "在", "让", "请", "看看", "检查", "查看", "修复", "修改", "审计", "汇报", "把", "对",
-            "给", "和", "与", "、",
-        ]
-    };
-    cues.iter().any(|cue| trimmed.ends_with(cue))
-}
-
-pub(super) fn has_english_owner_cue(
-    before_token: &str,
-    after_marker: &str,
-    is_stream: bool,
-) -> bool {
-    let words: Vec<&str> = before_token.split_whitespace().collect();
-    let Some(&last) = words.last() else {
-        return true;
-    };
-    if matches!(last, "a" | "an") {
-        return false;
-    }
-    let mut idx = words.len() - 1;
-    let mut cur = last;
-    while matches!(cur, "the" | "active" | "running" | "live" | "saved") {
-        if idx == 0 {
-            return true;
-        }
-        idx -= 1;
-        cur = words[idx];
-    }
-    if after_marker.starts_with(':') && words.len() <= 2 {
-        return true;
-    }
-    let cues: &[&str] = if is_stream {
-        &[
-            "continue", "resume", "up", "check", "inspect", "tell", "ask", "on", "in", "of", "for",
-            "to",
-        ]
-    } else {
-        &[
-            "in",
-            "on",
-            "for",
-            "of",
-            "check",
-            "inspect",
-            "audit",
-            "fix",
-            "edit",
-            "update",
-            "refactor",
-            "review",
-            "summarize",
-        ]
-    };
-    cues.contains(&cur)
-}
-
-pub(super) fn is_chinese_project_compound(after_project: &str) -> bool {
-    [
-        "配置",
-        "结构",
-        "文件",
-        "根目录",
-        "目录",
-        "模板",
-        "依赖",
-        "构建",
-        "规范",
-        "管理",
-        "清单",
-    ]
-    .iter()
-    .any(|suffix| after_project.starts_with(suffix))
-}
-
-pub(super) fn is_chinese_project_pronoun_before(before_project: &str) -> bool {
-    let trimmed = before_project.trim_end();
-    ["这个", "那个", "该", "本", "此"]
-        .iter()
-        .any(|p| trimmed.ends_with(p))
-}
-
-pub(super) fn is_followed_by_workstream_noun(after: &str) -> bool {
-    let trimmed = after.trim_start();
-    for noun in ["workstream", "stream", "工作流"] {
-        if let Some(rest) = trimmed.strip_prefix(noun)
-            && (noun == "工作流" || rest.chars().next().is_none_or(|c| !is_ident_char(c)))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub(super) fn has_workstream_context(lower: &str, start: usize, end: usize) -> bool {
-    let before = &lower[..start];
-    let after = &lower[end..];
-    let after_trimmed = after.trim_start();
-    for cue in ["workstream", "stream", "checkpoint", "owner"] {
-        if let Some(rest) = after_trimmed.strip_prefix(cue)
-            && rest.chars().next().is_none_or(|c| !is_ident_char(c))
-        {
-            return true;
-        }
-    }
-    for cue in ["工作流", "任务", "检查点"] {
-        if after_trimmed.starts_with(cue) {
-            return true;
-        }
-    }
-    // Check immediate preceding cues (skipping only optional determiner/status modifiers,
-    // never intervening verbs like `reading the` or articles like `an`).
-    let mut trimmed_before = before.trim_end();
-    for modifier in ["上次的", "正在跑的", "活跃的", "当前运行的", "当前"] {
-        if let Some(stripped) = trimmed_before.strip_suffix(modifier) {
-            return !stripped.contains("如何") && !stripped.contains("怎么");
-        }
-    }
-    for cue in ["继续", "恢复", "检查", "查看", "看看"] {
-        if trimmed_before.ends_with(cue) {
-            return true;
-        }
-    }
-    let words: Vec<&str> = trimmed_before.split_whitespace().collect();
-    let Some(&last) = words.last() else {
-        return false;
-    };
-    let mut idx = words.len() - 1;
-    let mut cur = last;
-    let mut saw_status_adj = false;
-    while matches!(cur, "the" | "active" | "running" | "live" | "saved") {
-        if matches!(cur, "active" | "running" | "live" | "saved") {
-            saw_status_adj = true;
-        }
-        if idx == 0 {
-            return saw_status_adj;
-        }
-        idx -= 1;
-        cur = words[idx];
-    }
-    if saw_status_adj {
-        return true;
-    }
-    trimmed_before = before.trim_end();
-    let _ = trimmed_before;
-    matches!(cur, "workstream" | "stream" | "checkpoint")
-        || (matches!(cur, "continue" | "resume") && words.get(idx + 1).is_none_or(|&w| w == "the"))
-        || (cur == "up" && idx > 0 && words[idx - 1] == "pick")
-}
-
-fn is_non_target_conjunct(word: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "the",
-        "a",
-        "an",
-        "its",
-        "their",
-        "this",
-        "that",
-        "then",
-        "also",
-        "run",
-        "re-run",
-        "rerun",
-        "fix",
-        "check",
-        "verify",
-        "validate",
-        "test",
-        "tests",
-        "build",
-        "inspect",
-        "audit",
-        "update",
-        "edit",
-        "add",
-        "remove",
-        "delete",
-        "push",
-        "commit",
-        "deploy",
-        "write",
-        "leave",
-        "keep",
-        "return",
-        "send",
-        "create",
-        "review",
-        "summarize",
-        "compare",
-        "print",
-        "export",
-        "save",
-        "open",
-        "close",
-        "start",
-        "stop",
-        "wait",
-        "skip",
-        "avoid",
-        "preserve",
-        "ensure",
-        "confirm",
-        "clean",
-        "format",
-        "lint",
-        "debug",
-        "diagnose",
-        "investigate",
-        "refactor",
-        "implement",
-        "patch",
-        "rewrite",
-        "replace",
-        "rename",
-        "logs",
-        "log",
-        "output",
-        "errors",
-        "warnings",
-        "report",
-        "summary",
-        "status",
-        "don't",
-        "do",
-        "never",
-        "not",
-        "only",
-        "still",
-        "is",
-        "are",
-        "has",
-        "have",
-        "let",
-        "make",
-        "tell",
-        "ask",
-        "see",
-        "show",
-        "list",
-        "include",
-        "explain",
-        "translate",
-        "focus",
-        "finish",
-        "double-check",
-        "re-check",
-        "continue",
-        "resume",
-    ];
-    word.is_empty() || word.contains('.') || WORDS.contains(&word)
-}
-
-fn looks_like_clause_verb_object(after_candidate: &str) -> bool {
-    const OBJECT_STARTERS: &[&str] = &[
-        "a",
-        "an",
-        "the",
-        "my",
-        "our",
-        "its",
-        "their",
-        "this",
-        "that",
-        "all",
-        "every",
-        "everything",
-        "anything",
-        "nothing",
-        "any",
-        "some",
-        "broken",
-        "new",
-        "old",
-        "unit",
-        "integration",
-        "regression",
-        "existing",
-    ];
-    let next_word = after_candidate
-        .trim_start()
-        .split(|c: char| !is_ident_char(c))
-        .next()
-        .unwrap_or("");
-    OBJECT_STARTERS.contains(&next_word)
-}
-
-fn is_coordinated_target_token(candidate: &str, after_candidate: &str) -> bool {
-    if is_non_target_conjunct(candidate) {
-        return false;
-    }
-    let after_trimmed = after_candidate.trim_start();
-    if after_trimmed.starts_with("project")
-        || after_trimmed.starts_with("repo")
-        || after_trimmed.starts_with("workstream")
-        || after_trimmed.starts_with("项目")
-        || after_trimmed.starts_with("工作流")
-    {
-        return true;
-    }
-    if candidate.contains('-') || candidate.contains('_') || candidate.contains('/') {
-        return true;
-    }
-    !looks_like_clause_verb_object(after_candidate)
-}
-
-pub(super) fn has_coordinated_unknown_target(lower: &str, target_spans: &[(usize, usize)]) -> bool {
-    for &(start, end) in target_spans {
-        // 1. After matched target: `<known> [project|workstream] and|和|与|、 <unknown>`.
-        let mut rest = lower[end..].trim_start();
-        for suffix in ["project", "workstream", "stream", "项目", "工作流"] {
-            if let Some(after) = rest.strip_prefix(suffix) {
-                rest = after.trim_start();
-                break;
-            }
-        }
-        let after_conj = rest
-            .strip_prefix("and ")
-            .or_else(|| rest.strip_prefix("和"))
-            .or_else(|| rest.strip_prefix("与"))
-            .or_else(|| rest.strip_prefix("、"));
-        if let Some(after) = after_conj {
-            let trimmed = after.trim_start();
-            let stripped = trimmed.strip_prefix("the ").unwrap_or(trimmed);
-            let tok_end = stripped
-                .find(|c: char| !is_ident_char(c) && c != '.')
-                .unwrap_or(stripped.len());
-            let candidate = stripped[..tok_end].trim_end_matches('.');
-            let remainder = &stripped[tok_end..];
-            if is_coordinated_target_token(candidate, remainder) {
-                return true;
-            }
-        }
-
-        // 2. Before matched target: `<unknown> [project|workstream] and|和|与|、 [the] <known>`.
-        let before_trimmed = lower[..start].trim_end();
-        let before_no_the = before_trimmed
-            .strip_suffix(" the")
-            .or_else(|| before_trimmed.strip_suffix("the"))
-            .filter(|s| s.is_empty() || s.ends_with(char::is_whitespace))
-            .map_or(before_trimmed, str::trim_end);
-        let before_conj = before_no_the
-            .strip_suffix(" and")
-            .or_else(|| before_no_the.strip_suffix("和"))
-            .or_else(|| before_no_the.strip_suffix("与"))
-            .or_else(|| before_no_the.strip_suffix("、"));
-        if let Some(before_c) = before_conj {
-            let mut prev = before_c.trim_end();
-            let mut explicit_owner_noun = false;
-            for suffix in ["project", "workstream", "stream", "项目", "工作流"] {
-                if let Some(stripped) = prev.strip_suffix(suffix) {
-                    prev = stripped.trim_end();
-                    explicit_owner_noun = true;
-                    break;
-                }
-            }
-            let tok_start = prev
-                .rfind(|c: char| !is_ident_char(c) && c != '.')
-                .map_or(0, |idx| {
-                    idx + prev[idx..].chars().next().map_or(1, char::len_utf8)
-                });
-            let candidate = prev[tok_start..].trim_end_matches('.');
-            if !is_non_target_conjunct(candidate)
-                && (explicit_owner_noun
-                    || candidate.contains('-')
-                    || candidate.contains('_')
-                    || candidate.contains('/')
-                    || !is_generic_project_word(candidate))
-            {
-                return true;
-            }
-        }
-    }
-    // Count distinct owner-framed `项目` / `工作流` mentions while skipping compound nouns
-    // (`项目配置`, `项目结构`) and back-references (`这个项目`, `该项目`).
-    let owner_projects = lower
-        .match_indices("项目")
-        .filter(|&(idx, _)| {
-            !is_chinese_project_compound(&lower[idx + "项目".len()..])
-                && !is_chinese_project_pronoun_before(&lower[..idx])
-        })
-        .count();
-    let owner_streams = lower.matches("工作流").count();
-    owner_projects >= 2 || owner_streams >= 2
 }
