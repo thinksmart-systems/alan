@@ -301,7 +301,7 @@
         let cancel = CancellationToken::new();
 
         for (idx, tool_name) in BUILTIN_BIN_TOOLS.iter().enumerate() {
-            let (payload, _, _) = execute_tool_effect(
+            let payload = execute_tool_effect(
                 tools.clone(),
                 tool_name,
                 NamespaceToolActionEvidence {
@@ -317,7 +317,8 @@
                 30,
             )
             .await
-            .expect("namespace tool effect should execute through /bin");
+            .expect("namespace tool effect should execute through /bin")
+            .payload;
             let pid = idx + 2;
             let action_id = format!("a{idx}");
 

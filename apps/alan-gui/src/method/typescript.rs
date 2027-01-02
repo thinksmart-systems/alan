@@ -70,6 +70,26 @@ interface AlanNs {
   grep(query: string, options?: AlanGrep): Promise<AlanMatch[]>;
 }
 interface AlanProposalReceipt { accepted: boolean; index: number; kind: string; }
+interface AlanDecideRequest { prompt: string; choices: string[]; }
+interface AlanDecideResult {
+  choice: string;
+  confidence: number;
+  calibration: string;
+  probabilities: Record<string, number>;
+  model?: string;
+  provider?: string;
+}
+interface AlanLlm {
+  decide(request: AlanDecideRequest): Promise<AlanDecideResult>;
+}
+interface AlanMcpResult {
+  content: any[];
+  structuredContent?: any;
+  isError: boolean;
+}
+interface AlanMcp {
+  callReadOnly(server: string, tool: string, args?: Record<string, any>): Promise<AlanMcpResult>;
+}
 interface AlanConsole {
   log(...args: any[]): void;
   warn(...args: any[]): void;
@@ -78,6 +98,8 @@ interface AlanConsole {
 }
 type AlanApi = {
   ns: AlanNs;
+  llm: AlanLlm;
+  mcp: AlanMcp;
   log: (...args: any[]) => void;
   propose: (action: Record<string, any>) => Promise<AlanProposalReceipt>;
 };
@@ -306,5 +328,32 @@ mod tests {
 
         let err = checked_function(ScriptInput::AsyncBody, "await alan.propose(42);").unwrap_err();
         assert_eq!(err.code, "NSHS2001");
+    }
+
+    #[test]
+    fn compiles_alan_llm_decide_and_mcp_call_read_only_and_rejects_bad_types() {
+        let decide_ok = checked_function(
+            ScriptInput::AsyncBody,
+            r#"const d = await alan.llm.decide({ prompt: "classify", choices: ["bug", "docs"] }); return { c: d.choice, p: d.confidence, cal: d.calibration };"#,
+        )
+        .unwrap();
+        assert!(decide_ok.contains("alan.llm.decide"));
+
+        let mcp_ok = checked_function(
+            ScriptInput::AsyncBody,
+            r#"const r = await alan.mcp.callReadOnly("docs", "search", { q: "ap" }); const p = await alan.mcp.callReadOnly("docs", "ping"); return { r: r.isError, p: p.content };"#,
+        )
+        .unwrap();
+        assert!(mcp_ok.contains("alan.mcp.callReadOnly"));
+
+        for bad in [
+            r#"await alan.llm.decide({ prompt: 42, choices: ["a", "b"] });"#,
+            r#"await alan.llm.decide({ prompt: "hi", choices: "not-array" });"#,
+            r#"await alan.mcp.callReadOnly(42, "search", {});"#,
+            r#"await alan.mcp.callReadOnly("docs", 42, {});"#,
+        ] {
+            let err = checked_function(ScriptInput::AsyncBody, bad).unwrap_err();
+            assert_eq!(err.code, "NSHS2001", "expected NSHS2001 for `{bad}`");
+        }
     }
 }

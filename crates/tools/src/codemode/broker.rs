@@ -20,6 +20,7 @@ use crate::namespace_fs::{NamespaceFs, NamespaceReadBudget};
 
 use super::CodemodeScript;
 use super::command;
+use super::intelligence::{handle_llm_decide, handle_mcp_read_only};
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::ops::execute_ns_op;
 use super::propose::ProposalLedger;
@@ -41,6 +42,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct BrokerStats {
+    pub(super) ap_calls: usize,
+    pub(super) bytes_read: usize,
+    pub(super) decisions_used: usize,
+}
+
 #[derive(Clone)]
 pub(super) struct BrokerShared {
     pub(super) ns: NamespaceFs,
@@ -50,9 +58,12 @@ pub(super) struct BrokerShared {
     pure: bool,
     semaphore: Arc<Semaphore>,
     ap_calls: Arc<AtomicUsize>,
-    read_budget: NamespaceReadBudget,
+    pub(super) decisions_reserved: Arc<AtomicUsize>,
+    pub(super) decisions_used: Arc<AtomicUsize>,
+    pub(super) read_budget: NamespaceReadBudget,
+    pub(super) deadline: tokio::time::Instant,
     rejected_limit_calls: Arc<AtomicUsize>,
-    cancel: CancellationToken,
+    pub(super) cancel: CancellationToken,
 }
 
 enum BrokerOutcome {
@@ -92,8 +103,7 @@ pub(super) async fn run_codemode(
             "codemode execution cancelled before launch".to_string(),
             Vec::new(),
             start,
-            0,
-            0,
+            BrokerStats::default(),
         ));
     }
 
@@ -106,8 +116,7 @@ pub(super) async fn run_codemode(
                 message,
                 Vec::new(),
                 start,
-                0,
-                0,
+                BrokerStats::default(),
             ));
         }
         Err(SpawnError::LaunchFailed(message)) => {
@@ -117,8 +126,7 @@ pub(super) async fn run_codemode(
                 message,
                 Vec::new(),
                 start,
-                0,
-                0,
+                BrokerStats::default(),
             ));
         }
     };
@@ -132,8 +140,7 @@ pub(super) async fn run_codemode(
             "worker subprocess stdin pipe missing".to_string(),
             Vec::new(),
             start,
-            0,
-            0,
+            BrokerStats::default(),
         ));
     };
     let Some(child_stdout) = child.stdout.take() else {
@@ -145,8 +152,7 @@ pub(super) async fn run_codemode(
             "worker subprocess stdout pipe missing".to_string(),
             Vec::new(),
             start,
-            0,
-            0,
+            BrokerStats::default(),
         ));
     };
     let child_stderr = child.stderr.take();
@@ -195,7 +201,6 @@ pub(super) async fn run_codemode(
     });
 
     let broker_cancel = cancel.child_token();
-    let _cancel_guard = CancelOnDrop(broker_cancel.clone());
 
     let read_budget = NamespaceReadBudget::new(limits.max_total_read_bytes);
     let shared = BrokerShared {
@@ -207,7 +212,10 @@ pub(super) async fn run_codemode(
         pure: script.pure,
         semaphore: Arc::new(Semaphore::new(limits.max_concurrent_calls)),
         ap_calls: Arc::new(AtomicUsize::new(0)),
+        decisions_reserved: Arc::new(AtomicUsize::new(0)),
+        decisions_used: Arc::new(AtomicUsize::new(0)),
         read_budget,
+        deadline,
         rejected_limit_calls: Arc::new(AtomicUsize::new(0)),
         cancel: broker_cancel.clone(),
     };
@@ -230,6 +238,9 @@ pub(super) async fn run_codemode(
     let mut rejected_proposal_calls = 0usize;
     let mut stdout_reader = BufReader::new(child_stdout);
     let mut join_set = JoinSet::new();
+    // Declare `_cancel_guard` AFTER `join_set` so dropping `run_codemode` cancels
+    // `broker_cancel` BEFORE `join_set` aborts in-flight tasks.
+    let _cancel_guard = CancelOnDrop(broker_cancel.clone());
     let timeout_sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(timeout_sleep);
 
@@ -305,7 +316,9 @@ pub(super) async fn run_codemode(
                                     if shared.rejected_limit_calls.load(Ordering::Relaxed)
                                         >= MAX_REJECTED_LIMIT_SPAM
                                     {
-                                        let code = if shared.ap_calls.load(Ordering::Relaxed)
+                                        let code = if op == NsOp::LlmDecide {
+                                            CodemodeErrorCode::DecisionLimit
+                                        } else if shared.ap_calls.load(Ordering::Relaxed)
                                             >= limits.max_calls
                                         {
                                             CodemodeErrorCode::CallLimit
@@ -420,8 +433,11 @@ pub(super) async fn run_codemode(
         message.push_str(&stderr_tail);
     }
 
-    let total_calls = shared.ap_calls.load(Ordering::SeqCst);
-    let total_bytes = shared.read_budget.bytes_read();
+    let stats = BrokerStats {
+        ap_calls: shared.ap_calls.load(Ordering::SeqCst),
+        bytes_read: shared.read_budget.bytes_read(),
+        decisions_used: shared.decisions_used.load(Ordering::SeqCst),
+    };
 
     let envelope = match outcome {
         BrokerOutcome::Finished {
@@ -450,8 +466,7 @@ pub(super) async fn run_codemode(
                                     "codemode `keep_command` cannot guarantee the verified command is unchanged by output projection; refusing without returning source or proposal".to_string(),
                                     Vec::new(),
                                     start,
-                                    total_calls,
-                                    total_bytes,
+                                    stats,
                                 ));
                             }
                             command
@@ -464,8 +479,7 @@ pub(super) async fn run_codemode(
                                 message,
                                 Vec::new(),
                                 start,
-                                total_calls,
-                                total_bytes,
+                                stats,
                             ));
                         }
                     };
@@ -493,8 +507,9 @@ pub(super) async fn run_codemode(
                 "truncated": truncated,
                 "stats": {
                     "elapsed_ms": start.elapsed().as_millis() as u64,
-                    "ap_calls": total_calls,
-                    "bytes_read": total_bytes,
+                    "ap_calls": stats.ap_calls,
+                    "bytes_read": stats.bytes_read,
+                    "decisions_used": stats.decisions_used,
                 }
             });
             if let Some(command) = command {
@@ -518,15 +533,7 @@ pub(super) async fn run_codemode(
                 limits.max_output_bytes,
             );
             let bounded_logs = bound_logs(logs, limits.max_log_bytes);
-            finalize_error_envelope(
-                ctx,
-                code,
-                msg,
-                bounded_logs,
-                start,
-                total_calls,
-                total_bytes,
-            )
+            finalize_error_envelope(ctx, code, msg, bounded_logs, start, stats)
         }
         BrokerOutcome::Failed {
             error_code,
@@ -534,15 +541,7 @@ pub(super) async fn run_codemode(
         } => {
             // Abort-discard guarantee: drop all collected proposals on timeout/OOM/cancel/crash.
             drop(proposals);
-            finalize_error_envelope(
-                ctx,
-                error_code,
-                message,
-                Vec::new(),
-                start,
-                total_calls,
-                total_bytes,
-            )
+            finalize_error_envelope(ctx, error_code, message, Vec::new(), start, stats)
         }
     };
 
@@ -570,17 +569,20 @@ async fn dispatch_ns_request(
         );
     }
 
-    let call_reserved = shared
-        .ap_calls
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-            (current < shared.limits.max_calls).then_some(current + 1)
-        });
-    if call_reserved.is_err() {
-        shared.rejected_limit_calls.fetch_add(1, Ordering::Relaxed);
-        return err_frame(
-            CodemodeErrorCode::CallLimit,
-            format!("aP call limit ({}) exceeded", shared.limits.max_calls),
-        );
+    if op != NsOp::LlmDecide {
+        let call_reserved =
+            shared
+                .ap_calls
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                    (current < shared.limits.max_calls).then_some(current + 1)
+                });
+        if call_reserved.is_err() {
+            shared.rejected_limit_calls.fetch_add(1, Ordering::Relaxed);
+            return err_frame(
+                CodemodeErrorCode::CallLimit,
+                format!("aP call limit ({}) exceeded", shared.limits.max_calls),
+            );
+        }
     }
 
     let permit = tokio::select! {
@@ -606,7 +608,13 @@ async fn dispatch_ns_request(
             error_code: CodemodeErrorCode::Cancelled,
             message: "codemode execution cancelled".to_string(),
         }),
-        res = execute_ns_op(shared, op, args) => res,
+        res = async {
+            match op {
+                NsOp::LlmDecide => handle_llm_decide(shared, &args).await,
+                NsOp::McpReadOnly => handle_mcp_read_only(shared, &args).await,
+                _ => execute_ns_op(shared, op, args).await,
+            }
+        } => res,
     };
     drop(permit);
 
@@ -632,7 +640,9 @@ async fn dispatch_ns_request(
         Err(err) => {
             if matches!(
                 err.error_code,
-                CodemodeErrorCode::CallLimit | CodemodeErrorCode::ReadLimit
+                CodemodeErrorCode::CallLimit
+                    | CodemodeErrorCode::ReadLimit
+                    | CodemodeErrorCode::DecisionLimit
             ) {
                 shared.rejected_limit_calls.fetch_add(1, Ordering::Relaxed);
             }
@@ -651,8 +661,7 @@ pub(super) fn finalize_error_envelope(
     message: String,
     logs: Vec<String>,
     start: Instant,
-    ap_calls: usize,
-    bytes_read: usize,
+    stats: BrokerStats,
 ) -> Value {
     let bounded_message = bound_error_message(message, CodemodeLimits::MAX_OUTPUT_BYTES_CEILING);
     let mut envelope = json!({
@@ -662,8 +671,9 @@ pub(super) fn finalize_error_envelope(
         "logs": logs,
         "stats": {
             "elapsed_ms": start.elapsed().as_millis() as u64,
-            "ap_calls": ap_calls,
-            "bytes_read": bytes_read,
+            "ap_calls": stats.ap_calls,
+            "bytes_read": stats.bytes_read,
+            "decisions_used": stats.decisions_used,
         }
     });
     if let Some(remediation) = error_code.remediation() {

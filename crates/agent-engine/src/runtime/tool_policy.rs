@@ -2,10 +2,10 @@ use serde_json::json;
 
 /// Policy audit source tag used when the V0 `context_tainted` egress gate forces
 /// explicit single-action human confirmation.
-pub(super) const CONTEXT_TAINT_GATE_POLICY_SOURCE: &str = "context_taint_gate";
+pub(crate) const CONTEXT_TAINT_GATE_POLICY_SOURCE: &str = "context_taint_gate";
 
 #[derive(Debug, Clone)]
-pub(super) enum ToolPolicyDecision {
+pub(crate) enum ToolPolicyDecision {
     Allow {
         audit: alan_agent_protocol::ToolDecisionAudit,
     },
@@ -24,7 +24,7 @@ pub(super) enum ToolPolicyDecision {
 /// Where an escalation goes: to the guardian reviewer, or straight to a human
 /// (the always-human red line, or effects the sandbox cannot contain).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EscalationRoute {
+pub(crate) enum EscalationRoute {
     Reviewer,
     AlwaysHuman,
 }
@@ -180,7 +180,7 @@ fn mode_grants_world_write(token: &str) -> bool {
 /// What the active sandbox backend permits/confines, used to gate the bash
 /// degradation and the syntactic preflight.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SandboxConfinement {
+pub(crate) struct SandboxConfinement {
     /// Whether an OS-enforced sandbox backend (`Seatbelt`, `Landlock`, or
     /// `LinuxReifiedNamespace`) is active; skips static shape preflight bans.
     pub os_enforced: bool,
@@ -249,7 +249,7 @@ pub(super) fn evaluate_tool_policy(
     clippy::too_many_arguments,
     reason = "Explicit posture-aware policy evaluation separates posture, delegation, cwd, confinement, and context-taint inputs"
 )]
-pub(super) fn evaluate_tool_policy_with_posture(
+pub(crate) fn evaluate_tool_policy_with_posture(
     policy_engine: &crate::policy::PolicyEngine,
     governance: &alan_agent_protocol::GovernanceConfig,
     trust_posture: crate::policy::TrustPosture,

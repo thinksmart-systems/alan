@@ -57,6 +57,10 @@ mod tool_execution;
 pub mod tool_packages;
 pub use tool_packages::{EphemeralSecretFile, ToolPackageManifest, ToolSecretRef};
 mod tool_policy;
+pub(crate) use tool_policy::{
+    CONTEXT_TAINT_GATE_POLICY_SOURCE, SandboxConfinement, ToolPolicyDecision,
+    evaluate_tool_policy_with_posture,
+};
 mod tool_policy_hook;
 pub use tool_policy_hook::{HookDecision, ToolPolicyHook};
 mod tool_presentation;
@@ -64,7 +68,10 @@ mod tool_resolution;
 mod transition;
 pub(crate) use transition::DecisionProvenance;
 pub use transition::validate_response_schema;
-pub(crate) use transition::{NamespaceOperationUncertainty, read_action_evidence};
+pub(crate) use transition::{
+    NamespaceDecisionConnection, NamespaceOperationCleanup, NamespaceOperationUncertainty,
+    read_action_evidence,
+};
 mod turn_input;
 mod turn_memory;
 mod turn_support;

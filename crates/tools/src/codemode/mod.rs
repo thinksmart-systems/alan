@@ -6,6 +6,7 @@
 
 mod broker;
 mod command;
+mod intelligence;
 mod limits;
 mod ops;
 mod propose;
@@ -29,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use crate::namespace_fs::{
     NamespaceFs, NamespaceReadBudget, is_project_grant, project_source_path, resolve_namespace_path,
 };
-use broker::{finalize_error_envelope, run_codemode};
+use broker::{BrokerStats, finalize_error_envelope, run_codemode};
 use sandbox::WorkerLaunch;
 
 /// `codemode` — execute read-only async TypeScript over the Process `aP` namespace.
@@ -86,8 +87,7 @@ impl CodemodeTool {
                     message,
                     Vec::new(),
                     start,
-                    0,
-                    0,
+                    BrokerStats::default(),
                 ));
             }
         };
@@ -101,8 +101,7 @@ impl CodemodeTool {
                     err.to_string(),
                     Vec::new(),
                     start,
-                    0,
-                    0,
+                    BrokerStats::default(),
                 ));
             }
         };
@@ -119,8 +118,7 @@ impl CodemodeTool {
                         "codemode execution cancelled before launch".to_string(),
                         Vec::new(),
                         start,
-                        0,
-                        0,
+                        BrokerStats::default(),
                     ));
                 }
                 let source = tokio::select! {
@@ -131,8 +129,7 @@ impl CodemodeTool {
                             "codemode execution cancelled before launch".to_string(),
                             Vec::new(),
                             start,
-                            0,
-                            0,
+                            BrokerStats::default(),
                         ));
                     }
                     res = tokio::time::timeout_at(deadline, load_pure_source(ctx, &file)) => match res {
@@ -144,8 +141,7 @@ impl CodemodeTool {
                                 message,
                                 Vec::new(),
                                 start,
-                                0,
-                                0,
+                                BrokerStats::default(),
                             ));
                         }
                         Err(_) => {
@@ -158,8 +154,7 @@ impl CodemodeTool {
                                 ),
                                 Vec::new(),
                                 start,
-                                0,
-                                0,
+                                BrokerStats::default(),
                             ));
                         }
                     },
@@ -190,8 +185,7 @@ impl CodemodeTool {
                         message,
                         Vec::new(),
                         start,
-                        0,
-                        0,
+                        BrokerStats::default(),
                     ));
                 }
                 Err(sandbox::SpawnError::LaunchFailed(message)) => {
@@ -201,8 +195,7 @@ impl CodemodeTool {
                         message,
                         Vec::new(),
                         start,
-                        0,
-                        0,
+                        BrokerStats::default(),
                     ));
                 }
             },
@@ -259,6 +252,7 @@ fn parse_codemode_args(
                 | "max_output_bytes"
                 | "dispatch_proposals"
                 | "max_proposals"
+                | "max_decisions"
                 | "keep_command"
         ) {
             return Err((
@@ -309,10 +303,12 @@ fn parse_codemode_args(
             }
             if obj.get("dispatch_proposals").is_some_and(|v| !v.is_null())
                 || obj.get("max_proposals").is_some_and(|v| !v.is_null())
+                || obj.get("max_decisions").is_some_and(|v| !v.is_null())
             {
                 return Err((
                     CodemodeErrorCode::InvalidArgs,
-                    "codemode `file` cannot be combined with proposal options".to_string(),
+                    "codemode `file` cannot be combined with proposal or decision options"
+                        .to_string(),
                 ));
             }
             let file = file_value
@@ -427,10 +423,24 @@ fn parse_codemode_args(
         }
     };
 
+    let requested_max_decisions = match obj.get("max_decisions") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                (
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `max_decisions` must be a non-negative integer".to_string(),
+                )
+            })?;
+            Some(usize::try_from(raw).unwrap_or(usize::MAX))
+        }
+    };
+
     let limits = host_limits.apply_call_overrides(
         requested_timeout_ms,
         requested_max_output_bytes,
         requested_max_proposals,
+        requested_max_decisions,
     );
     Ok(ParsedCodemodeArgs {
         code,
@@ -510,7 +520,7 @@ impl Tool for CodemodeTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a read-only async TypeScript snippet inside an isolated, OS-confined TypeScript worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in TypeScript, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. Non-mutating proposals: `await alan.propose(action): Promise<{ accepted, index, kind }>` collects validated `edit_file`, `write_file`, or `mcp_call` proposals (default cap 16, narrowing-only via `max_proposals`); set `dispatch_proposals: true` to execute collected proposals through Alan's taint, policy, and HITE Yield pipeline after script completion, or omit it for preview mode. No direct writes, shell, network, env, or `eval` exist inside the worker. Alternatively, supply `file` (a `.ts` file in the current project grant containing a pure synchronous TypeScript function expression, the same source accepted by `check_command`) and `input` to run it once in a pure confined worker with no namespace, clock or randomness. Reuse the same file in `check_command` with `{file:'...'}` and examples for further composition. Add `keep_command: true` to that `file` call to also return a portable, already checked command proposal built from this run's exact source, input and measured output, with the observed example and verification outcome; nothing is installed or saved and the proposal is for review, not accepted. Inline `code`, failed, truncated or unrepresentable runs are refused without exposing source or proposal."
+        "Execute a read-only async TypeScript snippet inside an isolated, OS-confined TypeScript worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in TypeScript, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.llm.decide({ prompt, choices }): Promise<{ choice, confidence, calibration, probabilities, model?, provider? }>` (budgeted advisory System 1 classification over `/mnt/llm/system1`, default cap 8, narrowing-only via `max_decisions`), `alan.mcp.callReadOnly(server, tool, args?): Promise<{ content, structuredContent?, isError }>` (strictly read-only `mcp2fs` queries on Host-classified `ToolCapability::Read` tools that require no human Yield, always recording `third_party_mcp` taint), `alan.log(...args): void`. Non-mutating proposals: `await alan.propose(action): Promise<{ accepted, index, kind }>` collects validated `edit_file`, `write_file`, or `mcp_call` proposals (default cap 16, narrowing-only via `max_proposals`); set `dispatch_proposals: true` to execute collected proposals through Alan's taint, policy, and HITE Yield pipeline after script completion, or omit it for preview mode. No direct writes, shell, network, env, or `eval` exist inside the worker. Alternatively, supply `file` (a `.ts` file in the current project grant containing a pure synchronous TypeScript function expression, the same source accepted by `check_command`) and `input` to run it once in a pure confined worker with no namespace, clock or randomness. Reuse the same file in `check_command` with `{file:'...'}` and examples for further composition. Add `keep_command: true` to that `file` call to also return a portable, already checked command proposal built from this run's exact source, input and measured output, with the observed example and verification outcome; nothing is installed or saved and the proposal is for review, not accepted. Inline `code`, failed, truncated or unrepresentable runs are refused without exposing source or proposal."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -570,6 +580,13 @@ impl Tool for CodemodeTool {
                     "minimum": 0,
                     "maximum": CodemodeLimits::MAX_PROPOSALS_CEILING,
                     "default": CodemodeLimits::DEFAULT_MAX_PROPOSALS
+                },
+                "max_decisions": {
+                    "type": "integer",
+                    "description": "Optional maximum number of `alan.llm.decide(...)` System 1 evaluations in this run (default 8, hard cap 16; narrowing-only).",
+                    "minimum": 0,
+                    "maximum": CodemodeLimits::MAX_DECISIONS_CEILING,
+                    "default": CodemodeLimits::DEFAULT_MAX_DECISIONS
                 },
                 "keep_command": {
                     "type": "boolean",

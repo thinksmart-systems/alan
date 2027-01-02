@@ -34,6 +34,7 @@ fn observed_read_paths_taint_untrusted_mounts_on_success_and_failure() {
         true,
         Some(&json!({ "success": true, "value": "done" })),
         &github_paths,
+        &[],
         None,
     );
     assert_eq!(
@@ -53,6 +54,7 @@ fn observed_read_paths_taint_untrusted_mounts_on_success_and_failure() {
         false,
         Some(&json!({ "success": false, "error_code": "CODEMODE_JS_RUNTIME_ERROR" })),
         &mcp_paths,
+        &[],
         None,
     );
     assert_eq!(
@@ -72,6 +74,7 @@ fn observed_read_paths_taint_untrusted_mounts_on_success_and_failure() {
         false,
         None,
         &github_paths,
+        &[],
         None,
     );
     assert_eq!(
@@ -79,6 +82,27 @@ fn observed_read_paths_taint_untrusted_mounts_on_success_and_failure() {
         vec![TaintProvenance::new(
             TaintSourceKind::GithubMount,
             "/mnt/github/org/repo/issues/1",
+        )]
+    );
+
+    // Canonical MCP calls recorded via `record_mcp_call` emit ThirdPartyMcp even without
+    // a leading `/` path or on failure.
+    let mcp_call_provs = collect_ingested_taint_provenances(
+        "codemode",
+        &json!({ "code": "await alan.mcp.callReadOnly('docs', 'search', {});" }),
+        ToolCapability::Read,
+        Some(std::path::Path::new("/mnt/project")),
+        false,
+        Some(&json!({ "success": false, "error_code": "CODEMODE_TIMEOUT" })),
+        &[],
+        &["mcp_docs_search".to_string()],
+        None,
+    );
+    assert_eq!(
+        mcp_call_provs,
+        vec![TaintProvenance::new(
+            TaintSourceKind::ThirdPartyMcp,
+            "mcp_docs_search",
         )]
     );
 }
@@ -106,6 +130,7 @@ fn observed_read_paths_propagate_tainted_async_child_outputs_and_leave_clean_rea
             payload_success,
             Some(&json!({ "success": payload_success })),
             &["/agent/2/io/output".to_string()],
+            &[],
             Some(&registry),
         );
         assert_eq!(provs, vec![child_provenance.clone()]);
@@ -123,6 +148,7 @@ fn observed_read_paths_propagate_tainted_async_child_outputs_and_leave_clean_rea
             "/mnt/project/src/lib.rs".to_string(),
             "/mnt/catalog/repos".to_string(),
         ],
+        &[],
         Some(&registry),
     );
     assert!(clean.is_empty(), "clean reads must not taint: {clean:?}");

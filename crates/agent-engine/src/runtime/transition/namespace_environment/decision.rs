@@ -33,6 +33,8 @@ pub enum NamespaceDecisionFailure {
     StreamTimeout,
     #[error("decision result malformed")]
     Malformed,
+    #[error("decision limit exceeded")]
+    LimitExceeded,
     #[error("decision unavailable")]
     Unavailable,
 }
@@ -113,6 +115,58 @@ impl NamespaceDecisionConnection {
             return false;
         };
         doc["decisions"]["v1"].as_bool() == Some(false) && doc["generation"].as_bool() == Some(true)
+    }
+
+    pub(crate) async fn generation_limit_exhausted(&self) -> bool {
+        let client = NamespaceClient::new(self.root.clone());
+        meter_limit_exhausted(
+            &client,
+            &self.base_path,
+            "max_generations",
+            "generation_starts",
+        )
+        .await
+    }
+
+    /// Verify before taking the generation-only Tier-2 fallback that the connection does not
+    /// carry an unenforceable or already-exhausted `ConnectionLimits::max_decisions` ceiling.
+    ///
+    /// Because `/clone` only meters `generation_starts` against `max_generations` and cannot
+    /// atomically consume `decision_starts`, any configured `limits.max_decisions` fails closed
+    /// before dispatching a paid generation (`LimitExceeded` when already exhausted, `Unavailable`
+    /// when a positive decision cap cannot be enforced atomically).
+    pub(crate) async fn ensure_generation_fallback_decision_limit_enforceable(
+        &self,
+    ) -> std::result::Result<(), NamespaceDecisionFailure> {
+        let path = format!("{}/meter", self.base_path);
+        let client = NamespaceClient::new(self.root.clone());
+        let Ok(bytes) = client.read_file(&path).await else {
+            return Err(NamespaceDecisionFailure::Unavailable);
+        };
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Err(NamespaceDecisionFailure::Unavailable);
+        };
+        let Some(limits) = doc.get("limits") else {
+            return Ok(());
+        };
+        match limits.get("max_decisions") {
+            None | Some(serde_json::Value::Null) => Ok(()),
+            Some(raw_limit) => {
+                let Some(max_decisions) = raw_limit.as_u64() else {
+                    return Err(NamespaceDecisionFailure::Unavailable);
+                };
+                let starts = doc
+                    .get("meter")
+                    .and_then(|meter| meter.get("decision_starts"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                if starts >= max_decisions {
+                    Err(NamespaceDecisionFailure::LimitExceeded)
+                } else {
+                    Err(NamespaceDecisionFailure::Unavailable)
+                }
+            }
+        }
     }
 
     /// Convert this decision handle into an unmetered generation handle for the same Connection
@@ -239,11 +293,18 @@ async fn allocate_decision_inner(
     let mut retained_id = None;
     let mut allocation_fid = None;
     let mut allocation_may_exist = false;
+    let mut open_no_access = false;
     let allocation = async {
         let fid = client.walk_to(&path).await?;
         allocation_fid = Some(NamespaceFidGuard::new(client.clone(), fid));
         allocation_may_exist = true;
-        client.open(fid, OpenMode::ReadWrite).await?;
+        if let Err(err) = client.open(fid, OpenMode::ReadWrite).await {
+            if err.downcast_ref::<alan_ap::ErrorCode>() == Some(&alan_ap::ErrorCode::NoAccess) {
+                allocation_may_exist = false;
+                open_no_access = true;
+            }
+            return Err(err);
+        }
         let id = read_operation_id(&client, fid).await?;
         retained_id = Some(id.clone());
         if let Some(guard) = allocation_fid.take() {
@@ -260,7 +321,14 @@ async fn allocate_decision_inner(
     let operation_id = match allocated {
         Ok(id) => id,
         Err(error) => {
-            let mut error = classify(error);
+            let mut error = if open_no_access
+                && meter_limit_exhausted(&client, base_path, "max_decisions", "decision_starts")
+                    .await
+            {
+                error.context(LimitExceeded)
+            } else {
+                classify(error)
+            };
             if allocation_may_exist
                 && retained_id.is_none()
                 && let Some(fid) = &allocation_fid
@@ -515,6 +583,30 @@ fn classify(error: anyhow::Error) -> anyhow::Error {
     } else {
         error.context(Unavailable)
     }
+}
+
+async fn meter_limit_exhausted(
+    client: &NamespaceClient,
+    base_path: &str,
+    limit_key: &str,
+    starts_key: &str,
+) -> bool {
+    let meter_path = format!("{base_path}/meter");
+    let Ok(Ok(bytes)) =
+        tokio::time::timeout(Duration::from_millis(500), client.read_file(&meter_path)).await
+    else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(limit) = doc["limits"][limit_key].as_u64() else {
+        return false;
+    };
+    let Some(starts) = doc["meter"][starts_key].as_u64() else {
+        return false;
+    };
+    starts >= limit
 }
 
 async fn abort(client: &NamespaceClient, path: &str) -> Result<()> {

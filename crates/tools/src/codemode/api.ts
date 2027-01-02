@@ -2,7 +2,7 @@ import { request as __request, cwd as __cwd, finish as __finish, writeLog as __l
 
 const __errors = new Map<Error, number>();
 async function __send(op: string, args: any): Promise<any> {
-  if (op !== "propose") {
+  if (op !== "propose" && op !== "llm_decide" && op !== "mcp_read_only") {
     const name = op === "grep" || op === "glob" ? args.pattern : args.path;
     if (typeof name !== "string" && !(op === "list" && name == null)) throw new TypeError("Expected a string");
     if (args.opts != null && typeof args.opts !== "object") throw new TypeError("Expected options");
@@ -36,11 +36,28 @@ const __ns = Object.freeze({
   grep: (pattern: string, opts?: AlanGrep): Promise<AlanMatch[]> => __send("grep", { pattern, opts: opts ?? {} }),
   glob: (pattern: string, opts?: AlanGlob): Promise<string[]> => __send("glob", { pattern, opts: opts ?? {} }),
 });
+const __llm = Object.freeze({
+  decide: async (request: AlanDecideRequest): Promise<AlanDecideResult> => {
+    if (request === null || typeof request !== "object" || Array.isArray(request)) throw new TypeError("Expected a decide request");
+    return __send("llm_decide", request);
+  },
+});
+const __mcp = Object.freeze({
+  callReadOnly: async (server: string, tool: string, args?: Record<string, any>): Promise<AlanMcpResult> => {
+    if (typeof server !== "string" || typeof tool !== "string") throw new TypeError("Expected server and tool strings");
+    if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args))) throw new TypeError("Expected arguments object");
+    return __send("mcp_read_only", { server, tool, arguments: args ?? {} });
+  },
+});
 const __alan = Object.freeze({
-  ns: __ns, log: __write, propose: async (action: Record<string, any>): Promise<AlanProposalReceipt> => {
+  ns: __ns,
+  llm: __llm,
+  mcp: __mcp,
+  log: __write,
+  propose: async (action: Record<string, any>): Promise<AlanProposalReceipt> => {
     if (action === null || typeof action !== "object" || Array.isArray(action)) throw new TypeError("Expected an action");
     return __send("propose", action);
-  }
+  },
 });
 const __console = Object.freeze({ log: __write, warn: __write, error: __write, info: __write });
 function __deny(): void { throw new TypeError("Read-only binding"); }

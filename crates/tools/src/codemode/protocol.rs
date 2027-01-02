@@ -17,7 +17,8 @@ pub(crate) struct WorkerLimits {
     pub(crate) max_frame_bytes: usize,
 }
 
-/// Read-only `aP` namespace and non-mutating proposal operations exposed to the guest TypeScript runtime.
+/// Read-only `aP` namespace, proposal, budgeted decision, and read-only MCP operations
+/// exposed to the guest TypeScript runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NsOp {
@@ -27,6 +28,8 @@ pub(crate) enum NsOp {
     Glob,
     Grep,
     Propose,
+    LlmDecide,
+    McpReadOnly,
 }
 
 impl NsOp {
@@ -39,6 +42,8 @@ impl NsOp {
             "glob" => Some(Self::Glob),
             "grep" => Some(Self::Grep),
             "propose" => Some(Self::Propose),
+            "llm_decide" => Some(Self::LlmDecide),
+            "mcp_read_only" => Some(Self::McpReadOnly),
             _ => None,
         }
     }
