@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     desktop::point::{Destination, destination},
-    model::{Message, Role},
+    model::{Evaluation, Message, Role},
 };
 
 #[derive(Clone, PartialEq)]
@@ -12,6 +12,7 @@ pub(crate) struct Request {
     generation: u64,
     values: Option<Vec<Sample>>,
     document: serde_json::Value,
+    selected: Option<std::sync::Arc<Evaluation>>,
 }
 
 impl Request {
@@ -38,6 +39,7 @@ impl Request {
             generation,
             values,
             document,
+            selected: None,
         }
     }
 
@@ -52,6 +54,16 @@ impl Request {
                 .values
                 .as_ref()
                 .is_none_or(|v| self.origin.rows(store).as_ref() == Some(v))
+    }
+
+    fn observed(&self, store: Store, result: &Evaluation) -> bool {
+        self.current(store)
+            && store.with_focused(|i| {
+                i.snap
+                    .actions
+                    .iter()
+                    .any(|a| a.evaluation.as_deref() == Some(result))
+            }) == Some(true)
     }
 
     fn reply(&self, messages: &[Message]) -> Option<(String, String)> {
@@ -80,6 +92,15 @@ impl Request {
 
 pub(super) fn answer(store: Store) -> Option<(String, String, Origin)> {
     let request = store.desktop.method_request.get()?;
+    if let Some(result) = &request.selected {
+        return request.observed(store, result).then(|| {
+            (
+                result.submission.clone(),
+                result.source.clone(),
+                request.origin,
+            )
+        });
+    }
     if !request.current(store) {
         return None;
     }
@@ -87,8 +108,55 @@ pub(super) fn answer(store: Store) -> Option<(String, String, Origin)> {
     Some((id, program, request.origin))
 }
 
+pub(crate) fn review_evaluation(store: Store, result: std::sync::Arc<Evaluation>) -> Option<View> {
+    let target = destination(store)?;
+    let mut req = Request::new(store, target, &result.source, None, Origin::new_command());
+    if !req.observed(store, &result) {
+        return None;
+    }
+    req.selected = Some(result.clone());
+    Some(button_sized(
+        format!("Review command · {}", result.action),
+        Tone::Quiet,
+        BtnSize::Xs,
+        move || {
+            if store.desktop_shortcuts_blocked() {
+                return;
+            }
+            if !untracked(|| req.observed(store, &result)) {
+                store
+                    .toast
+                    .set(Some(("The result changed. Select it again.".into(), false)));
+                return;
+            }
+            store.desktop.method_from.set(None);
+            store.desktop.method_request.set(Some(req.clone()));
+            store.palette_open.set(true);
+            crate::palette::run(store, &crate::palette::Command::EditDefinition);
+        },
+    ))
+}
+
 pub(crate) fn review_action(store: Store, message: &Message) -> Option<View> {
     let id = message.submission_id.as_deref()?;
+    let results = store.with_focused(|i| {
+        i.snap
+            .actions
+            .iter()
+            .filter_map(|a| a.evaluation.as_ref())
+            .filter(|item| item.submission == id)
+            .cloned()
+            .collect::<Vec<_>>()
+    })?;
+    if !results.is_empty() {
+        let mut options = row().gap(px(4.)).flex_wrap();
+        for result in results {
+            if let Some(action) = review_evaluation(store, result) {
+                options = options.child(action);
+            }
+        }
+        return Some(options);
+    }
     if !message.text.trim_start().starts_with('{') {
         return None;
     }

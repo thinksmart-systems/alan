@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use alan_agent_protocol::{InputIntent, UiNoticeKind, UiNoticeSnapshot};
 use serde_json::Value;
 
+mod evaluation;
+pub(crate) use evaluation::Evaluation;
 mod quota;
 mod tape;
 mod telemetry;

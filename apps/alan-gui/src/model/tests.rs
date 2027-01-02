@@ -505,3 +505,54 @@ fn passing_branch_check_requires_explicit_success_and_rejects_failures() {
     assert!(!is_passing_branch_check("not ok"));
     assert!(!is_passing_branch_check("error running checks"));
 }
+
+#[test]
+fn checked_output_requires_complete_evidence_and_the_exact_source() {
+    let program = serde_json::json!({
+        "definitions":{"run":{"input":"list","output":"list","body":{"typescript":"(rows: {id: string, before: string, after: string}[]) => rows.filter(r => r.before === \"pass\" && r.after === \"fail\").map(r => r.id)\n"}}},
+        "examples":[{"input":[{"after":"fail","before":"pass","id":"beta"},{"after":"pass","before":"pass","id":"gamma"}],"run":"run","want":["beta"]}],
+        "run":"run"
+    });
+    // Same synthetic pure file, input and revision as the live CLI pilot.
+    let revision = "0354b2aee28f6f7cc0bb78b04779ad9f63bd4fc0916d6985e1f007b4246c7ee3";
+    let receipt =
+        r#"{"call_id":"tool1","submission_id":"s1","exit_code":0,"preview_truncated":true}"#;
+    let a = ActionReceipt::from_files("a1", "codemode", "completed", receipt);
+    let output = serde_json::json!({"success":true,"truncated":false,"value":["beta"],"command":{
+        "example":program["examples"][0],"proposal":program,"verification":{"revision":revision,"result":["beta"]}}});
+    let check = |data: &Value| a.checked_output(receipt, data.to_string().as_bytes());
+    let observed = check(&output).unwrap();
+    assert_eq!(observed.submission, "s1");
+    assert_eq!(
+        serde_json::from_str::<Value>(&observed.source).unwrap(),
+        program
+    );
+    for (path, bad) in [
+        ("/success", Value::Bool(false)),
+        ("/truncated", Value::Bool(true)),
+        (
+            "/command/proposal/definitions/run/body/typescript",
+            Value::String("x => []".into()),
+        ),
+        ("/command/verification/result", Value::Null),
+        ("/command/example/input", Value::Null),
+    ] {
+        let mut altered = output.clone();
+        *altered.pointer_mut(path).unwrap() = bad;
+        assert!(check(&altered).is_none(), "{path}");
+    }
+    let bytes = output.to_string();
+    assert!(a.checked_output("{}", bytes.as_bytes()).is_none());
+    assert!(
+        a.checked_output(receipt, &bytes.as_bytes()[..bytes.len() - 1])
+            .is_none()
+    );
+    for (name, status) in [
+        ("bash", "completed"),
+        ("codemode", "failed"),
+        ("codemode", "running"),
+    ] {
+        let other = ActionReceipt::from_files("a1", name, status, receipt);
+        assert!(other.checked_output(receipt, bytes.as_bytes()).is_none());
+    }
+}

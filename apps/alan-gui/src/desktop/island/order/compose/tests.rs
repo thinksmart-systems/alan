@@ -945,3 +945,5 @@ fn filter_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     updated.methods(None).unwrap();
     assert_eq!(Book::open(Some(path)).rules.library, base.rules.library);
 }
+
+mod live;

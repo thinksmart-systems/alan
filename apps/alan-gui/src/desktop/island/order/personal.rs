@@ -10,7 +10,7 @@ pub(crate) mod builtins;
 pub(crate) mod commands;
 mod compile;
 mod request;
-pub(crate) use request::{Request, review_action};
+pub(crate) use request::{Request, review_action, review_evaluation};
 pub(super) const MONITOR: &str = "Monitor";
 pub(super) const SEARCH: &str = "Quick Open";
 type Evaluation = Option<Result<(Vec<Sample>, Output), &'static str>>;

@@ -7,7 +7,9 @@ pub(super) mod order;
 pub(super) use order::OrderPanel;
 pub(crate) use order::compose::{quick_matches, quick_open};
 pub(crate) use order::personal::commands::{method_items, run_method};
-pub(crate) use order::personal::{Origin, editor as method_editor, review_action};
+pub(crate) use order::personal::{
+    Origin, editor as method_editor, review_action, review_evaluation,
+};
 mod yield_strip;
 
 pub(crate) use bar::bar_island;
