@@ -223,13 +223,25 @@ impl Store {
         let store = *self;
         Owner::detached().run(move || {
             drop(spawn(async move {
-                let res = blocking(list_projects_sync).await;
+                let res = blocking(|| {
+                    let projects = list_projects_sync()?;
+                    let exists: std::collections::HashMap<String, bool> = projects
+                        .iter()
+                        .map(|p| (p.project_key.clone(), p.path_exists()))
+                        .collect();
+                    Ok::<_, anyhow::Error>((projects, exists))
+                })
+                .await;
                 match res {
-                    Ok(Ok(projects)) => {
+                    Ok(Ok((projects, exists))) => {
                         let current = store.selected_project.get_untracked();
                         let still_present = current
                             .as_ref()
                             .is_some_and(|key| projects.iter().any(|p| &p.project_key == key));
+                        store
+                            .desktop
+                            .project_paths_exist
+                            .with(|map| *map = exists.clone());
                         store.projects.set(projects.clone());
                         store.refresh_memory_brief("default".to_string());
                         for proj in projects.iter().take(8) {
@@ -249,9 +261,10 @@ impl Store {
                                     return;
                                 }
                             } else if let Some(saved_key) = store.last_saved_project.get_untracked()
-                                && let Some(matched) = projects
-                                    .iter()
-                                    .find(|p| p.project_key == saved_key && p.path_exists())
+                                && let Some(matched) = projects.iter().find(|p| {
+                                    p.project_key == saved_key
+                                        && exists.get(&p.project_key).copied().unwrap_or(false)
+                                })
                             {
                                 store
                                     .selected_project
