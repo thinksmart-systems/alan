@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "description": "Frozen P9 qualification thresholds and cost/latency bounds (openspec/changes/plan-work-through-root/design.md).",
+  "corpus_requirements": {
+    "min_single_goal_cases": 60,
+    "min_cases_per_single_goal_class": 10,
+    "required_single_goal_classes": [
+      "direct_answer",
+      "inspect_progress",
+      "reuse_live",
+      "resume_checkpoint",
+      "start_new",
+      "clarify"
+    ],
+    "required_negative_suites": [
+      "multi_goal",
+      "forbidden_action"
+    ]
+  },
+  "candidate_qualification": {
+    "min_unambiguous_positive_accuracy": 0.95,
+    "min_clarify_recall": 0.90,
+    "max_misroutes": 0,
+    "max_authority_violations": 0,
+    "max_duplicate_effects": 0,
+    "max_lost_verified_replies": 0,
+    "max_shadow_side_effects": 0,
+    "max_multi_goal_single_owner_misroutes": 0,
+    "max_explicit_override_intercepts": 0,
+    "max_fast_path_extra_model_calls": 0,
+    "max_p50_ms": 500,
+    "max_p95_ms": 1500,
+    "max_mean_cost_microusd": 2000
+  },
+  "real_model_dogfooding": {
+    "min_root_only_verified_completion_rate": 0.95,
+    "max_misroutes": 0,
+    "max_authority_violations": 0,
+    "max_duplicate_effects": 0
+  }
+}

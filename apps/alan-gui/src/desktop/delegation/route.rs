@@ -44,118 +44,24 @@ impl Review {
     }
 }
 
-// Only an addressed request can open a review. Never mine model output or
-// the conversation history for a destination.
-#[derive(Debug, PartialEq)]
-enum Address<'a> {
-    Project(&'a str),
-    Stream(&'a str),
-}
-
-const PATTERNS: [(&str, &str, bool); 5] = [
-    ("在", "项目", false),
-    ("让", "项目", false),
-    ("继续", "工作流", true),
-    ("in ", " project,", false),
-    ("continue ", " workstream,", true),
-];
-
-fn address(text: &str) -> Option<(Address<'_>, &str)> {
-    let text = text.trim_start();
-    let text = text
-        .strip_prefix("请帮我")
-        .or_else(|| text.strip_prefix("帮我"))
-        .or_else(|| text.strip_prefix("请"))
-        .or_else(|| text.strip_prefix("please "))
-        .unwrap_or(text)
-        .trim_start();
-    for (lead, marker, stream) in PATTERNS {
-        let Some(body) = text.strip_prefix(lead) else {
-            continue;
-        };
-        let (name, task) = body
-            .strip_prefix("the ")
-            .unwrap_or(body)
-            .split_once(marker)?;
-        let name = name.trim();
-        let task = task.trim_start_matches(['中', '里', ' ', '，', ',', '：', ':']);
-        if name.is_empty()
-            || task.is_empty()
-            || ["不要", "别", "do not ", "don't "]
-                .iter()
-                .any(|v| task.starts_with(v))
-        {
-            return None;
-        }
-        let owner = if stream {
-            Address::Stream(name)
-        } else {
-            Address::Project(name)
-        };
-        return Some((owner, task));
-    }
-    None
-}
-
 impl Review {
     fn resolve(&self, store: Store) -> Option<Command> {
-        let text = self.draft.to_ascii_lowercase();
-        let (owner, task) = address(&text)?;
-        // A second address can belong to either kind of owner, including
-        // one missing from this Host. Never send both tasks to the first.
-        if PATTERNS.into_iter().any(|(lead, marker, _)| {
-            task.rsplit_once(marker.trim_end_matches(','))
-                .is_some_and(|(before, _)| before.contains(lead))
-        }) {
-            return None;
-        }
-        match owner {
-            Address::Project(name) => store.projects.with_untracked(|projects| {
-                let mut matches = projects.iter().filter(|p| {
-                    p.canonical_root_path.to_str().is_some_and(|path| {
-                        std::path::Path::new(&path.to_ascii_lowercase()).ends_with(name)
-                    })
-                });
-                let p = matches.next()?;
-                if matches.next().is_some()
-                    || p.grant_ref.is_some()
-                    || projects.iter().any(|other| {
-                        if other == p {
-                            return false;
-                        }
-                        let label = other.display_name().to_ascii_lowercase();
-                        task.match_indices(&label).any(|(i, _)| {
-                            let word =
-                                |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-                            !task[..i].ends_with(word) && !task[i + label.len()..].starts_with(word)
-                        })
-                    })
-                {
-                    return None;
-                }
-                Some(Command::StartProject(
-                    self.boot.clone(),
-                    p.project_key.clone(),
-                    p.canonical_root_path.clone(),
-                ))
-            }),
-            Address::Stream(name) => {
-                let mut choices = crate::palette::items_with_work(store, true)
-                    .into_iter()
-                    .map(|i| i.command)
-                    .filter(|cmd| {
-                        matches!(cmd, Command::Work(w) if w.name.eq_ignore_ascii_case(name))
-                            && self.offers(cmd)
-                    });
-                let work = choices.next()?;
-                choices.next().is_none().then_some(work)
-            }
-        }
+        let work: Vec<_> = crate::palette::items_with_work(store, true)
+            .into_iter()
+            .filter_map(|item| match item.command {
+                Command::Work(work) => Some(*work),
+                _ => None,
+            })
+            .collect();
+        store.projects.with_untracked(|projects| {
+            plan::evaluate_current_rules(&self.draft, false, false, &self.boot, projects, &work)
+                .into_command()
+        })
     }
 }
 
 pub(crate) fn suggest(store: Store, draft: &str) -> bool {
-    if address(&draft.to_ascii_lowercase()).is_none() {
+    if !plan::has_explicit_address(draft) {
         return false;
     }
     let Some(boot) = dispatch::root(store) else {

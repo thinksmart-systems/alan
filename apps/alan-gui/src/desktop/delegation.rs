@@ -62,6 +62,7 @@ fn pin_project(store: Store) -> Signal<Option<(crate::work::ProjectRoot, String)
 }
 
 pub(crate) mod dispatch;
+pub(crate) mod plan;
 mod resume;
 pub(crate) mod route;
 pub(crate) use resume::select_work;
