@@ -63,6 +63,8 @@ fn checked_output_in_prose_keeps_the_selected_action_and_refuses_stale_targets()
 #[test]
 #[cfg(target_os = "macos")]
 fn live_changes_from_the_action_accept_and_restore_without_an_intent() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
     use crate::desktop::product_gate::press_in;
     use nsh_core::{EventKind, EventPayload, MountItem};
     let (mut h, s) = AgentCoreHarness::mount_with(|| {

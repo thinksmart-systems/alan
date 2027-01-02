@@ -56,7 +56,7 @@ pub(super) fn from_action(store: Store, request: Request) -> Option<View> {
     let (data, value) = selected.observation.clone()?;
     let (doc, name, key) = commands::function(&selected.source)?;
     let initial = Version {
-        program: serde_json::from_value(doc.clone()).ok()?,
+        program: serde_json::from_value(doc).ok()?,
         value,
     };
     let current = signal(initial.clone());
