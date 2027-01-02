@@ -170,6 +170,33 @@ impl McpInstance {
     }
 }
 
+const SCOPED_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn scoped_session_is_live(inst: &McpInstance, pid: u64) -> bool {
+    let status_path = format!("/proc/{pid}/status");
+    match tokio::time::timeout(SCOPED_STATUS_PROBE_TIMEOUT, inst.shell.cat(&status_path)).await {
+        Ok(Ok(bytes)) => {
+            let status = String::from_utf8_lossy(&bytes);
+            let trimmed = status.trim();
+            !trimmed.is_empty() && trimmed != "exited"
+        }
+        // Explicit aP error (NotFound or disconnected Host socket): scoped Process is gone.
+        Ok(Err(_)) => false,
+        // Transient timeout against a busy Host: fail-safe and defer exit to the next tick.
+        Err(_) => true,
+    }
+}
+
+async fn can_exit_stale_idle(
+    registry: &McpRegistry,
+    in_flight: &JoinSet<()>,
+    stdin_buf: &[u8],
+) -> bool {
+    in_flight.is_empty()
+        && stdin_buf.iter().all(|b| b.is_ascii_whitespace())
+        && !registry.has_active_sessions().await
+}
+
 /// Registry of live owned or attached Alan instances for `alan mcp-serve`.
 #[derive(Default)]
 pub(crate) struct McpRegistry {
@@ -217,22 +244,38 @@ impl McpRegistry {
         self.stale_exit_requested.load(Ordering::Acquire)
     }
 
-    pub(crate) fn has_active_owned_host(&self) -> bool {
-        let owned: Vec<Arc<McpInstance>> = self
+    pub(crate) async fn has_active_sessions(&self) -> bool {
+        let instances: Vec<Arc<McpInstance>> = self
             .instances
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .filter(|inst| inst.owned)
             .cloned()
             .collect();
-        owned.iter().any(|inst| {
-            inst.host_task
+        for inst in instances {
+            if inst.owned
+                && inst
+                    .host_task
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+            {
+                return true;
+            }
+            let scoped_pid = inst
+                .scoped_session
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_ref()
-                .is_some_and(|task| !task.is_finished())
-        })
+                .map(|(_, pid)| *pid);
+            if let Some(pid) = scoped_pid
+                && scoped_session_is_live(&inst, pid).await
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn resolve_target_paths(&self) -> Result<HostEndpointPaths> {
@@ -720,11 +763,6 @@ where
     freshness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Wait one full interval before the first periodic idle check.
     freshness_tick.tick().await;
-    let is_idle = |in_flight: &JoinSet<()>, stdin_buf: &[u8], registry: &McpRegistry| -> bool {
-        in_flight.is_empty()
-            && stdin_buf.iter().all(|b| b.is_ascii_whitespace())
-            && !registry.has_active_owned_host()
-    };
     let loop_result: Result<()> = loop {
         while let Some(frame) = split_lf_frame(&mut stdin_buf) {
             if frame.iter().all(|b| b.is_ascii_whitespace()) {
@@ -732,7 +770,9 @@ where
             }
             spawn_jsonrpc_frame(&registry, &write_tx, &mut in_flight, &frame, &cancel_rx);
         }
-        if registry.stale_exit_requested() && is_idle(&in_flight, &stdin_buf, &registry) {
+        if registry.stale_exit_requested()
+            && can_exit_stale_idle(&registry, &in_flight, &stdin_buf).await
+        {
             tracing::info!("exiting idle alan mcp-serve process after stale-binary detection");
             break Ok(());
         }
@@ -745,7 +785,7 @@ where
             _ = freshness_tick.tick() => {
                 if let FreshnessStatus::Stale { reason } = registry.check_binary_freshness() {
                     registry.request_stale_exit();
-                    if is_idle(&in_flight, &stdin_buf, &registry) {
+                    if can_exit_stale_idle(&registry, &in_flight, &stdin_buf).await {
                         tracing::info!(
                             %reason,
                             "alan mcp-serve detected stale executable while idle; exiting cleanly"
@@ -754,7 +794,7 @@ where
                     }
                     tracing::debug!(
                         %reason,
-                        "alan mcp-serve detected stale executable while busy; deferring exit until idle"
+                        "alan mcp-serve detected stale executable while active; deferring exit until idle"
                     );
                 }
             }

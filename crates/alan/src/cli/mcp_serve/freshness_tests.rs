@@ -511,3 +511,144 @@ async fn attach_first_alan_start_to_live_canonical_host_still_succeeds_when_bina
     let _ = host_stop_tx.send(());
     let _ = host_task.await;
 }
+
+#[tokio::test]
+async fn live_scoped_canonical_session_defers_stale_exit_until_stopped() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let provider = MockLlmProvider::new();
+    let (paths, _boot_id, host_stop_tx, host_task) = boot_mock_host(runtime.path(), provider).await;
+    let owner = Shell::new(LocalAttachment::new(paths).connect().await.unwrap().root);
+
+    let stale = Arc::new(AtomicBool::new(false));
+    let stale_probe = Arc::clone(&stale);
+    let registry = Arc::new(
+        McpRegistry::with_options(false, Some(PathBuf::from(runtime.path())))
+            .with_binary_freshness(BinaryFreshness::from_probe(move || {
+                if stale_probe.load(Ordering::Acquire) {
+                    FreshnessStatus::Stale {
+                        reason: "simulated update swap".to_string(),
+                    }
+                } else {
+                    FreshnessStatus::Fresh
+                }
+            })),
+    );
+    let (mut writer, mut reader, _sig_tx, server_task) =
+        spawn_mcp_with_interval(&registry, FAST_IDLE_INTERVAL);
+
+    // Open a scoped canonical session via `alan_start`.
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": "alan_start", "arguments": {} }
+        }),
+    )
+    .await;
+    let start_resp = recv_rpc(&mut reader).await;
+    let (start_payload, start_err) = parse_tool_payload(&start_resp);
+    assert!(!start_err, "alan_start failed: {start_payload}");
+    let instance_id = start_payload["instance_id"].as_str().unwrap().to_string();
+    let pid = start_payload["pid"].as_u64().unwrap();
+
+    // Flip binary stale between RPC calls (in_flight is empty, but scoped Process is live).
+    stale.store(true, Ordering::Release);
+    tokio::time::sleep(FAST_IDLE_INTERVAL * 5).await;
+    assert!(
+        !server_task.is_finished(),
+        "stale mcp-serve exited and risked closing a live canonical scoped Process"
+    );
+    let proc_status = String::from_utf8(
+        owner
+            .cat(&format!("/proc/{pid}/status"))
+            .await
+            .expect("scoped Process must still exist on canonical Host"),
+    )
+    .unwrap();
+    assert_eq!(proc_status.trim(), "running");
+
+    // Once the client explicitly stops the scoped session, mcp-serve exits cleanly.
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": { "name": "alan_stop", "arguments": { "instance_id": instance_id } }
+        }),
+    )
+    .await;
+    let stop_resp = recv_rpc(&mut reader).await;
+    let (stop_payload, stop_err) = parse_tool_payload(&stop_resp);
+    assert!(
+        !stop_err && stop_payload["stopped"] == true,
+        "{stop_payload}"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .expect("stale mcp-serve did not exit after scoped session stopped")
+        .unwrap()
+        .unwrap();
+    drop(writer);
+    let _ = host_stop_tx.send(());
+    let _ = host_task.await;
+}
+
+#[tokio::test]
+async fn stale_mcp_serve_exits_once_scoped_session_host_shuts_down() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let provider = MockLlmProvider::new();
+    let (_paths, _boot_id, host_stop_tx, host_task) =
+        boot_mock_host(runtime.path(), provider).await;
+
+    let stale = Arc::new(AtomicBool::new(false));
+    let stale_probe = Arc::clone(&stale);
+    let registry = Arc::new(
+        McpRegistry::with_options(false, Some(PathBuf::from(runtime.path())))
+            .with_binary_freshness(BinaryFreshness::from_probe(move || {
+                if stale_probe.load(Ordering::Acquire) {
+                    FreshnessStatus::Stale {
+                        reason: "simulated update swap".to_string(),
+                    }
+                } else {
+                    FreshnessStatus::Fresh
+                }
+            })),
+    );
+    let (mut writer, mut reader, _sig_tx, server_task) =
+        spawn_mcp_with_interval(&registry, FAST_IDLE_INTERVAL);
+
+    send_rpc(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": { "name": "alan_start", "arguments": {} }
+        }),
+    )
+    .await;
+    let (start_payload, start_err) = parse_tool_payload(&recv_rpc(&mut reader).await);
+    assert!(!start_err, "alan_start failed: {start_payload}");
+
+    stale.store(true, Ordering::Release);
+    tokio::time::sleep(FAST_IDLE_INTERVAL * 4).await;
+    assert!(
+        !server_task.is_finished(),
+        "stale mcp-serve exited while canonical Host and scoped Process were still live"
+    );
+
+    // Simulate Alan.app restarting the old canonical Host after an update.
+    let _ = host_stop_tx.send(());
+    let _ = host_task.await;
+
+    tokio::time::timeout(TEST_TIMEOUT, server_task)
+        .await
+        .expect("stale mcp-serve did not exit after canonical Host shut down")
+        .unwrap()
+        .unwrap();
+    drop(writer);
+}
