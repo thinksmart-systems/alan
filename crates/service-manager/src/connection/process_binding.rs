@@ -279,18 +279,24 @@ impl ConnectionAuthority for ProcessConnection {
                 .await?
         };
         if &captured.identity != identity {
+            let (expected_rev, role_effort) =
+                parse_legacy_account_role_revision(&identity.revision)?;
             let same_non_revision = captured.identity.profile == identity.profile
                 && captured.identity.provider == identity.provider
                 && captured.identity.model == identity.model
                 && captured.identity.credential_ref == identity.credential_ref;
             ensure!(
                 same_non_revision
-                    && revisions_match_ignoring_default_model(
-                        &captured.identity.revision,
-                        &identity.revision,
-                    ),
+                    && (captured.identity.revision == expected_rev
+                        || revisions_match_ignoring_default_model(
+                            &captured.identity.revision,
+                            expected_rev,
+                        )),
                 "captured connection revision unavailable"
             );
+            if let Some(effort) = role_effort {
+                captured.config.model_reasoning_effort = Some(effort);
+            }
             captured.identity.revision = identity.revision.clone();
         }
         if self.allow_profile_switch && is_published_gen {
@@ -873,6 +879,23 @@ fn parse_revision_profile(raw: &str) -> Option<(ConnectionProfile, Option<String
     serde_json::from_str::<ConnectionProfile>(raw)
         .ok()
         .map(|profile| (profile, None))
+}
+
+fn parse_legacy_account_role_revision(
+    revision: &str,
+) -> Result<(&str, Option<alan_llm::ReasoningEffort>)> {
+    let Some(rest) = revision.strip_prefix("default-account:") else {
+        return Ok((revision, None));
+    };
+    if let Some((base, raw_effort)) = rest.rsplit_once(":effort=")
+        && (base.ends_with('}') || base.ends_with(']'))
+    {
+        let effort = raw_effort
+            .parse::<alan_llm::ReasoningEffort>()
+            .map_err(|_| anyhow::anyhow!("admitted generation role reasoning effort is invalid"))?;
+        return Ok((base, Some(effort)));
+    }
+    Ok((rest, None))
 }
 
 fn revisions_match_ignoring_default_model(current: &str, expected: &str) -> bool {

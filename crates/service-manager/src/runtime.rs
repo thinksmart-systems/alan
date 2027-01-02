@@ -185,7 +185,10 @@ impl ServiceManager {
             .agent_config
             .core_config
             .connection_profile
-            .clone();
+            .as_deref()
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+            .map(ToOwned::to_owned);
         let allow_profile_switch = preferred_connection.is_none();
         let connection_service = match config.connection_store.as_ref() {
             Some(bindings) => ConnectionService::open(bindings)?,
@@ -924,6 +927,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
             input_shadow,
         )
         .with_allow_profile_switch(allow_profile_switch)
+        .with_pin_llm_connection(!allow_profile_switch)
         .with_ephemeral_rollout(ephemeral_rollout)
         .with_no_resume_update(no_resume_update)
         .with_resume_rollout_id(resume_rollout_id);

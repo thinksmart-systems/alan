@@ -158,13 +158,17 @@ impl RootAgentTemplate {
             }
             process.memory_store_bound |= self.process.memory_store_bound;
             process.recovery_rollout_path = None;
-            if process
+            if let Some(connection) = process
                 .agent_config
                 .core_config
                 .connection_profile
-                .is_some()
+                .as_deref()
+                .map(str::trim)
+                .filter(|profile| !profile.is_empty())
             {
+                template.llm_connection = connection.to_string();
                 template.allow_profile_switch = false;
+                template.pin_llm_connection = true;
             }
             template.process = process;
         } else {
@@ -195,6 +199,7 @@ impl RootAgentTemplate {
         if let Some(connection) = &options.llm_connection {
             template.llm_connection = connection.clone();
             template.allow_profile_switch = false;
+            template.pin_llm_connection = true;
         }
         if options.external_trigger {
             template.allow_profile_switch = false;

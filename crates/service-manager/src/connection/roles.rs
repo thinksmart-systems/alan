@@ -38,6 +38,23 @@ impl RoleMounts {
         }
     }
 
+    /// Role handles for a Process pinned to an explicit connection profile.
+    ///
+    /// Leaves `root_owned = false` so Connection reloads never replace the
+    /// pinned `/mnt/llm/default` bind with `roles.toml` `[default]`, while
+    /// children still narrow `/mnt/llm/default` fail-closed.
+    pub(crate) fn pinned(
+        llmfs: Arc<alan_llmfs::LlmFs>,
+        configured: &super::store::RolesFile,
+    ) -> Self {
+        Self {
+            llmfs: Some(llmfs),
+            roles: project_roles(configured),
+            root_owned: false,
+            synced_epoch: 0,
+        }
+    }
+
     /// Whether an explicit Connection reload can update this Process's roles.
     pub(crate) fn needs_root_reload_sync(&self, reload_epoch: u64) -> bool {
         self.root_owned && self.synced_epoch != reload_epoch
@@ -193,6 +210,54 @@ pub(crate) fn apply_role_binds(
     roles: &super::store::RolesFile,
 ) {
     RoleMounts::root(llmfs, roles).mount(namespace);
+}
+
+impl super::ConnectionService {
+    /// Build initial runtime role mounts for a Root or top-level session Process.
+    ///
+    /// When `pinned_profile` is `Some`, keeps non-default roles (`system1`,
+    /// `system2`) from `roles.toml` while pinning `default` exclusively to
+    /// `pinned_profile`'s projected account call (or withholding `default` if
+    /// that profile is absent or non-generating).
+    pub(crate) fn root_role_mounts(
+        &self,
+        llmfs: Arc<alan_llmfs::LlmFs>,
+        pinned_profile: Option<&str>,
+    ) -> RoleMounts {
+        let mut roles = self.role_bindings();
+        let Some(profile_id) = pinned_profile else {
+            return RoleMounts::root(llmfs, &roles);
+        };
+        roles.default = self.pinned_default_role_target(profile_id);
+        RoleMounts::pinned(llmfs, &roles)
+    }
+
+    fn pinned_default_role_target(&self, profile_id: &str) -> Option<super::store::RoleTarget> {
+        let connections = self.metadata();
+        let profile = connections.profiles.get(profile_id)?;
+        if !profile.provider.supports_generation() {
+            return None;
+        }
+        let packages = self.package_service();
+        let hydrated = super::provider_packages::hydrate_connections_with_package_defaults(
+            packages.as_deref(),
+            &connections,
+            profile_id,
+        );
+        let hydrated_profile = hydrated.profiles.get(profile_id)?;
+        let settings = crate::connection_profile::normalize_profile_settings(
+            profile.provider,
+            &hydrated_profile.settings,
+        );
+        let model = settings
+            .get("model")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| super::project::fallback_model_for_provider(profile.provider));
+        (!model.is_empty()).then(|| super::store::RoleTarget::account_call(profile_id, &model))
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ pub(crate) struct RootAgentTemplate {
     pub(super) llm_connection: String,
     pub(super) llm_roles: Arc<Mutex<crate::connection::roles::RoleMounts>>,
     pub(crate) allow_profile_switch: bool,
+    pub(crate) pin_llm_connection: bool,
     pub(super) input_shadow: Option<crate::InputShadowSelection>,
     pub(super) task_budget_binding: alan_agent_engine::TaskBudgetBinding,
 }
@@ -55,6 +56,7 @@ impl RootAgentTemplate {
             llm_connection,
             llm_roles: Default::default(),
             allow_profile_switch: false,
+            pin_llm_connection: false,
         }
     }
 
@@ -62,6 +64,18 @@ impl RootAgentTemplate {
     pub(crate) fn with_allow_profile_switch(mut self, allow: bool) -> Self {
         self.allow_profile_switch = allow;
         self
+    }
+
+    /// Keep this Process bound to `llm_connection` instead of `roles.toml` `[default]`.
+    pub(crate) fn with_pin_llm_connection(mut self, pin: bool) -> Self {
+        self.pin_llm_connection = pin;
+        self
+    }
+
+    /// The pinned connection profile ID when this Process opts out of `roles.toml` `[default]`.
+    pub(super) fn pinned_llm_connection(&self) -> Option<&str> {
+        self.pin_llm_connection
+            .then_some(self.llm_connection.as_str())
     }
 
     /// Keep this invocation's rollout out of the `metadata/root-rollout` selector.

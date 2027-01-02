@@ -983,4 +983,5 @@ mod manpages;
 mod root_bindings;
 mod service_activation;
 
+mod pinned_child_roles;
 mod root_abort;

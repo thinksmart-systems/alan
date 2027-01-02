@@ -1,12 +1,33 @@
-use super::{ConnectionStores, chatgpt_auth_manager, require_non_empty};
+use super::{ConnectionStores, require_non_empty};
 use alan_agent_engine::{Config, LlmProvider};
 use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthManager};
+use alan_auth::{ChatgptAuthConfig, ChatgptAuthManager};
 use anyhow::{Context, Result};
 use std::net::IpAddr;
+use std::path::Path;
+
+const VERTEX_DEFAULT_CATALOG_HOST: &str = "https://us-central1-aiplatform.googleapis.com";
 
 /// Verify connectivity and real credential validity for a configured connection profile.
 pub(super) async fn verify_connection_connectivity(
     stores: &ConnectionStores,
+    profile_id: &str,
+    provider: LlmProvider,
+    credential_id: Option<&str>,
+    config: &Config,
+) -> Result<()> {
+    verify_connection_connectivity_with_managed_auth(
+        &stores.managed_auth,
+        profile_id,
+        provider,
+        credential_id,
+        config,
+    )
+    .await
+}
+
+async fn verify_connection_connectivity_with_managed_auth(
+    managed_auth: &Path,
     profile_id: &str,
     provider: LlmProvider,
     credential_id: Option<&str>,
@@ -36,8 +57,8 @@ pub(super) async fn verify_connection_connectivity(
 
     let request = match provider {
         LlmProvider::Chatgpt => {
-            let auth = chatgpt_auth_manager(
-                stores,
+            let auth = ChatgptAuthManager::with_credential_id(
+                ChatgptAuthConfig::with_storage_path(managed_auth.to_path_buf()),
                 credential_id.unwrap_or(alan_auth::DEFAULT_CHATGPT_CREDENTIAL_ID),
             )?
             .request_auth_for_account(config.chatgpt_account_id.as_deref())
@@ -54,7 +75,7 @@ pub(super) async fn verify_connection_connectivity(
             let url = opencode_models_url(&config.openai_chat_completions_compatible_base_url)?;
             let credential_id = credential_id.context("OpenCode OAuth credential ID is missing")?;
             let manager = OpenCodeAuthManager::with_credential_id(
-                OpenCodeAuthConfig::with_storage_path(stores.managed_auth.clone()),
+                OpenCodeAuthConfig::with_storage_path(managed_auth.to_path_buf()),
                 credential_id,
             )?;
             let (token, org_id) = manager.auth_header_parts().await?;
@@ -146,35 +167,29 @@ pub(super) async fn verify_connection_connectivity(
                 let access_token = if let Some(credential_id) = credential_id {
                     alan_auth::google::GoogleAuthManager::with_credential_id(
                         alan_auth::google::GoogleAuthConfig::with_storage_path(
-                            stores.managed_auth.clone(),
+                            managed_auth.to_path_buf(),
                         ),
                         credential_id,
                     )?
                     .access_token()
                     .await?
                 } else {
-                    alan_auth::google::resolve_vertex_access_token(Some(&stores.managed_auth))
+                    alan_auth::google::resolve_vertex_access_token(Some(managed_auth))
                         .await?
                         .access_token
                 };
                 if let Some(project_id) =
                     require_non_empty(&config.google_gemini_generate_content_project_id)
                 {
-                    let location = config.google_gemini_generate_content_location.trim();
-                    let location = if location.is_empty() {
-                        "global"
-                    } else {
-                        location
-                    };
-                    let host = if location == "global" {
-                        "aiplatform.googleapis.com".to_string()
-                    } else {
-                        format!("{location}-aiplatform.googleapis.com")
-                    };
-                    let url = format!(
-                        "https://{host}/v1/projects/{project_id}/locations/{location}/publishers/google/models"
-                    );
-                    client.get(&url).bearer_auth(&access_token)
+                    let url = vertex_adc_catalog_url(
+                        &config.google_gemini_generate_content_location,
+                        require_non_empty(&config.google_gemini_generate_content_base_url)
+                            .as_deref(),
+                    )?;
+                    client
+                        .get(url)
+                        .bearer_auth(&access_token)
+                        .header("x-goog-user-project", project_id)
                 } else {
                     client
                         .get(alan_auth::google::GOOGLE_PROJECTS_URL)
@@ -209,6 +224,32 @@ pub(super) async fn verify_connection_connectivity(
         anyhow::bail!("connection test failed for profile `{profile_id}` (HTTP {status})");
     }
     Ok(())
+}
+
+/// Resolve the Vertex AI Model Garden publisher-models URL for OAuth/ADC probes.
+///
+/// Mirrors `crates/llm/src/google_gemini_generate_content/endpoint.rs`: Vertex
+/// `publishers.models.list` requires a regional `v1beta1` host (`us-central1`
+/// when the profile location is `global` or omitted) plus `x-goog-user-project`.
+fn vertex_adc_catalog_url(location: &str, base_url: Option<&str>) -> Result<reqwest::Url> {
+    let location = location.trim();
+    let default_origin = if location.is_empty() || location.eq_ignore_ascii_case("global") {
+        VERTEX_DEFAULT_CATALOG_HOST.to_string()
+    } else {
+        anyhow::ensure!(
+            location
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "invalid Vertex AI location `{location}`"
+        );
+        format!("https://{location}-aiplatform.googleapis.com")
+    };
+    let origin = base_url
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or(default_origin);
+    reqwest::Url::parse(&format!("{origin}/v1beta1/publishers/google/models"))
+        .with_context(|| format!("invalid Vertex AI catalog URL for origin `{origin}`"))
 }
 
 fn is_custom_endpoint(provider: LlmProvider, config: &Config) -> bool {
@@ -267,49 +308,5 @@ fn opencode_models_url(base: &str) -> Result<reqwest::Url> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn managed_opencode_probe_only_uses_open_code_or_loopback_endpoints() {
-        for (base, expected) in [
-            (
-                "https://opencode.ai/zen/go/v1/",
-                "https://opencode.ai/zen/go/v1/models",
-            ),
-            (
-                "http://127.0.0.1:9010/v1",
-                "http://127.0.0.1:9010/v1/models",
-            ),
-        ] {
-            assert_eq!(opencode_models_url(base).unwrap().as_str(), expected);
-        }
-        for base in [
-            "https://example.test/v1",
-            "http://opencode.ai/v1",
-            "https://opencode.ai:8443/v1",
-            "https://user@opencode.ai/v1",
-            "https://opencode.ai/v1?target=example.test",
-        ] {
-            assert!(opencode_models_url(base).is_err(), "{base}");
-        }
-    }
-
-    #[test]
-    fn custom_endpoint_detection_matches_non_default_urls() {
-        let mut config = Config::default();
-        assert!(!is_custom_endpoint(LlmProvider::OpenAiResponses, &config));
-        assert!(!is_custom_endpoint(
-            LlmProvider::GoogleGeminiGenerateContent,
-            &config
-        ));
-        config.openai_responses_base_url = "http://localhost:8000/v1".to_string();
-        assert!(is_custom_endpoint(LlmProvider::OpenAiResponses, &config));
-        config.google_gemini_generate_content_base_url =
-            Some("https://gemini.proxy.example/v1beta".to_string());
-        assert!(is_custom_endpoint(
-            LlmProvider::GoogleGeminiGenerateContent,
-            &config
-        ));
-    }
-}
+#[path = "test_connectivity_tests.rs"]
+mod tests;
