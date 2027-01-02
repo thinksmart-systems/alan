@@ -11,14 +11,12 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{WindowRect, valid_sys_entry_id};
-
 #[cfg(unix)]
 use serde::de::DeserializeOwned;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -30,9 +28,31 @@ use tokio::sync::Mutex;
 
 #[cfg(unix)]
 use crate::scm_rights::{
-    current_effective_uid, recv_framed_with_fds, send_framed_with_fds,
+    current_effective_uid, open_lock_file_nofollow, recv_framed_with_fds, send_framed_with_fds,
     try_lock_exclusive_nonblocking, verify_peer_uid,
 };
+
+/// Window bounding rectangle in compositor logical coordinates.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn valid_surface_entry_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw != "."
+        && raw != ".."
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains('\0')
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
 
 /// Canonical Shell-only Unix socket filename inside `$XDG_RUNTIME_DIR/alan/sys/`.
 pub const SURFACE_BRIDGE_SOCKET_NAME: &str = "sys-surface-bridge.sock";
@@ -430,7 +450,7 @@ fn validate_protocol_version(version: u32) -> Result<(), SurfaceBridgeError> {
 }
 
 fn validate_entry_id(field: &str, value: &str) -> Result<(), SurfaceBridgeError> {
-    if !valid_sys_entry_id(value) {
+    if !valid_surface_entry_id(value) {
         return Err(SurfaceBridgeError::InvalidMessage(format!(
             "invalid {field}: {value:?}"
         )));
@@ -503,16 +523,9 @@ impl SurfaceBridgeListener {
                 ),
             )));
         }
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)?;
+        let lock_file = open_lock_file_nofollow(&lock_path)?;
         std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))?;
-        if !try_lock_exclusive_nonblocking(lock_file.as_raw_fd())? {
+        if !try_lock_exclusive_nonblocking(lock_file.as_fd())? {
             return Err(SurfaceBridgeError::Io(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
                 format!(
@@ -566,7 +579,7 @@ impl SurfaceBridgeListener {
         &self,
     ) -> Result<(SurfaceBridgeStream, PeerCredentials), SurfaceBridgeError> {
         let (stream, _) = self.listener.accept().await?;
-        let creds = verify_peer_uid(stream.as_raw_fd(), self.expected_uid)?;
+        let creds = verify_peer_uid(&stream, self.expected_uid)?;
         Ok((SurfaceBridgeStream::new(stream, creds), creds))
     }
 }
@@ -627,7 +640,7 @@ impl SurfaceBridgeStream {
 
     /// Wrap an already-connected [`UnixStream`] after verifying same-UID peer credentials.
     pub fn from_unix_stream(stream: UnixStream) -> Result<Self, SurfaceBridgeError> {
-        let creds = verify_peer_uid(stream.as_raw_fd(), current_effective_uid())?;
+        let creds = verify_peer_uid(&stream, current_effective_uid())?;
         Ok(Self::new(stream, creds))
     }
 

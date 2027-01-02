@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use alan_sysfs::{
+use alan_ap::surface_bridge::{
     CompositorToShellMessage, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
     SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
-    SurfaceFrameDescriptor, SysDomain, WindowMeta, WindowRect,
+    SurfaceFrameDescriptor, WindowRect,
 };
 #[cfg(unix)]
-use alan_sysfs::{SurfaceBridgeError, SurfaceBridgeStream};
+use alan_ap::surface_bridge::{SurfaceBridgeError, SurfaceBridgeStream};
 use nsh_core::prelude::*;
 use tokio::sync::{mpsc, watch};
 
@@ -38,7 +38,22 @@ use super::layout::Id;
 pub(crate) const NATIVE_COMPONENT_NAME: &str = "alan/external-window";
 
 const ENV_ALAN_SYSFS_DIR: &str = "ALAN_SYSFS_DIR";
+const SYS_WIN_SOCKET_NAME: &str = "sys-win.sock";
+const SYS_WIN_MOUNT_PATH: &str = "/mnt/sys/win";
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
+
+/// Minimal subset of `/mnt/sys/win/windows/<id>/meta.json` used to enrich tile titles.
+#[cfg(unix)]
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct SysWinMeta {
+    pub id: String,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub focused: bool,
+}
 
 /// Metadata tracked for one live external Wayland window hosted inside `Board`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,7 +278,8 @@ impl ExternalWindowHub {
     }
 
     /// Apply metadata refreshed from `/mnt/sys/win` (`app_id`, `title`, `focused`).
-    pub(crate) fn apply_window_metadata(&self, metas: &[WindowMeta]) {
+    #[cfg(unix)]
+    pub(crate) fn apply_window_metadata(&self, metas: &[SysWinMeta]) {
         let mut changed = false;
         {
             let mut st = self.lock_state();
@@ -498,7 +514,7 @@ impl ExternalWindowClient {
                         if let Some(wid) = new_wid
                             && let Some(win_sock) = inbound_bridge_path
                                 .parent()
-                                .map(|dir| dir.join(SysDomain::Win.socket_filename()))
+                                .map(|dir| dir.join(SYS_WIN_SOCKET_NAME))
                                 .filter(|p| p.exists())
                         {
                             let hub_clone = Arc::clone(&inbound_hub);
@@ -583,7 +599,7 @@ impl ExternalWindowClient {
 
 /// Fetch `/mnt/sys/win/windows/<window_id>/meta.json` over `sys-win.sock` to enrich tile titles.
 #[cfg(unix)]
-async fn fetch_sys_win_meta(win_sock: &Path, window_id: &str) -> Option<WindowMeta> {
+async fn fetch_sys_win_meta(win_sock: &Path, window_id: &str) -> Option<SysWinMeta> {
     use alan_ap::{Fid, FileServer, ImportedFileServer, OpenMode};
     use tokio::io::BufReader;
     use tokio::net::UnixStream;
@@ -723,7 +739,7 @@ pub(super) fn tile_title(window_id: &str) -> String {
 pub(super) fn tile_app_id(window_id: &str) -> String {
     match hub().window_entry(window_id) {
         Some(entry) if !entry.app_id.is_empty() => entry.app_id,
-        _ => SysDomain::Win.mount_path().to_string(),
+        _ => SYS_WIN_MOUNT_PATH.to_string(),
     }
 }
 

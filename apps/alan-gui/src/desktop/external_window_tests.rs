@@ -8,7 +8,7 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_sysfs::{
+use alan_ap::surface_bridge::{
     CompositorToShellMessage, PopupSurfaceState, RoutedInputEvent, SURFACE_BRIDGE_PROTOCOL_VERSION,
     ShellToCompositorMessage, SurfaceBridgeListener, SurfaceBufferKind, SurfaceFrameDescriptor,
     SurfacePixelFormat, WindowRect,

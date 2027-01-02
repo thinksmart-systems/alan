@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use alan_sysfs::{
+use alan_ap::surface_bridge::{
     DmaBufPlane, MAX_ROUTED_TEXT_BYTES, RoutedInputEvent, SurfaceBufferKind,
     SurfaceFrameDescriptor, SurfacePixelFormat,
 };
@@ -333,7 +333,40 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
             planes,
         } => {
             let display = picture.display();
-            match build_dmabuf_texture(&display, &desc, *fourcc, *modifier, planes, frame.fds) {
+            match build_dmabuf_texture(
+                &display,
+                &desc,
+                *fourcc,
+                *modifier,
+                planes,
+                frame.fds,
+                window_id.clone(),
+                seq,
+            ) {
+                Ok(texture) => {
+                    privacy_banner.set_visible(false);
+                    picture.set_paintable(Some(&texture));
+                    // `ReleaseFrame` is intentionally deferred to `build_with_release_func` so
+                    // `alan-comp` holds the compositor's client buffer reference alive until GTK
+                    // finishes sampling the imported DMA-BUF texture.
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        window_id = %window_id,
+                        seq,
+                        %err,
+                        "DMA-BUF texture import failed for external window"
+                    );
+                    let _ = hub().send_release_frame(window_id, seq);
+                }
+            }
+        }
+        SurfaceBufferKind::Shm {
+            stride,
+            offset,
+            size,
+        } => {
+            match build_shm_texture(&desc, *stride, *offset, *size, frame.fds) {
                 Ok(texture) => {
                     privacy_banner.set_visible(false);
                     picture.set_paintable(Some(&texture));
@@ -343,34 +376,19 @@ fn apply_frame(picture: &gtk::Picture, privacy_banner: &gtk::Label, frame: Incom
                         window_id = %window_id,
                         seq,
                         %err,
-                        "DMA-BUF texture import failed for external window"
+                        "SHM texture import failed for external window"
                     );
                 }
             }
+            let _ = hub().send_release_frame(window_id, seq);
         }
-        SurfaceBufferKind::Shm {
-            stride,
-            offset,
-            size,
-        } => match build_shm_texture(&desc, *stride, *offset, *size, frame.fds) {
-            Ok(texture) => {
-                privacy_banner.set_visible(false);
-                picture.set_paintable(Some(&texture));
-            }
-            Err(err) => {
-                tracing::warn!(
-                    window_id = %window_id,
-                    seq,
-                    %err,
-                    "SHM texture import failed for external window"
-                );
-            }
-        },
     }
-
-    let _ = hub().send_release_frame(window_id, seq);
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps directly onto gdk::DmabufTextureBuilder fields plus release callback identity"
+)]
 fn build_dmabuf_texture(
     display: &gdk::Display,
     desc: &SurfaceFrameDescriptor,
@@ -378,6 +396,8 @@ fn build_dmabuf_texture(
     modifier: u64,
     planes: &[DmaBufPlane],
     fds: Vec<OwnedFd>,
+    release_window_id: String,
+    release_seq: u64,
 ) -> anyhow::Result<gdk::Texture> {
     anyhow::ensure!(
         !planes.is_empty() && planes.len() == fds.len(),
@@ -412,9 +432,15 @@ fn build_dmabuf_texture(
     }
 
     // SAFETY: All plane fds, offsets, strides, fourcc, and modifier were validated above, and
-    // the release closure retains `fds` until GTK finalizes the texture.
-    let texture = unsafe { builder.build_with_release_func(move || drop(fds)) }
-        .map_err(|err| anyhow::anyhow!("gdk_dmabuf_texture_builder_build failed: {err}"))?;
+    // the release closure retains `fds` until GTK finalizes the texture and then sends
+    // `ReleaseFrame` back to `alan-comp`.
+    let texture = unsafe {
+        builder.build_with_release_func(move || {
+            drop(fds);
+            let _ = hub().send_release_frame(release_window_id, release_seq);
+        })
+    }
+    .map_err(|err| anyhow::anyhow!("gdk_dmabuf_texture_builder_build failed: {err}"))?;
     Ok(texture)
 }
 

@@ -15,8 +15,14 @@
 
 mod actor;
 pub mod reference;
+#[cfg(all(unix, feature = "surface-bridge"))]
+mod scm_rights;
 mod server;
 mod stream;
+#[cfg(feature = "surface-bridge")]
+pub mod surface_bridge;
+#[cfg(all(test, unix, feature = "surface-bridge"))]
+mod surface_bridge_tests;
 mod types;
 mod version;
 mod wire;

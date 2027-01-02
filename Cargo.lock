@@ -175,8 +175,10 @@ version = "0.1.15"
 dependencies = [
  "async-trait",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.26",
  "tokio",
 ]
@@ -463,7 +465,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "libc",
  "serde",
  "serde_json",
  "tempfile",

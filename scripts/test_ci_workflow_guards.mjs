@@ -406,7 +406,7 @@ test('Classify changed paths handles single-commit and multi-commit linear push 
     ios: 'true',
   });
 
-  // Standalone alan-comp change triggers comp only; shared crates/sysfs triggers rust, gui, and comp.
+  // Standalone alan-comp change triggers comp only; shared crates/sysfs triggers rust and comp.
   const cComp = commitFiles(repo, { 'apps/alan-comp/src/main.rs': 'fn main() {}\n' }, 'comp only');
   assert.deepEqual(runClassify(repo, { eventName: 'push', baseSha: mqRenamed, headSha: cComp }), {
     ...ALL_FALSE,
@@ -416,7 +416,6 @@ test('Classify changed paths handles single-commit and multi-commit linear push 
   assert.deepEqual(runClassify(repo, { eventName: 'push', baseSha: cComp, headSha: cSysfs }), {
     ...ALL_FALSE,
     rust: 'true',
-    gui: 'true',
     comp: 'true',
   });
 });

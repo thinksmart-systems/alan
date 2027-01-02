@@ -6,6 +6,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = []
+surface-bridge = ["dep:rustix"]
+
 [dependencies]
 async-trait.workspace = true
 serde.workspace = true
@@ -13,8 +17,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", optional = true, features = ["fs", "net", "process"] }
+
 [dev-dependencies]
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

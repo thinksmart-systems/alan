@@ -3,19 +3,18 @@
 #![allow(clippy::expect_used, reason = "unit/integration test assertions")]
 
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
 
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 
-use crate::WindowRect;
 use crate::surface_bridge::{
     CompositorToShellMessage, DmaBufPlane, MAX_ROUTED_TEXT_BYTES, MAX_SURFACE_BRIDGE_FDS,
     MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
     SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
     SurfaceBridgeError, SurfaceBridgeListener, SurfaceBridgeStream, SurfaceBufferKind,
-    SurfaceFrameDescriptor, SurfacePixelFormat,
+    SurfaceFrameDescriptor, SurfacePixelFormat, WindowRect,
 };
 
 fn make_short_socket_dir() -> TempDir {
@@ -25,7 +24,7 @@ fn make_short_socket_dir() -> TempDir {
         .unwrap_or_else(|err| panic!("create short /tmp socket dir: {err}"))
 }
 
-fn is_fd_cloexec(fd: std::os::fd::RawFd) -> bool {
+fn is_fd_cloexec(fd: BorrowedFd<'_>) -> bool {
     // Delegate to `scm_rights::is_cloexec` so tests remain 100% safe Rust.
     crate::scm_rights::is_cloexec(fd).unwrap_or(false)
 }
@@ -120,7 +119,7 @@ async fn shm_frame_round_trip_transfers_real_fd_with_cloexec_and_pixel_bytes() {
     assert_eq!(recv_frame, frame);
     assert_eq!(recv_fds.len(), 1);
     assert!(
-        is_fd_cloexec(recv_fds[0].as_raw_fd()),
+        is_fd_cloexec(recv_fds[0].as_fd()),
         "received SCM_RIGHTS fd must have FD_CLOEXEC set"
     );
 
@@ -253,8 +252,8 @@ async fn shm_frame_round_trip_transfers_real_fd_with_cloexec_and_pixel_bytes() {
         .expect("recv 2-plane");
     assert_eq!(got_dma, dmabuf_frame);
     assert_eq!(dma_fds.len(), 2);
-    assert!(is_fd_cloexec(dma_fds[0].as_raw_fd()));
-    assert!(is_fd_cloexec(dma_fds[1].as_raw_fd()));
+    assert!(is_fd_cloexec(dma_fds[0].as_fd()));
+    assert!(is_fd_cloexec(dma_fds[1].as_fd()));
 
     // Closing the server yields clean `SurfaceBridgeError::Closed`.
     drop(server);

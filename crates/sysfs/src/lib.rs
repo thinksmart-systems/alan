@@ -12,16 +12,11 @@
 
 pub mod compositor;
 pub mod display;
-#[cfg(unix)]
-mod scm_rights;
 pub mod server;
 #[cfg(unix)]
 pub mod service;
-pub mod surface_bridge;
 pub mod util;
 
-#[cfg(all(test, unix))]
-mod surface_bridge_tests;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +27,14 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use alan_ap::surface_bridge::{
+    self, CompositorToShellMessage, DmaBufPlane, MAX_ROUTED_TEXT_BYTES, MAX_SURFACE_BRIDGE_FDS,
+    MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
+    SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
+    SurfaceBridgeError, SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat, WindowRect,
+};
+#[cfg(unix)]
+pub use alan_ap::surface_bridge::{PeerCredentials, SurfaceBridgeListener, SurfaceBridgeStream};
 pub use compositor::{
     ClipboardControlCommand, ClipboardNode, CompositorDomainServers, DisplayControlCommand,
     InputControlCommand, InputNode, SecurityControlCommand, SecurityNode, SysClipboardDomain,
@@ -42,14 +45,6 @@ pub use display::{DisplayNode, SysDisplayDomain};
 pub use server::{MAX_SYSFS_CTL_BYTES, SysDomainFs, SysDomainTree, SysNodeSpec};
 #[cfg(unix)]
 pub use service::AlanSysCompositorService;
-pub use surface_bridge::{
-    CompositorToShellMessage, DmaBufPlane, MAX_ROUTED_TEXT_BYTES, MAX_SURFACE_BRIDGE_FDS,
-    MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
-    SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
-    SurfaceBridgeError, SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat,
-};
-#[cfg(unix)]
-pub use surface_bridge::{PeerCredentials, SurfaceBridgeListener, SurfaceBridgeStream};
 
 /// Authoritative OS secure-input posture (password fields, PIN prompts, hardware auth modals).
 ///
@@ -284,15 +279,6 @@ impl SysEventLog {
     pub fn byte_len(&self) -> u64 {
         self.stream.len_sync()
     }
-}
-
-/// Window bounding rectangle in compositor logical coordinates.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WindowRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
 }
 
 /// Per-window Privacy Shield posture (`PasswordInput` is compositor-owned and non-downgradable).
