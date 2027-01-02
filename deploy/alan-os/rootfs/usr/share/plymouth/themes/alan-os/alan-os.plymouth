@@ -1,0 +1,49 @@
+[Plymouth Theme]
+Name=AlanOS
+Description=Minimal dark AlanOS boot splash matching #0c0e11 greeter and compositor backdrop
+ModuleName=two-step
+
+[two-step]
+ImageDir=/usr/share/plymouth/themes/alan-os
+HorizontalAlignment=.5
+VerticalAlignment=.5
+WatermarkHorizontalAlignment=.5
+WatermarkVerticalAlignment=.5
+Transition=none
+TransitionDuration=0.0
+BackgroundStartColor=0x0c0e11
+BackgroundEndColor=0x0c0e11
+ProgressBarBackgroundColor=0x1e2430
+ProgressBarForegroundColor=0x97baff
+MessageBelowAnimation=true
+UseFirmwareBackground=false
+
+[boot-up]
+UseEndAnimation=false
+
+[shutdown]
+UseEndAnimation=false
+
+[reboot]
+UseEndAnimation=false
+
+[updates]
+SuppressMessages=true
+ProgressBarShowPercentComplete=false
+UseProgressBar=true
+Title=Updating AlanOS...
+SubTitle=Do not turn off your computer
+
+[system-upgrade]
+SuppressMessages=true
+ProgressBarShowPercentComplete=false
+UseProgressBar=true
+Title=Upgrading AlanOS...
+SubTitle=Do not turn off your computer
+
+[firmware-upgrade]
+SuppressMessages=true
+ProgressBarShowPercentComplete=false
+UseProgressBar=true
+Title=Upgrading Firmware...
+SubTitle=Do not turn off your computer

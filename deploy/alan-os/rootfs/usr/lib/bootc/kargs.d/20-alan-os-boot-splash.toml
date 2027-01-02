@@ -1,0 +1,4 @@
+# Immutable bootc kernel arguments drop-in for flicker-free AlanOS boot splash (ADR-0076).
+# Keeps the firmware framebuffer quiet through Plymouth (#0c0e11) until `alan-comp`
+# presents its first DRM frame and runs `plymouth quit --retain-splash`.
+kargs = ["quiet", "splash", "vt.global_cursor_default=0"]
