@@ -132,7 +132,8 @@ impl OpenMode {
 pub struct Stat {
     pub name: String,
     pub qid: Qid,
-    /// Byte length for files; for streams, the highest offset currently retained.
+    /// Byte length for files. For streams, the highest offset currently retained.
+    /// Directory listings can have zero reported length. Read to EOF to list them.
     pub length: u64,
     /// Whether a regular file is executable.
     #[serde(default)]

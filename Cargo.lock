@@ -262,6 +262,7 @@ dependencies = [
  "async-trait",
  "libc",
  "proptest",
+ "rustix",
  "tempfile",
  "tokio",
 ]
