@@ -341,7 +341,7 @@ fn is_malformed_empty_address(lower: &str) -> bool {
 }
 
 fn is_progress_inspection(lower: &str) -> bool {
-    [
+    let has_cue = [
         "做到哪",
         "进度",
         "进展",
@@ -370,7 +370,8 @@ fn is_progress_inspection(lower: &str) -> bool {
         } else {
             lower.contains(cue)
         }
-    })
+    });
+    has_cue || ((lower.contains("how is ") || lower.contains("how's ")) && lower.contains("going"))
 }
 
 fn classify_requested_access(lower: &str) -> PlanAccess {
@@ -621,11 +622,13 @@ fn extract_mentions(
         }
         if let Some((name, is_stream)) = extract_framed_unresolved_name(lower) {
             let block = classify_unresolved_name(snapshot, name, is_stream);
-            return MentionExtraction {
-                targets,
-                ambiguity: Some(block),
-                is_multi_goal: false,
-            };
+            if matches!(block.0, BlockReason::SimilarNames) {
+                return MentionExtraction {
+                    targets,
+                    ambiguity: Some(block),
+                    is_multi_goal: false,
+                };
+            }
         }
     }
 

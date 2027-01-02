@@ -88,8 +88,8 @@ pub struct ResumeSessionRequest {
     pub open: OpenSessionRequest,
 }
 
-/// One confirmed scoped launch with a fresh input and grant. No mount list, posture or existing
-/// Process may be supplied by this operation.
+/// One confirmed or saved-grant-covered scoped launch with a fresh input.
+/// No arbitrary mount list, posture or existing Process may be supplied by this operation.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StartProject {
@@ -101,16 +101,57 @@ pub(super) struct StartProject {
     inode: u64,
     goal: String,
     #[serde(default)]
+    access: Option<HostMountAccess>,
+    #[serde(default)]
+    saved_grant_id: Option<String>,
+    #[serde(default)]
+    saved_grant_revision: Option<u64>,
+    #[serde(default)]
     interrupted: Option<(alan_agent_protocol::continuity::DecisionRef, String)>,
 }
 
+fn saved_grant_store(defaults: &SessionDefaults) -> Result<crate::SavedProjectGrantStore> {
+    if let Some(store) = &defaults.store {
+        return Ok(crate::SavedProjectGrantStore::from_path(
+            store.host_mount_grants()?,
+        ));
+    }
+    crate::SavedProjectGrantStore::system()
+}
+
+fn access_covered(granted: HostMountAccess, requested: HostMountAccess) -> bool {
+    matches!(
+        (granted, requested),
+        (HostMountAccess::ReadWrite, _) | (HostMountAccess::ReadOnly, HostMountAccess::ReadOnly)
+    )
+}
+
 impl StartProject {
+    fn effective_access(&self) -> HostMountAccess {
+        match self.access {
+            Some(access) => access,
+            None if self.saved_grant_id.is_some() => HostMountAccess::ReadOnly,
+            None => HostMountAccess::ReadWrite,
+        }
+    }
+
+    fn saved_grant_pair(&self) -> Result<Option<(String, u64)>> {
+        match (&self.saved_grant_id, self.saved_grant_revision) {
+            (Some(id), Some(rev)) => Ok(Some((id.clone(), rev))),
+            (None, None) => Ok(None),
+            _ => anyhow::bail!("Saved grant launch requires both id and revision."),
+        }
+    }
+
     fn verify(&self, defaults: &SessionDefaults) -> Result<()> {
+        let saved = self.saved_grant_pair()?;
         Self::verify_binding(
             defaults,
             &self.directory,
             &self.project_key,
             (self.device, self.inode),
+            self.effective_access(),
+            saved.as_ref().map(|(id, rev)| (id.as_str(), *rev)),
         )
     }
 
@@ -119,6 +160,8 @@ impl StartProject {
         dir: &std::path::Path,
         project_key: &str,
         identity: (u64, u64),
+        requested_access: HostMountAccess,
+        saved_grant: Option<(&str, u64)>,
     ) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let projects = defaults
@@ -133,11 +176,31 @@ impl StartProject {
         );
         let binding = resolve_bound_project(&projects, dir)?.context("Project no longer bound")?;
         ensure!(
-            binding.project_key == project_key
-                && binding.canonical_root_path == *dir
-                && binding.grant_ref.is_none(),
+            binding.project_key == project_key && binding.canonical_root_path == *dir,
             "Binding or access changed. Review the project again."
         );
+        if let Some((grant_id, expected_rev)) = saved_grant {
+            ensure!(
+                binding.grant_ref.as_deref() == Some(grant_id),
+                "Binding grant changed. Review the project again."
+            );
+            let record = saved_grant_store(defaults)?.revalidate_grant(grant_id)?;
+            ensure!(
+                record.canonical_path == *dir
+                    && (record.dev, record.ino) == identity
+                    && record.revision == expected_rev,
+                "Saved grant changed or revoked. Review the project again."
+            );
+            ensure!(
+                access_covered(record.access, requested_access),
+                "Saved grant is read-only and does not cover write access."
+            );
+        } else {
+            ensure!(
+                binding.grant_ref.is_none(),
+                "Binding or access changed. Review the project again."
+            );
+        }
         Ok(())
     }
 
@@ -166,9 +229,15 @@ impl StartProject {
         grants: &[HostProjectMount],
     ) -> Result<Vec<u8>> {
         use alan_agent_protocol::{InputIntent, InputMode, InputSource, UserInputRecord};
+        let expected_access = self.effective_access();
         self.verify(defaults)?;
         ensure!(
-            matches!(grants, [g] if g.host_path == self.directory && mounts.process_can_write_grant(pid,&g.grant.id)),
+            matches!(grants, [g] if g.host_path == self.directory
+            && mounts.process_holds_grant(pid, &g.grant.id)
+            && match expected_access {
+                HostMountAccess::ReadWrite => mounts.process_can_write_grant(pid, &g.grant.id),
+                HostMountAccess::ReadOnly => !mounts.process_can_write_grant(pid, &g.grant.id),
+            }),
             "Reviewed mount unavailable"
         );
         self.continuation(defaults)?;
@@ -181,12 +250,19 @@ impl StartProject {
 }
 
 type Outcome = std::result::Result<OpenedSession, String>;
+type StartedRecord = (
+    OpenedSession,
+    u64,
+    u64,
+    HostMountAccess,
+    Option<(String, u64)>,
+);
 #[derive(Default)]
 pub(super) struct SessionOperations {
     resumes: std::collections::HashMap<Uuid, (ResumeSessionRequest, Outcome)>,
     // None reserves an admitted attempt, including an ambiguous failure.
     // Keep only the confirmed mount receipt and directory identity, never the goal.
-    started: std::collections::HashMap<Uuid, Option<(OpenedSession, u64, u64)>>,
+    started: std::collections::HashMap<Uuid, Option<StartedRecord>>,
 }
 
 impl SessionOperations {
@@ -199,6 +275,8 @@ impl SessionOperations {
     ) -> LocalResponse {
         let id = r.submission_id;
         let identity = (r.device, r.inode);
+        let access = r.effective_access();
+        let saved_pair = r.saved_grant_pair();
         let result = async {
             ensure!(
                 r.boot_id == boot && !id.is_nil(),
@@ -208,6 +286,10 @@ impl SessionOperations {
                 !r.goal.trim().is_empty() && r.goal.len() <= 4096,
                 "Enter a goal up to 4096 bytes"
             );
+            let saved = saved_pair
+                .as_ref()
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?
+                .clone();
             r.verify(defaults)?;
             ensure!(self.started.len() < 1024, "Project start limit reached");
             ensure!(
@@ -220,9 +302,9 @@ impl SessionOperations {
                 ephemeral_rollout: Some(false),
                 host_mounts: vec![SessionMountSpec {
                     host_path: r.directory.clone(),
-                    access: HostMountAccess::ReadWrite,
-                    saved_grant_id: None,
-                    saved_grant_revision: None,
+                    access,
+                    saved_grant_id: saved.as_ref().map(|(gid, _)| gid.clone()),
+                    saved_grant_revision: saved.as_ref().map(|(_, rev)| *rev),
                 }],
                 ..Default::default()
             };
@@ -231,9 +313,13 @@ impl SessionOperations {
         }
         .await;
         let mut response = opened_response(boot, result);
-        if let Some(opened) = &response.session {
-            self.started
-                .insert(id, Some((opened.clone(), identity.0, identity.1)));
+        if let Some(opened) = &response.session
+            && let Ok(saved) = saved_pair
+        {
+            self.started.insert(
+                id,
+                Some((opened.clone(), identity.0, identity.1, access, saved)),
+            );
         }
         response.operation_id = Some(id);
         response
@@ -262,13 +348,17 @@ impl SessionOperations {
         defaults: &SessionDefaults,
         mounts: &alan_service_manager::HostMountService,
     ) -> Option<OpenedSession> {
-        let (session, device, inode) = self.started.get(&id)?.as_ref()?;
+        let (session, device, inode, access, saved) = self.started.get(&id)?.as_ref()?;
         let [mount] = session.grants.as_slice() else {
             return None;
         };
-        if session.boot_id != boot
-            || !mounts.process_can_write_grant(Pid::new(session.pid), &mount.grant.id)
-        {
+        let pid = Pid::new(session.pid);
+        let mount_ok = mounts.process_holds_grant(pid, &mount.grant.id)
+            && match access {
+                HostMountAccess::ReadWrite => mounts.process_can_write_grant(pid, &mount.grant.id),
+                HostMountAccess::ReadOnly => !mounts.process_can_write_grant(pid, &mount.grant.id),
+            };
+        if session.boot_id != boot || !mount_ok {
             return None;
         }
         StartProject::verify_binding(
@@ -276,6 +366,8 @@ impl SessionOperations {
             &mount.host_path,
             session.project_key.as_deref()?,
             (*device, *inode),
+            *access,
+            saved.as_ref().map(|(gid, rev)| (gid.as_str(), *rev)),
         )
         .ok()?;
         Some(session.clone())
@@ -496,39 +588,75 @@ fn read_history(
     question: bool,
 ) -> Option<String> {
     let projects = defaults.store.as_ref()?.projects().ok()?;
-    let current = || {
+    let current = || -> Option<Vec<String>> {
         let binding =
             alan_agent_engine::load_project_binding(&projects, &decision.project_key).ok()??;
         let dir = &binding.canonical_root_path;
         if !dir.is_dir() || resolve_bound_project(&projects, dir).ok()?? != binding {
             return None;
         }
+        let meta = dir.metadata().ok()?;
+        let mut candidates = Vec::new();
         if let Some(grant) = &binding.grant_ref {
-            let record = crate::SavedProjectGrantStore::system()
+            let record = saved_grant_store(defaults)
                 .ok()?
                 .revalidate_grant(grant)
                 .ok()?;
             if record.canonical_path != *dir {
                 return None;
             }
+            let saved = Some((grant.clone(), record.revision));
+            let accesses: &[HostMountAccess] = match record.access {
+                HostMountAccess::ReadWrite => {
+                    &[HostMountAccess::ReadWrite, HostMountAccess::ReadOnly]
+                }
+                HostMountAccess::ReadOnly => &[HostMountAccess::ReadOnly],
+            };
+            for &access in accesses {
+                // Match both saved-grant activations and legacy direct mounts.
+                for saved_opt in [saved.clone(), None] {
+                    let key = mount_identity(dir, &meta, access, saved_opt);
+                    if let Ok(id) = session_identity(
+                        &[key],
+                        Some(dir),
+                        &Some(binding.project_key.clone()),
+                        &binding.grant_ref,
+                    ) {
+                        candidates.push(id);
+                    }
+                }
+            }
+        } else {
+            for access in [HostMountAccess::ReadWrite, HostMountAccess::ReadOnly] {
+                let key = mount_identity(dir, &meta, access, None);
+                if let Ok(id) = session_identity(
+                    &[key],
+                    Some(dir),
+                    &Some(binding.project_key.clone()),
+                    &binding.grant_ref,
+                ) {
+                    candidates.push(id);
+                }
+            }
         }
-        let key = mount_identity(dir, &dir.metadata().ok()?, HostMountAccess::ReadWrite, None);
-        session_identity(
-            &[key],
-            Some(dir),
-            &Some(binding.project_key),
-            &binding.grant_ref,
-        )
-        .ok()
+        Some(candidates)
     };
-    let key = current()?;
+    let keys = current()?;
     let read = if question {
         alan_service_manager::recorded_project_question
     } else {
         alan_service_manager::recorded_project_reply
     };
-    let reply = read(defaults.process.store_bindings.as_ref()?, &key, decision)?;
-    (current()? == key).then_some(reply)
+    let bindings = defaults.process.store_bindings.as_ref()?;
+    let mut matched = None;
+    for key in &keys {
+        if let Some(reply) = read(bindings, key, decision) {
+            matched = Some((key.clone(), reply));
+            break;
+        }
+    }
+    let (matched_key, reply) = matched?;
+    current()?.contains(&matched_key).then_some(reply)
 }
 
 async fn open_session_inner(
@@ -593,11 +721,11 @@ async fn open_session_inner(
     let mut cwd_mount = None;
     for spec in request.host_mounts {
         if let Some(grant_id) = spec.saved_grant_id {
-            let record = crate::SavedProjectGrantStore::system()?.revalidate_grant(&grant_id)?;
+            let record = saved_grant_store(defaults)?.revalidate_grant(&grant_id)?;
             ensure!(
                 spec.saved_grant_revision
                     .is_none_or(|r| r == record.revision)
-                    && spec.access == record.access
+                    && access_covered(record.access, spec.access)
                     && crate::host_mounts::canonical_host_path(&spec.host_path)?
                         == record.canonical_path,
                 "saved grant changed before session open"
@@ -614,7 +742,7 @@ async fn open_session_inner(
             }
             canonical_mounts.push((
                 record.canonical_path,
-                record.access,
+                spec.access,
                 Some((grant_id, record.revision)),
             ));
         } else {
@@ -664,7 +792,7 @@ async fn open_session_inner(
     let reviewed = if let Some(r) = &start {
         ensure!(
             project_key.as_ref() == Some(&r.project_key)
-                && project_grant_ref.is_none()
+                && project_grant_ref == r.saved_grant_id
                 && selected.as_ref() == Some(&r.directory),
             "Project changed before launch"
         );
@@ -685,6 +813,11 @@ async fn open_session_inner(
         let prepared = grants.clone();
         let mounts = host_mount.clone();
         let specs = std::mem::take(&mut canonical_mounts);
+        let grant_store_path = defaults
+            .store
+            .as_ref()
+            .map(|s| s.host_mount_grants())
+            .transpose()?;
         options = options.with_session_project(
             move |pid| {
                 use std::os::unix::fs::MetadataExt;
@@ -697,7 +830,14 @@ async fn open_session_inner(
                         "Reviewed directory changed"
                     );
                     key.push(mount_identity(&canonical, &meta, access, saved.clone()));
-                    let grant = activate(&mounts, pid, canonical.clone(), access, saved)?;
+                    let grant = activate(
+                        &mounts,
+                        pid,
+                        canonical.clone(),
+                        access,
+                        saved,
+                        grant_store_path.as_deref(),
+                    )?;
                     let after = canonical.metadata()?;
                     ensure!(
                         after.dev() == meta.dev() && after.ino() == meta.ino(),
@@ -727,8 +867,20 @@ async fn open_session_inner(
     }
     let session = service_manager.open_session(options).await?;
     let mut grants = std::mem::take(&mut *grants.lock().unwrap_or_else(|e| e.into_inner()));
+    let grant_store_path = defaults
+        .store
+        .as_ref()
+        .map(|s| s.host_mount_grants())
+        .transpose()?;
     for (canonical, access, saved) in canonical_mounts {
-        match activate(&host_mount, session.pid, canonical, access, saved) {
+        match activate(
+            &host_mount,
+            session.pid,
+            canonical,
+            access,
+            saved,
+            grant_store_path.as_deref(),
+        ) {
             Ok(mounted) => grants.push(mounted),
             Err(error) => {
                 let _ = service_manager.close_session(session.pid).await;
@@ -802,11 +954,17 @@ fn activate(
     canonical: PathBuf,
     access: HostMountAccess,
     saved_grant_id: Option<(String, u64)>,
+    grant_store_path: Option<&std::path::Path>,
 ) -> Result<HostProjectMount> {
     let grant = if let Some((grant_id, revision)) = saved_grant_id {
-        crate::SavedProjectGrantStore::system()?.activate_at_revision(
+        let store = match grant_store_path {
+            Some(path) => crate::SavedProjectGrantStore::from_path(path),
+            None => crate::SavedProjectGrantStore::system()?,
+        };
+        store.activate_at_revision_with_access(
             &grant_id,
             Some(revision),
+            Some(access),
             host_mount,
             pid,
         )?

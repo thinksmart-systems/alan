@@ -339,6 +339,8 @@ pub struct SavedGrantDto {
     pub canonical_path: PathBuf,
     pub access: String,
     #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
     pub revoked: bool,
 }
 

@@ -19,9 +19,32 @@ use crate::{
 mod baseline_tests;
 pub(crate) mod candidate;
 #[cfg(test)]
+mod dispatch_tests;
+#[cfg(test)]
 mod shadow_tests;
 
 const MAX_SHADOW_OBSERVATIONS: usize = 32;
+
+/// Controls whether qualified P9 planning executes or rolls back to P8 legacy
+/// rules in shadow-compare mode without losing accepted work or receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanningMode {
+    Autonomous,
+    LegacyRulesOnly,
+}
+
+impl PlanningMode {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("ALAN_ROOT_PLANNING")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("legacy" | "shadow" | "off" | "0") => Self::LegacyRulesOnly,
+            _ => Self::Autonomous,
+        }
+    }
+}
 
 /// High-level action proposed for a single Root composer submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

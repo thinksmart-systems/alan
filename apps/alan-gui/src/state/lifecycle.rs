@@ -771,6 +771,15 @@ impl Store {
         })
     }
 
+    pub(crate) fn bound_project_label(&self, key: &str, dir: &Path) -> Option<String> {
+        self.projects.with(|ps| {
+            self.saved_grants.with(|gs| {
+                crate::client::ProjectStart::bound_project_with_active_grant(key, dir, ps, gs)
+                    .map(|p| p.decision_label(ps))
+            })
+        })
+    }
+
     fn project_for_instance(&self, key: &str) -> Option<ProjectRecordDto> {
         self.instances.with(|list| {
             self.projects.with(|projects| {

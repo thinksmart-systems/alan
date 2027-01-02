@@ -25,10 +25,20 @@ pub(crate) fn root(store: Store) -> Option<String> {
 }
 
 fn current(store: Store, boot: &str, key: &str, dir: &Path) -> Option<(u64, u64)> {
+    current_for_grant(store, boot, key, dir, None)
+}
+
+fn current_for_grant(
+    store: Store,
+    boot: &str,
+    key: &str,
+    dir: &Path,
+    expected_grant: Option<&str>,
+) -> Option<(u64, u64)> {
     if root(store).as_deref() != Some(boot)
-        || store
-            .projects
-            .with_untracked(|list| ProjectStart::bound_project(key, dir, list).is_none())
+        || store.projects.with_untracked(|list| {
+            ProjectStart::bound_project_for_grant(key, dir, expected_grant, list).is_none()
+        })
     {
         return None;
     }
@@ -50,9 +60,21 @@ pub(crate) fn choose_goal(
     goal: String,
     interrupted: Option<(alan_agent_protocol::continuity::DecisionRef, String)>,
 ) {
+    let _ = choose_goal_with_access(store, boot, key, dir, goal, None, interrupted);
+}
+
+pub(crate) fn choose_goal_with_access(
+    store: Store,
+    boot: &str,
+    key: &str,
+    dir: &Path,
+    goal: String,
+    access: Option<plan::PlanAccess>,
+    interrupted: Option<(alan_agent_protocol::continuity::DecisionRef, String)>,
+) -> bool {
     let Some((device, inode)) = current(store, boot, key, dir) else {
         store.toast.set(Some((STALE.into(), false)));
-        return;
+        return false;
     };
     store.desktop.resuming.set(None);
     store.desktop.dispatch.set(Some(ProjectStart {
@@ -63,9 +85,70 @@ pub(crate) fn choose_goal(
         inode,
         submission_id: crate::client::fresh_uuid_v4(),
         goal,
+        access: access.map(|a| a.as_str().into()),
+        saved_grant_id: None,
+        saved_grant_revision: None,
         interrupted,
     }));
     store.desktop.delegation.set(true);
+    true
+}
+
+/// Dispatch a single goal directly from Root when an active, unrevoked saved
+/// Host grant covers the exact destination and requested access level.
+pub(crate) fn start_autonomous(
+    store: Store,
+    boot: &str,
+    key: &str,
+    dir: &Path,
+    goal: String,
+    access: plan::PlanAccess,
+    grant_id: &str,
+) -> bool {
+    if store.quitting.get_untracked() || goal.trim().is_empty() || goal.len() > 4096 {
+        return false;
+    }
+    let Some((device, inode)) = current_for_grant(store, boot, key, dir, Some(grant_id)) else {
+        store.toast.set(Some((STALE.into(), false)));
+        return false;
+    };
+    let Some(revision) = store.saved_grants.with_untracked(|grants| {
+        let g = grants.iter().find(|g| g.id == grant_id)?;
+        let saved_access = if g.is_read_write() {
+            plan::PlanAccess::ReadWrite
+        } else {
+            plan::PlanAccess::ReadOnly
+        };
+        (!g.revoked && g.revision > 0 && g.canonical_path == dir && saved_access.covers(access))
+            .then_some(g.revision)
+    }) else {
+        store.toast.set(Some((STALE.into(), false)));
+        return false;
+    };
+    let label = crate::host_runner::project_label(dir);
+    let access_label = match access {
+        plan::PlanAccess::ReadOnly => "read-only",
+        plan::PlanAccess::ReadWrite => "read/write",
+    };
+    let start = ProjectStart {
+        boot_id: boot.into(),
+        project_key: key.into(),
+        directory: dir.into(),
+        device,
+        inode,
+        submission_id: crate::client::fresh_uuid_v4(),
+        goal,
+        access: Some(access.as_str().into()),
+        saved_grant_id: Some(grant_id.into()),
+        saved_grant_revision: Some(revision),
+        interrupted: None,
+    };
+    store.draft.set(String::new());
+    store
+        .toast
+        .set(Some((format!("Starting {label} ({access_label})…"), true)));
+    store.send(Intent::StartProject(Box::new(start)));
+    true
 }
 
 pub(super) fn render(store: Store, request: ProjectStart, route: Option<route::Review>) -> View {
@@ -100,6 +183,7 @@ pub(super) fn render(store: Store, request: ProjectStart, route: Option<route::R
     };
     let destination = request.directory.display().to_string();
     let label = crate::host_runner::project_label(&request.directory);
+    let read_only = request.access.as_deref() == Some("read_only");
     let send = move || {
         if !open.get_untracked()
             || store.quitting.get_untracked()
@@ -146,9 +230,11 @@ pub(super) fn render(store: Store, request: ProjectStart, route: Option<route::R
         }))
         .child(when(move || resuming, move || small(explanation.clone())))
         .child(mono(destination))
-        .child(small(
-            "Governed · Read/write access to this folder · Stay in Root",
-        ))
+        .child(small(if read_only {
+            "Governed · Read-only access to this folder · Stay in Root"
+        } else {
+            "Governed · Read/write access to this folder · Stay in Root"
+        }))
         .child(title(if resuming { "New message" } else { "Goal" }))
         .child(
             view()
@@ -215,7 +301,13 @@ impl Store {
             self.retire_question(target);
         }
         let label = crate::host_runner::project_label(&r.directory);
-        self.remember_start(&r.boot_id, &agent, &r.project_key, &r.directory);
+        self.remember_start_with_grant(
+            &r.boot_id,
+            &agent,
+            &r.project_key,
+            &r.directory,
+            r.saved_grant_id.clone(),
+        );
         let message = if saved {
             format!("{label} · {agent} started")
         } else {
@@ -226,7 +318,19 @@ impl Store {
         self.refresh_projects();
     }
 
+    #[cfg(test)]
     pub(crate) fn remember_start(&self, boot: &str, agent: &str, project: &str, dir: &Path) {
+        self.remember_start_with_grant(boot, agent, project, dir, None);
+    }
+
+    pub(crate) fn remember_start_with_grant(
+        &self,
+        boot: &str,
+        agent: &str,
+        project: &str,
+        dir: &Path,
+        grant_ref: Option<String>,
+    ) {
         self.scoped_workstreams.with(|list| {
             if !list.iter().any(|s| s.boot == boot && s.agent == agent) {
                 list.push(ScopedWorkstream {
@@ -235,7 +339,7 @@ impl Store {
                     dir: dir.into(),
                     posture: "governed".into(),
                     project_key: Some(project.into()),
-                    project_grant_ref: None,
+                    project_grant_ref: grant_ref,
                 });
             }
         });

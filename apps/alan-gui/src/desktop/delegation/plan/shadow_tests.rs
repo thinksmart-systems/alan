@@ -148,6 +148,7 @@ fn materialize_world(
                     namespace_path: format!("/mnt/grants/{grant_id}"),
                     canonical_path: dir.clone(),
                     access: access.clone(),
+                    revision: 1,
                     revoked: p.grant_revoked,
                 });
             }
@@ -664,6 +665,10 @@ fn p9_2_shadow_observer_has_zero_side_effects_and_preserves_shipped_root_behavio
             });
             list[0].snap.work = work;
         });
+        store
+            .desktop
+            .planning_mode
+            .set(super::PlanningMode::LegacyRulesOnly);
         store.projects.set(projects.clone());
         store.saved_grants.set(grants.clone());
 

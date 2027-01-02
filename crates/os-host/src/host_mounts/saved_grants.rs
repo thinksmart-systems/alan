@@ -26,6 +26,29 @@ use super::secret_guard::ensure_host_path_not_layer1_excluded;
 
 const STORE_VERSION: u32 = 1;
 
+/// Runtime grant ID suffix used when a `ReadWrite` saved grant is activated
+/// in narrowed `ReadOnly` mode so concurrent `:ro` and `:rw` processes never collide.
+pub(crate) const NARROWED_READ_ONLY_SUFFIX: &str = ".ro";
+
+pub(crate) fn narrowed_read_only_grant_id(id: &str) -> String {
+    format!("{id}{NARROWED_READ_ONLY_SUFFIX}")
+}
+
+/// Revoke a live Host mount grant and any narrowed read-only runtime projection
+/// derived from the same saved grant.
+pub(crate) fn revoke_live_grant_and_narrowed(
+    service: &HostMountService,
+    grant_id: &str,
+    actor: &str,
+) -> Result<()> {
+    let primary = service.revoke(grant_id, actor);
+    let narrowed = service.revoke(&narrowed_read_only_grant_id(grant_id), actor);
+    match (primary, narrowed) {
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(err), Err(_)) => Err(err),
+    }
+}
+
 /// Narrow ordinary `git push` rule saved inside a project delegation grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -255,34 +278,63 @@ impl SavedProjectGrantStore {
         service: &HostMountService,
         pid: Pid,
     ) -> Result<HostMountGrantRecord> {
+        self.activate_at_revision_with_access(id, revision, None, service, pid)
+    }
+
+    pub(crate) fn activate_at_revision_with_access(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        requested_access: Option<HostMountAccess>,
+        service: &HostMountService,
+        pid: Pid,
+    ) -> Result<HostMountGrantRecord> {
         let _guard = self.lock()?;
         let (grant, directory) = self.validated_directory(id)?;
         ensure!(
             revision.is_none_or(|r| r == grant.revision),
             "saved grant changed before activation"
         );
+        let effective_access = match (grant.access, requested_access) {
+            (HostMountAccess::ReadOnly, Some(HostMountAccess::ReadWrite)) => {
+                anyhow::bail!(
+                    "saved project grant `{id}` is read-only and cannot authorize read_write access"
+                );
+            }
+            (saved, None) => saved,
+            (_, Some(requested)) => requested,
+        };
         let export = native_export_checked(
             &grant.namespace_path,
             &grant.canonical_path,
-            grant.access,
+            effective_access,
             Some(&directory),
         )?;
-        let scopes = grant
-            .git_push_rules
-            .iter()
-            .map(|rule| GitPushDelegationScope {
-                grant_id: grant.id.clone(),
-                namespace_root: PathBuf::from(&grant.namespace_path),
-                remote: rule.remote.clone(),
-                branches: rule.branches.clone(),
-            })
-            .collect();
+        let runtime_grant_id = if effective_access != grant.access {
+            narrowed_read_only_grant_id(&grant.id)
+        } else {
+            grant.id.clone()
+        };
+        let scopes = if effective_access == HostMountAccess::ReadWrite {
+            grant
+                .git_push_rules
+                .iter()
+                .map(|rule| GitPushDelegationScope {
+                    grant_id: runtime_grant_id.clone(),
+                    namespace_root: PathBuf::from(&grant.namespace_path),
+                    remote: rule.remote.clone(),
+                    branches: rule.branches.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         service.grant_direct_with_scopes(
             pid,
-            grant.id,
+            runtime_grant_id,
             grant.label,
             grant.namespace_path,
-            grant.access,
+            effective_access,
             export,
             format!("saved-grant-rev-{}", grant.revision),
             scopes,

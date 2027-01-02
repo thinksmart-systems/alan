@@ -31,6 +31,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
                 namespace_path: "/mnt/host/a".into(),
                 canonical_path: PathBuf::from("/tmp/a"),
                 access: "rw".into(),
+                revision: 1,
                 revoked: false,
             },
             crate::cli_bridge::SavedGrantDto {
@@ -39,6 +40,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
                 namespace_path: "/mnt/host/revoked".into(),
                 canonical_path: PathBuf::from("/tmp/revoked"),
                 access: "ro".into(),
+                revision: 1,
                 revoked: true,
             },
         ]);

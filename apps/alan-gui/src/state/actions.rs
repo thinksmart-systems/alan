@@ -942,7 +942,15 @@ impl Store {
                 origin,
             } => {
                 if let Some((project, dir)) = origin {
-                    self.remember_start(&key, &agent, &project, &dir);
+                    let grant_ref = self.projects.with_untracked(|ps| {
+                        ps.iter()
+                            .find(|p| {
+                                p.project_key == project
+                                    && crate::state::same_dir(&p.canonical_root_path, &dir)
+                            })
+                            .and_then(|p| p.grant_ref.clone())
+                    });
+                    self.remember_start_with_grant(&key, &agent, &project, &dir, grant_ref);
                 }
                 self.follow_reply(key, agent, submission);
                 let message = if saved {

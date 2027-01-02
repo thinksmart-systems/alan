@@ -310,6 +310,9 @@ mod tests {
             inode: 2,
             submission_id: "input".into(),
             goal: String::new(),
+            access: None,
+            saved_grant_id: None,
+            saved_grant_revision: None,
             interrupted: None,
         };
         let update = Update::ProjectStarted(Box::new(request), "/agent/7".into(), true);
