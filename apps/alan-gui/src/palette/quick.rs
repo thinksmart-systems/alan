@@ -12,12 +12,12 @@ pub(super) fn agent_items(store: Store, out: &mut Vec<Item>) {
         }
         out.push(Item {
             label: "Copy terminal attach command".into(),
-            hint: chrome.shift_mod_key("C"),
+            hint: String::new(),
             command: Command::CopyAttach,
         });
         out.push(Item {
             label: "Stop the focused run".into(),
-            hint: chrome.mod_key("."),
+            hint: String::new(),
             command: Command::Stop,
         });
     }
