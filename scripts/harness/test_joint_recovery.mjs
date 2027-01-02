@@ -3,7 +3,7 @@ import test from "node:test";
 import fs from "node:fs";
 import { scoped, temp, write, records } from "./common.mjs";
 import { CHECKPOINT, HOLD, LIMITS, MODEL, TRACE, Observer } from "./joint_provider.mjs";
-import { TASKS, watch } from "./joint_recovery.mjs";
+import { TASKS, observe, watch } from "./joint_recovery.mjs";
 
 function fixture(name, fn) {
   test(name, () =>
@@ -66,4 +66,26 @@ fixture("write then restore remains visible", async (d, o, request, defer) => {
   write(p, "A");
   await new Promise((r) => setTimeout(r, 15));
   assert(changed());
+});
+
+fixture("a failed turn, failed stop and final write check all remain visible", async (d, obs, _, defer) => {
+  const project = d + "/project";
+  fs.mkdirSync(project);
+  obs.project = project;
+  const failedTurn = Error("fixture turn failed");
+  const call = async (method) => {
+    if (method === "start") return { boot_id: "boot", instance_id: "fixture" };
+    if (method === "stop") return { stopped: false };
+    assert.equal(method, "submit");
+    write(project + "/receipt-B.txt", "changed");
+    throw failedTurn;
+  };
+  await assert.rejects(observe(obs, defer, call, () => {}), (error) => {
+    assert(error instanceof AggregateError);
+    assert.equal(error.errors.length, 3);
+    assert.equal(error.errors[0], failedTurn);
+    assert.equal(error.errors[1].message, "stop");
+    assert.deepEqual(error.errors[2].actual, ["receipt-B.txt"]);
+    return true;
+  });
 });
