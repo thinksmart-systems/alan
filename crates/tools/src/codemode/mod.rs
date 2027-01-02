@@ -6,15 +6,32 @@
 
 mod broker;
 mod command;
+mod fixture;
 mod intelligence;
 mod limits;
+mod manifest;
 mod ops;
 mod propose;
 mod protocol;
+mod replay;
 mod sandbox;
 mod worker;
 
+pub use fixture::{
+    CaptureExampleRequest, CodemodeExample, ExampleExpectation, ExampleInputGap,
+    ExampleInputReader, ExampleOrigin, ExampleReadResult, ExampleRedactionRecord, FixtureNamespace,
+    capture_example, capture_example_from_namespace,
+};
 pub use limits::{CodemodeErrorCode, CodemodeLimits};
+pub use manifest::{
+    CodemodeEvaluationManifest, CodemodeExecutionMode, CodemodeManifestStats,
+    ManifestTaintProvenance, ObservedInputManifest, ProposalDigestSummary, sha256_hex,
+};
+pub use replay::{
+    CodemodeDiffReport, CodemodeDiffSummary, CodemodeReplayReport, CodemodeReplaySummary,
+    ExampleDiffResult, ExampleReplayResult, ExpectationCheck, JsonDiffEntry, JsonDiffKind,
+    OfflineGuarantees, OfflineReplayOutcome, OfflineReplayStats, offline_replay_limits,
+};
 pub use sandbox::WORKER_SUBCOMMAND_ARG;
 pub use worker::{maybe_run_worker, run_worker_stdio};
 
@@ -133,7 +150,7 @@ impl CodemodeTool {
                         ));
                     }
                     res = tokio::time::timeout_at(deadline, load_pure_source(ctx, &file)) => match res {
-                        Ok(Ok(source)) => source,
+                        Ok(Ok((resolved_path, source))) => (resolved_path, source),
                         Ok(Err((error_code, message))) => {
                             return Ok(finalize_error_envelope(
                                 ctx,
@@ -160,7 +177,8 @@ impl CodemodeTool {
                     },
                 };
                 CodemodeScript {
-                    code: source,
+                    code: source.1,
+                    source_ref: Some(source.0),
                     pure: true,
                     input: parsed.input,
                     keep_command: parsed.keep_command,
@@ -168,6 +186,7 @@ impl CodemodeTool {
             }
             None => CodemodeScript {
                 code: parsed.code,
+                source_ref: None,
                 pure: false,
                 input: Value::Null,
                 keep_command: false,
@@ -212,10 +231,42 @@ impl CodemodeTool {
         )
         .await
     }
+
+    /// Execute one async `aP` TypeScript script offline against a frozen [`CodemodeExample`].
+    pub async fn replay_example(
+        &self,
+        script: &str,
+        example: &CodemodeExample,
+        cancel: CancellationToken,
+    ) -> Result<ExampleReplayResult> {
+        replay::replay_example(self, script, example, cancel).await
+    }
+
+    /// Replay one async `aP` TypeScript revision across frozen [`CodemodeExample`]s.
+    pub async fn replay_examples(
+        &self,
+        script: &str,
+        examples: &[CodemodeExample],
+        cancel: CancellationToken,
+    ) -> Result<CodemodeReplayReport> {
+        replay::replay_examples(self, script, examples, cancel).await
+    }
+
+    /// Compare baseline and draft async `aP` TypeScript revisions offline across frozen examples.
+    pub async fn diff_revisions(
+        &self,
+        baseline_script: &str,
+        draft_script: &str,
+        examples: &[CodemodeExample],
+        cancel: CancellationToken,
+    ) -> Result<CodemodeDiffReport> {
+        replay::diff_revisions(self, baseline_script, draft_script, examples, cancel).await
+    }
 }
 
 pub(super) struct CodemodeScript {
     pub code: String,
+    pub source_ref: Option<String>,
     pub pure: bool,
     pub input: Value,
     pub keep_command: bool,
@@ -483,7 +534,7 @@ pub(super) fn precise(v: &Value) -> bool {
 async fn load_pure_source(
     ctx: &ToolContext,
     file: &str,
-) -> std::result::Result<String, (CodemodeErrorCode, String)> {
+) -> std::result::Result<(String, String), (CodemodeErrorCode, String)> {
     if !is_project_grant(&ctx.namespace_cwd) {
         return Err((
             CodemodeErrorCode::PathDenied,
@@ -511,7 +562,7 @@ async fn load_pure_source(
         )
     })?;
     validate_code(&source)?;
-    Ok(source)
+    Ok((resolved, source))
 }
 
 impl Tool for CodemodeTool {

@@ -108,10 +108,12 @@ pub(super) async fn handle_mcp_read_only(
 
     let ctx_for_taint = shared.ctx.clone();
     let canonical_for_taint = canonical.clone();
+    let observed_inputs_for_taint = std::sync::Arc::clone(&shared.observed_inputs);
     let mcp_tool_path = format!("/mnt/mcp/{server}/tools/{tool}");
     let record_taint = move || {
         ctx_for_taint.record_observed_mcp_call(&canonical_for_taint);
         ctx_for_taint.record_observed_read_path(&mcp_tool_path);
+        observed_inputs_for_taint.record(&mcp_tool_path, "mcp_tool", None, None);
     };
 
     let result = port

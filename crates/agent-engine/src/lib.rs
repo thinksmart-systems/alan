@@ -54,7 +54,7 @@ pub use config::{
     Config, ConfigSourceKind, LlmProvider, LoadedConfig, MemoryConfig, MemoryRoutingMode,
     PartialStreamRecoveryMode, StreamingMode,
 };
-pub use evidence::redact_secret_tokens;
+pub use evidence::{redact_evidence_payload, redact_secret_tokens};
 pub use file_tree::ProcessFileTree;
 pub use llm::{
     CompatibilityTier, GenerationRequest, GenerationResponse, InstructionRole, LlmClient,

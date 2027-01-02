@@ -70,6 +70,14 @@ impl NamespaceToolExecution {
         context.tool_runner.take_codemode_proposals(numeric_pid)
     }
 
+    fn take_codemode_evaluation_manifest(&self, pid: &str) -> Option<serde_json::Value> {
+        let context = self.tool_process_context.as_ref()?;
+        let numeric_pid = pid.parse::<u64>().ok()?;
+        context
+            .tool_runner
+            .take_codemode_evaluation_manifest(numeric_pid)
+    }
+
     pub(crate) fn execution_binding(&self) -> Option<crate::tools::ToolExecutionBinding> {
         let context = self.tool_process_context.as_ref()?;
         context.tool_runner.process_binding(context.pid)
@@ -453,6 +461,7 @@ impl NamespaceToolExecution {
                     let observed_read_paths = self.take_observed_reads(&pid);
                     let observed_mcp_calls = self.take_observed_mcp_calls(&pid);
                     let _ = self.take_codemode_proposals(&pid);
+                    let _ = self.take_codemode_evaluation_manifest(&pid);
                     let error = error.context(NamespaceToolProcessError {
                         category,
                         pid,
@@ -490,6 +499,7 @@ impl NamespaceToolExecution {
                 let observed_read_paths = self.take_observed_reads(&pid);
                 let observed_mcp_calls = self.take_observed_mcp_calls(&pid);
                 let _ = self.take_codemode_proposals(&pid);
+                let _ = self.take_codemode_evaluation_manifest(&pid);
                 let error = anyhow::Error::new(NamespaceToolProcessError {
                     category,
                     pid,
@@ -507,6 +517,7 @@ impl NamespaceToolExecution {
         let observed_read_paths = self.take_observed_reads(&pid);
         let observed_mcp_calls = self.take_observed_mcp_calls(&pid);
         let codemode_proposals = self.take_codemode_proposals(&pid);
+        let codemode_evaluation_manifest = self.take_codemode_evaluation_manifest(&pid);
         let action_exit_code = logical_tool_action_exit_code(&result);
         let native_receipt = self.tool_process_context.as_ref().and_then(|context| {
             context
@@ -538,6 +549,7 @@ impl NamespaceToolExecution {
                 ));
         }
         let mut taint_provenance = None;
+        let mut ingested_provenances = Vec::new();
         if let Some(evidence) = evidence {
             result_doc["call_id"] = serde_json::json!(evidence.call_id);
             result_doc["submission_id"] = serde_json::json!(evidence.submission_id);
@@ -560,18 +572,19 @@ impl NamespaceToolExecution {
             )?;
             let payload_success =
                 payload.get("success").and_then(serde_json::Value::as_bool) != Some(false);
-            let ingested = crate::runtime::tool_execution::collect_ingested_taint_provenances(
-                tool_name,
-                evidence.arguments,
-                evidence.capability,
-                evidence.current_cwd,
-                payload_success,
-                Some(&payload),
-                &observed_read_paths,
-                &observed_mcp_calls,
-                Some(self.agent_files.async_workstreams()),
-            );
-            if let Some(provenance) = ingested.into_iter().next() {
+            ingested_provenances =
+                crate::runtime::tool_execution::collect_ingested_taint_provenances(
+                    tool_name,
+                    evidence.arguments,
+                    evidence.capability,
+                    evidence.current_cwd,
+                    payload_success,
+                    Some(&payload),
+                    &observed_read_paths,
+                    &observed_mcp_calls,
+                    Some(self.agent_files.async_workstreams()),
+                );
+            if let Some(provenance) = ingested_provenances.first().cloned() {
                 result_doc["taint_provenance"] = serde_json::json!(&provenance);
                 taint_provenance = Some(provenance);
             }
@@ -583,6 +596,18 @@ impl NamespaceToolExecution {
             {
                 result_doc["read_only_context"] = serde_json::to_value(context)?;
             }
+        }
+        if tool_name == "codemode"
+            && let Some(manifest) = codemode_evaluation_manifest
+        {
+            let adapter = self
+                .execution_binding()
+                .and_then(|binding| binding.adapter());
+            result_doc["evaluation_manifest"] = finalize_codemode_evaluation_manifest(
+                manifest,
+                &ingested_provenances,
+                adapter.as_ref(),
+            );
         }
         if action_exit_code != result.exit_code
             && let Some(object) = result_doc.as_object_mut()
@@ -818,4 +843,31 @@ fn build_live_bash_result_doc(
         "presentation": presentation,
     })
     .to_string()
+}
+
+fn finalize_codemode_evaluation_manifest(
+    mut manifest: serde_json::Value,
+    ingested_provenances: &[crate::agent_machine::TaintProvenance],
+    adapter: Option<&Arc<dyn crate::tools::ToolExecutionAdapter>>,
+) -> serde_json::Value {
+    if !ingested_provenances.is_empty()
+        && let Some(obj) = manifest.as_object_mut()
+    {
+        obj.insert("tainted".to_string(), serde_json::Value::Bool(true));
+        let entry = obj
+            .entry("taint_provenance".to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if let Some(items) = entry.as_array_mut() {
+            for provenance in ingested_provenances {
+                let candidate = serde_json::json!({
+                    "kind": provenance.kind.as_str(),
+                    "source": provenance.source,
+                });
+                if !items.contains(&candidate) && items.len() < 32 {
+                    items.push(candidate);
+                }
+            }
+        }
+    }
+    super::super::codemode_proposals::project_and_redact_proposal_arguments(&manifest, adapter)
 }

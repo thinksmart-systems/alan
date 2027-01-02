@@ -112,7 +112,9 @@ pub(crate) fn payload_needs_projection(payload: &Value) -> bool {
         .unwrap_or(true)
 }
 
-pub(crate) fn redact_evidence_payload(payload: &Value) -> Value {
+/// Return a copy of a JSON payload with sensitive keys (`password`, `api_key`, `token`, etc.)
+/// and line-oriented credential patterns replaced by explicit redaction markers.
+pub fn redact_evidence_payload(payload: &Value) -> Value {
     let mut markers = Vec::new();
     redact_json_value(payload, &mut markers)
 }
