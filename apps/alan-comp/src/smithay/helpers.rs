@@ -383,6 +383,17 @@ impl SmithayCompState {
         }
         self.push_toplevel_popups(&mut out, &toplevels);
         if self.has_mapped_shell_window() {
+            // Keep any un-bridged external fallback windows (e.g. unsupported DMA-BUF formats)
+            // rendered and clickable in front of the fullscreen Board Shell window, while
+            // suppressing external toplevels that are actively exported into Board tiles.
+            out.extend(
+                toplevels
+                    .iter()
+                    .filter(|(surf, _, _)| {
+                        !self.is_shell_surface(surf) && !self.is_surface_exported(surf)
+                    })
+                    .cloned(),
+            );
             out.extend(self.bridged_gpu_child_subsurfaces(&toplevels));
             out.extend(
                 toplevels
@@ -410,6 +421,7 @@ impl SmithayCompState {
     ) {
         for (parent_surface, parent_rect, owner_output) in toplevels {
             let (base_x, base_y) = match self.tile_geometry_for_surface(parent_surface) {
+                Some(tile) if !tile.visible => continue,
                 Some(tile) => (tile.screen_x, tile.screen_y),
                 None => {
                     let parent_geom_loc = with_states(parent_surface, |states| {

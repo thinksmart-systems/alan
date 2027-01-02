@@ -157,17 +157,22 @@ impl SurfaceBridgeState {
                 .is_some_and(|st| st.tile.is_some())
     }
 
+    /// Return `true` when `window_id` is actively bridged (exported or queued for export) to the
+    /// connected `Board` Shell and should therefore be suppressed from native toplevel rendering.
+    pub fn is_window_exported(&self, window_id: &str) -> bool {
+        self.shell_connected
+            && self
+                .windows
+                .get(window_id)
+                .is_some_and(|st| st.exported || st.pending_export)
+    }
+
     /// Return the Shell-assigned [`TileGeometry`] for `window_id`, if any.
     pub fn tile_geometry(&self, window_id: &str) -> Option<TileGeometry> {
         if !self.shell_connected {
             return None;
         }
         self.windows.get(window_id).and_then(|st| st.tile)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_shell_connected_for_test(&mut self, connected: bool) {
-        self.shell_connected = connected;
     }
 
     #[cfg(test)]
@@ -178,6 +183,7 @@ impl SurfaceBridgeState {
         let (tx, rx) = mpsc::channel::<OutboundBridgeMsg>(capacity);
         let wake = Arc::new(AtomicBool::new(false));
         self.shell_connected = true;
+        self.last_lock_state = Some(LockState::Unlocked);
         self.out_tx = Some(tx);
         self.outbound_drain_wake = Some(Arc::clone(&wake));
         (rx, wake)
@@ -579,6 +585,14 @@ impl SmithayCompState {
             .is_some_and(|id| self.is_shell_window(id))
     }
 
+    /// Return `true` when `surface` is the root `wl_surface` of an external window currently
+    /// bridged into the connected `Board` Shell.
+    pub(crate) fn is_surface_exported(&self, surface: &WlSurface) -> bool {
+        self.surface_to_window
+            .get(&surface.id())
+            .is_some_and(|id| self.surface_bridge.is_window_exported(id))
+    }
+
     /// Return the full usable output `(WindowRect, Option<output_name>)` for a mapped Shell window
     /// while the `Board` Shell is connected, keeping `Board` fullscreen across the output.
     pub(crate) fn shell_fullscreen_rect(
@@ -776,6 +790,8 @@ impl SmithayCompState {
             extract_surface_frame_for_export(window_id, seq, surface, scale)
         };
         let Some((desc, fds, held_buffer)) = exported else {
+            self.remove_exported_window_if_needed(window_id);
+            self.sync_popup_anchors_to_bridge();
             return;
         };
 

@@ -332,7 +332,7 @@ impl SmithayCompState {
         }
         let mut out = Vec::new();
         for (parent_surface, _, owner_output) in toplevels {
-            if self.is_shell_surface(parent_surface) {
+            if self.is_shell_surface(parent_surface) || !self.is_surface_exported(parent_surface) {
                 continue;
             }
             let Some(tile) = self.tile_geometry_for_surface(parent_surface) else {
@@ -403,7 +403,7 @@ impl SmithayCompState {
     /// Reconcile and emit `PopupAnchor` updates for active `xdg_popup` surfaces belonging to
     /// external windows whenever popups map, reposition, destroy, or their parent tile moves.
     pub(crate) fn sync_popup_anchors_to_bridge(&mut self) {
-        if !self.surface_bridge.shell_connected {
+        if !self.surface_bridge.is_shell_connected() {
             return;
         }
         let mut current_popups: HashMap<String, PopupSurfaceState> = HashMap::new();
@@ -415,7 +415,8 @@ impl SmithayCompState {
             .collect();
 
         for (window_id, toplevel) in &self.mapped_toplevels {
-            if self.is_shell_window(window_id) {
+            if self.is_shell_window(window_id) || !self.surface_bridge.is_window_exported(window_id)
+            {
                 continue;
             }
             let parent_surface = toplevel.wl_surface();
