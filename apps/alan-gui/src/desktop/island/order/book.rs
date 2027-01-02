@@ -158,7 +158,7 @@ fn validate(rules: Rules) -> Option<Rules> {
     let mut seen = std::collections::BTreeSet::new();
     for lib in std::iter::once(&rules.library).chain(&rules.undo) {
         check_size(lib).ok()?;
-        lib.validate(true, &mut seen).ok()?;
+        lib.validate(Some(&mut seen)).ok()?;
     }
     Some(rules)
 }
@@ -248,32 +248,15 @@ impl Book {
         };
         rules
             .library
-            .validate(true, &mut std::collections::BTreeSet::new())
+            .validate(Some(&mut std::collections::BTreeSet::new()))
             .ok()?;
         rules.generation = rules.generation.checked_add(1)?;
         self.replace(next)
     }
 
-    #[allow(
-        dead_code,
-        reason = "Consumed by Phase 7 Slice 4 (P0.2b) live adoption wiring"
-    )]
-    pub(super) fn methods_at_generation(
-        &self,
-        expected_generation: u64,
-        library: Option<Library>,
-    ) -> Option<Self> {
-        (self.rules.generation == expected_generation)
-            .then(|| self.methods(library))
-            .flatten()
-    }
-
     fn replace(&self, next: Self) -> Option<Self> {
         check_size(&next.rules.library).ok()?;
-        next.rules
-            .library
-            .validate(false, &mut std::collections::BTreeSet::new())
-            .ok()?;
+        next.rules.library.validate(None).ok()?;
         let path = self.path.as_ref()?;
         fs::create_dir_all(path.parent()?).ok()?;
         let _lock = WriteLock::acquire(&path.with_extension("lock"))?;
@@ -386,7 +369,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("monitor-order.json");
         let open = || Book::open(Some(path.clone()));
-        let (dev, alpha, beta) = (
+        let (dev, a, b) = (
             SiteScope::Device,
             SiteScope::Project("Alpha".into()),
             SiteScope::Project("Beta".into()),
@@ -402,11 +385,11 @@ mod tests {
         let taught = open().write(Change::Teach(ex)).unwrap();
         let mut lib1 = Library::default();
         lib1.bind("Monitor", make(1), false).unwrap();
-        lib1.follow_site("Quick Open", "Monitor", dev).unwrap();
-        lib1.bind_scoped("Pinned", make(1), alpha, true).unwrap();
+        lib1.follow_site("Quick", "Monitor", dev).unwrap();
+        lib1.bind_scoped("Pinned", make(1), a, true).unwrap();
         lib1.pin_input("Manual", make(1)).unwrap();
         let rev = lib1.resolve("Monitor").unwrap().revision().unwrap();
-        lib1.fork("Forked", rev.clone(), "check".into(), make(5), beta)
+        lib1.fork("Forked", rev.clone(), "check".into(), make(5), b)
             .unwrap();
 
         let saved1 = taught.methods(Some(lib1.clone())).unwrap();
@@ -421,53 +404,52 @@ mod tests {
             Some(SiteScope::ExplicitInput)
         );
         assert_eq!(
-            re.rules.library.affected_sites("Monitor"),
-            ["Monitor", "Quick Open"]
+            re.rules.library.affected_sites("Quick"),
+            ["Monitor", "Quick"]
         );
 
         let mut lib2 = re.rules.library.clone();
         lib2.bind("Monitor", make(3), false).unwrap();
-        let saved2 = re
-            .methods_at_generation(re.rules.generation, Some(lib2))
-            .unwrap();
-        assert!(saved1.methods(Some(Library::default())).is_none());
-        assert!(
-            saved2
-                .methods_at_generation(saved1.rules.generation, Some(Library::default()))
-                .is_none()
-        );
-        assert_eq!(open(), saved2);
+        let saved2 = re.methods(Some(lib2)).unwrap();
+        assert!(saved1.methods(Some(Library::default())).is_none() && open() == saved2);
 
-        let mut broken = saved2.rules.library.clone();
-        broken.detach("Monitor");
-        assert!(saved2.methods(Some(broken)).is_none());
-        let bad_doc = json!({"source":null,"links":{"F":{"Fork":{"site_scope":{"Project":"/Users/x"},"origin_revision":"bad","origin_name":"check","program":make(1)}}}});
-        let bad: Library = serde_json::from_value(bad_doc).unwrap();
-        assert!(saved2.methods(Some(bad)).is_none());
+        let bads = [
+            json!({"source":null,"links":{"Q":{"Follow":{"site":"Missing"}}}}),
+            json!({"source":null,"links":{"F":{"Fork":{"site_scope":{"Project":"/Users/x"},"origin_revision":"bad","origin_name":"check","program":make(1)}}}}),
+        ];
+        for doc in bads {
+            let bad: Library = serde_json::from_value(doc).unwrap();
+            assert!(saved2.methods(Some(bad)).is_none());
+        }
         assert_eq!(open(), saved2);
 
         let raw = fs::read_to_string(&path).unwrap();
-        for s in [
+        let banned = [
             "grant_ref",
             "grant_id",
             "grant_token",
             "mount_path",
             "canonical_root_path",
             "/Users/",
-        ] {
-            assert!(!raw.contains(s), "unexpected `{s}`");
-        }
+        ];
+        assert!(banned.iter().all(|s| !raw.contains(s)));
         let undone = saved2.methods(None).unwrap();
         assert_eq!(undone.rules.generation, saved2.rules.generation + 1);
-        assert_eq!(undone.rules.library, lib1);
-        assert_eq!(undone.rules.examples, taught.rules.examples);
+        assert_eq!(
+            (&undone.rules.library, &undone.rules.examples),
+            (&lib1, &taught.rules.examples)
+        );
         assert_eq!(open(), undone);
+
+        let mut detached = undone.rules.library.clone();
+        detached.detach("Monitor");
+        let after = undone.methods(Some(detached)).unwrap();
+        assert_eq!(after.rules.library.status("Quick"), "Default");
 
         let mut tampered: serde_json::Value = serde_json::from_str(&raw).unwrap();
         tampered["library"]["links"]["Bad"] = json!({"Follow":{"site":"Bad"}});
         let bytes = serde_json::to_vec(&tampered).unwrap();
         fs::write(&path, &bytes).unwrap();
-        assert!(open().unavailable);
-        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(open().unavailable && fs::read(&path).unwrap() == bytes);
     }
 }

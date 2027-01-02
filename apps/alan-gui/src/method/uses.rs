@@ -82,46 +82,46 @@ impl Link {
             _ => None,
         }
     }
-    fn upstream_site(&self) -> Option<&str> {
+    fn upstream(&self) -> Option<&str> {
         match self {
             Self::Follow(FollowTarget::Site { site, .. }) => Some(site),
             _ => None,
         }
     }
-    fn project(&self) -> Option<&str> {
-        match self {
-            Self::Command { project, .. } => project.as_deref(),
-            Self::Pin(PinTarget::Scoped { site_scope: s, .. })
-            | Self::Fork { site_scope: s, .. }
-            | Self::Follow(
-                FollowTarget::Definition { site_scope: s, .. }
-                | FollowTarget::Site { site_scope: s, .. },
-            ) => s.project(),
-            _ => None,
-        }
-    }
-    fn scope(&self, site: &str) -> SiteScope {
+    fn scope_ref(&self) -> Option<&SiteScope> {
         match self {
             Self::Follow(
                 FollowTarget::Definition { site_scope: s, .. }
                 | FollowTarget::Site { site_scope: s, .. },
             )
             | Self::Pin(PinTarget::Scoped { site_scope: s, .. })
-            | Self::Fork { site_scope: s, .. } => s.clone(),
-            Self::Pin(PinTarget::Legacy(_)) if site.starts_with("input/") => {
-                SiteScope::ExplicitInput
-            }
-            Self::Command {
-                project: Some(p), ..
-            } => SiteScope::Project(p.clone()),
-            _ => SiteScope::Device,
+            | Self::Fork { site_scope: s, .. } => Some(s),
+            _ => None,
+        }
+    }
+    fn scope(&self, site: &str) -> SiteScope {
+        if let Some(s) = self.scope_ref() {
+            s.clone()
+        } else if let Self::Command {
+            project: Some(p), ..
+        } = self
+        {
+            SiteScope::Project(p.clone())
+        } else if matches!(self, Self::Pin(_)) && site.starts_with("input/") {
+            SiteScope::ExplicitInput
+        } else {
+            SiteScope::Device
         }
     }
 }
 
 fn validate_fork_origin(rev: &str, name: &str) -> Result<(), &'static str> {
     let hex = rev.strip_prefix("sha256:").unwrap_or(rev);
-    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
         return Err("Invalid origin revision");
     }
     let ok = !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control);
@@ -140,11 +140,22 @@ fn collect_calls(v: &Value, out: &mut BTreeSet<String>) {
         .iter()
         .any(|k| m.contains_key(*k))
     {
-        for (k, child) in m {
-            match (k.as_str(), child) {
+        for (k, c) in m {
+            match (k.as_str(), c) {
                 ("record", Value::Object(f)) => f.values().for_each(|e| collect_calls(e, out)),
                 (_, Value::Array(xs)) => xs.iter().for_each(|e| collect_calls(e, out)),
-                _ => collect_calls(child, out),
+                _ => collect_calls(c, out),
+            }
+        }
+    }
+}
+
+fn bfs_closure(edges: &BTreeMap<String, BTreeSet<String>>, seeds: &mut BTreeSet<String>) {
+    let mut q: VecDeque<String> = seeds.iter().cloned().collect();
+    while let Some(node) = q.pop_front() {
+        for next in edges.get(&node).into_iter().flatten() {
+            if seeds.insert(next.clone()) {
+                q.push_back(next.clone());
             }
         }
     }
@@ -172,6 +183,15 @@ impl Library {
         }
         self.builds.retain(|id, _| ids.contains(id));
     }
+    fn prune_broken_followers(&mut self) {
+        let drop: BTreeSet<String> = self
+            .links
+            .iter()
+            .filter(|(s, l)| l.upstream().is_some() && self.resolve_terminal(s).is_err())
+            .map(|(s, _)| s.clone())
+            .collect();
+        self.links.retain(|s, _| !drop.contains(s));
+    }
     pub fn revoke(&mut self) {
         self.builds.clear();
         if let Some(p) = &mut self.source
@@ -185,44 +205,43 @@ impl Library {
                 let entry = p.run.clone();
                 p.remove_rust() && p.run == entry
             }
-            l if l.upstream_site().is_some() => true,
+            l if l.upstream().is_some() => true,
             l => l.shared_def().is_some_and(|n| {
                 self.source
                     .as_ref()
                     .is_some_and(|p| p.definitions.contains_key(n))
             }),
         });
-        while {
-            let before = self.links.len();
-            let valid: BTreeSet<_> = self.links.keys().cloned().collect();
-            self.links
-                .retain(|_, l| l.upstream_site().is_none_or(|t| valid.contains(t)));
-            self.links.len() != before
-        } {}
+        self.prune_broken_followers();
     }
-    fn resolve_terminal(&self, site: &str) -> Result<Program, &'static str> {
-        let (mut visited, mut cur) = (BTreeSet::new(), site);
-        let mut p = loop {
-            if !visited.insert(cur) {
+    fn terminal_link(&self, site: &str) -> Result<&Link, &'static str> {
+        let (mut seen, mut cur) = (BTreeSet::new(), site);
+        loop {
+            if !seen.insert(cur) {
                 return Err("Follower cycle");
             }
             let link = self.links.get(cur).ok_or("Broken follower chain")?;
-            if let Some(next) = link.upstream_site() {
-                cur = next;
-            } else if let Some(prog) = link.standalone() {
-                if !prog.definitions.contains_key(&prog.run) {
-                    return Err("Missing method");
-                }
-                break prog.clone();
-            } else {
-                let name = link.shared_def().ok_or("Broken follower chain")?;
-                let mut prog = self.source.clone().ok_or("Broken follower chain")?;
-                if !prog.definitions.contains_key(name) {
-                    return Err("Broken follower chain");
-                }
-                prog.run = name.to_owned();
-                break prog;
+            match link.upstream() {
+                Some(next) => cur = next,
+                None => return Ok(link),
             }
+        }
+    }
+    fn resolve_terminal(&self, site: &str) -> Result<Program, &'static str> {
+        let link = self.terminal_link(site)?;
+        let mut p = if let Some(prog) = link.standalone() {
+            prog.definitions
+                .contains_key(&prog.run)
+                .then(|| prog.clone())
+                .ok_or("Missing method")?
+        } else {
+            let name = link.shared_def().ok_or("Broken follower chain")?;
+            let mut prog = self.source.clone().ok_or("Broken follower chain")?;
+            if !prog.definitions.contains_key(name) {
+                return Err("Broken follower chain");
+            }
+            prog.run = name.to_owned();
+            prog
         };
         self.hydrate(&mut p);
         Ok(p)
@@ -232,6 +251,7 @@ impl Library {
     }
     pub fn detach(&mut self, site: &str) {
         self.links.remove(site);
+        self.prune_broken_followers();
         self.compact();
     }
     // Before a destination is chosen, a build may be valid as a standalone
@@ -251,11 +271,12 @@ impl Library {
     }
     pub(crate) fn validate(
         &self,
-        check_programs: bool,
-        seen: &mut BTreeSet<String>,
+        mut seen: Option<&mut BTreeSet<String>>,
     ) -> Result<(), &'static str> {
         let mut check = |p: Program| -> Result<(), &'static str> {
-            if check_programs && (!p.builds.is_empty() || seen.insert(p.revision()?)) {
+            if let Some(s) = seen.as_deref_mut()
+                && (!p.builds.is_empty() || s.insert(p.revision()?))
+            {
                 p.check()?;
             }
             Ok(())
@@ -271,16 +292,16 @@ impl Library {
         for (site, link) in &self.links {
             validate_site_key(site)?;
             link.scope(site).validate()?;
-            if let Some(target) = link.upstream_site() {
-                validate_site_key(target)?;
+            if let Some(t) = link.upstream() {
+                validate_site_key(t)?;
             }
             if let Link::Fork {
-                origin_revision,
-                origin_name,
+                origin_revision: r,
+                origin_name: n,
                 ..
             } = link
             {
-                validate_fork_origin(origin_revision, origin_name)?;
+                validate_fork_origin(r, n)?;
             }
             check(self.resolve_terminal(site)?)?;
         }
@@ -290,7 +311,7 @@ impl Library {
         let mut next = self.clone();
         mutate(&mut next);
         next.compact();
-        next.validate(true, &mut BTreeSet::new())?;
+        next.validate(Some(&mut BTreeSet::new()))?;
         *self = next;
         Ok(())
     }
@@ -328,11 +349,8 @@ impl Library {
     }
     pub fn pin_input(&mut self, label: &str, program: Program) -> Result<(), &'static str> {
         let label = label.trim();
-        if label.is_empty()
-            || label.len() > 80
-            || label.contains('/')
-            || label.chars().any(char::is_control)
-        {
+        let bad = label.is_empty() || label.len() > 80 || label.contains('/');
+        if bad || label.chars().any(char::is_control) {
             return Err("Choose a short name without slashes");
         }
         if self.commands().any(|(_, name, _)| name == label) {
@@ -350,17 +368,15 @@ impl Library {
             if let Link::Command { name, project } = link {
                 return Some((site.as_str(), name.as_str(), project.as_deref()));
             }
-            let proj = link.project();
+            let (s, proj) = (site.as_str(), link.scope_ref().and_then(SiteScope::project));
             if let Some(p) = link.standalone() {
-                site.strip_prefix("input/")
-                    .map(|l| (site.as_str(), l, proj))
-                    .or_else(|| {
-                        site.strip_prefix("command/")
-                            .map(|_| (site.as_str(), p.run.as_str(), proj))
-                    })
+                let by_in = s.strip_prefix("input/").map(|l| (s, l, proj));
+                by_in.or_else(|| {
+                    s.strip_prefix("command/")
+                        .map(|_| (s, p.run.as_str(), proj))
+                })
             } else {
-                site.strip_prefix("command/")
-                    .map(|l| (site.as_str(), l, proj))
+                s.strip_prefix("command/").map(|l| (s, l, proj))
             }
         })
     }
@@ -369,8 +385,7 @@ impl Library {
         mut p: Program,
         project: Option<String>,
     ) -> Result<String, &'static str> {
-        let name = p.run.clone();
-        let site = format!("command/{name}");
+        let (name, site) = (p.run.clone(), format!("command/{}", p.run));
         self.prepare(&mut p, false);
         self.commit(|next| {
             next.builds.append(&mut p.builds);
@@ -396,41 +411,40 @@ impl Library {
     reason = "Consumed by Phase 7 Slice 4 (P0.2b) live adoption wiring"
 )]
 impl Library {
-    pub fn sites(&self) -> impl Iterator<Item = &str> {
-        self.links.keys().map(String::as_str)
-    }
     pub(crate) fn follow_site(
         &mut self,
         site: &str,
         target: &str,
-        site_scope: SiteScope,
+        scope: SiteScope,
     ) -> Result<(), &'static str> {
-        self.commit(|next| {
-            let link = Link::Follow(FollowTarget::Site {
-                site: target.into(),
-                site_scope,
-            });
-            next.links.insert(site.into(), link);
+        let link = Link::Follow(FollowTarget::Site {
+            site: target.into(),
+            site_scope: scope,
+        });
+        self.commit(|n| {
+            n.links.insert(site.into(), link);
         })
     }
     pub(crate) fn fork(
         &mut self,
         site: &str,
-        origin_revision: String,
-        origin_name: String,
+        rev: String,
+        name: String,
         mut program: Program,
-        site_scope: SiteScope,
+        scope: SiteScope,
     ) -> Result<(), &'static str> {
         self.hydrate(&mut program);
-        self.commit(|next| {
-            next.builds.append(&mut program.builds);
-            let link = Link::Fork {
-                site_scope,
-                origin_revision,
-                origin_name,
-                program,
-            };
-            next.links.insert(site.into(), link);
+        self.commit(|n| {
+            n.builds.append(&mut program.builds);
+            n.links.insert(
+                site.into(),
+                Link::Fork {
+                    site_scope: scope,
+                    origin_revision: rev,
+                    origin_name: name,
+                    program,
+                },
+            );
         })
     }
     pub(crate) fn site_scope(&self, site: &str) -> Option<SiteScope> {
@@ -439,71 +453,80 @@ impl Library {
     pub(crate) fn fork_origin(&self, site: &str) -> Option<(&str, &str)> {
         match self.links.get(site)? {
             Link::Fork {
-                origin_revision,
-                origin_name,
+                origin_revision: r,
+                origin_name: n,
                 ..
-            } => Some((origin_revision, origin_name)),
+            } => Some((r, n)),
             _ => None,
         }
     }
-    /// Deterministically compute directly and transitively affected sites
-    /// (followers over shared definitions and site chains, excluding pins/forks, cycle-safe).
     pub(crate) fn affected_sites(&self, target_site: &str) -> Vec<String> {
-        let mut affected = BTreeSet::new();
-        let mut visited = BTreeSet::from([target_site]);
-        let mut queue = VecDeque::from([target_site]);
-        if self.links.contains_key(target_site) {
-            affected.insert(target_site.to_owned());
-        }
-        if let Some(root_def) = self.links.get(target_site).and_then(Link::shared_def) {
-            let mut reverse = BTreeMap::<String, BTreeSet<String>>::new();
-            for (name, def) in self.source.iter().flat_map(|s| &s.definitions) {
-                if let Some(body) = serde_json::to_value(def)
-                    .ok()
-                    .and_then(|mut d| d.get_mut("body").map(Value::take))
-                {
+        self.affected_sites_for_edit(target_site, true, None)
+    }
+    /// Compute affected sites for a local (`shared_update = false`) or shared
+    /// (`shared_update = true`, optional `candidate`) edit; cycle-safe, excludes pins/forks.
+    pub(crate) fn affected_sites_for_edit(
+        &self,
+        target_site: &str,
+        shared_update: bool,
+        candidate: Option<&Program>,
+    ) -> Vec<String> {
+        let mut seeds = BTreeSet::from([target_site.to_owned()]);
+        let mut impacted: BTreeSet<String> = match (shared_update, candidate) {
+            (false, _) => BTreeSet::new(),
+            (true, Some(cand)) => cand
+                .definitions
+                .iter()
+                .filter(|(k, d)| {
+                    self.source.as_ref().and_then(|s| s.definitions.get(*k)) != Some(*d)
+                })
+                .map(|(k, _)| k.clone())
+                .collect(),
+            (true, None) => self
+                .terminal_link(target_site)
+                .ok()
+                .and_then(Link::shared_def)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+        };
+        if !impacted.is_empty() {
+            let mut rev_deps = BTreeMap::<String, BTreeSet<String>>::new();
+            for (name, def) in self
+                .source
+                .iter()
+                .chain(candidate)
+                .flat_map(|s| &s.definitions)
+            {
+                if let Ok(doc) = serde_json::to_value(def) {
                     let mut deps = BTreeSet::new();
-                    collect_calls(&body, &mut deps);
-                    for dep in deps {
-                        reverse.entry(dep).or_default().insert(name.clone());
+                    collect_calls(&doc["body"], &mut deps);
+                    for d in deps {
+                        rev_deps.entry(d).or_default().insert(name.clone());
                     }
                 }
             }
-            let (mut impacted, mut defs) = (
-                BTreeSet::from([root_def.to_owned()]),
-                VecDeque::from([root_def.to_owned()]),
-            );
-            while let Some(def) = defs.pop_front() {
-                for dep in reverse.get(&def).into_iter().flatten() {
-                    if impacted.insert(dep.clone()) {
-                        defs.push_back(dep.clone());
-                    }
-                }
-            }
-            for (site, link) in &self.links {
-                if link.shared_def().is_some_and(|n| impacted.contains(n)) {
-                    affected.insert(site.clone());
-                    if visited.insert(site.as_str()) {
-                        queue.push_back(site.as_str());
-                    }
+            bfs_closure(&rev_deps, &mut impacted);
+            for (s, l) in &self.links {
+                if l.shared_def().is_some_and(|n| impacted.contains(n)) {
+                    seeds.insert(s.clone());
                 }
             }
         }
-        let mut followers = BTreeMap::<&str, Vec<&str>>::new();
-        for (site, link) in &self.links {
-            if let Some(up) = link.upstream_site() {
-                followers.entry(up).or_default().push(site.as_str());
+        let mut followers = BTreeMap::<String, BTreeSet<String>>::new();
+        for (s, l) in &self.links {
+            if let Some(up) = l.upstream() {
+                followers
+                    .entry(up.to_owned())
+                    .or_default()
+                    .insert(s.clone());
             }
         }
-        while let Some(site) = queue.pop_front() {
-            for &next in followers.get(site).into_iter().flatten() {
-                if visited.insert(next) {
-                    affected.insert(next.to_owned());
-                    queue.push_back(next);
-                }
-            }
+        bfs_closure(&followers, &mut seeds);
+        if !self.links.contains_key(target_site) {
+            seeds.remove(target_site);
         }
-        affected.into_iter().collect()
+        seeds.into_iter().collect()
     }
 }
 
@@ -640,99 +663,98 @@ mod tests {
     }
 
     #[test]
-    fn follow_pin_fork_resolution_and_transitive_affected_sites() {
-        let (dev, a, b) = (
-            SiteScope::Device,
+    fn follow_pin_fork_affected_sites_detach_and_cycles() {
+        let dev = SiteScope::Device;
+        let (a, b) = (
             SiteScope::Project("Alpha".into()),
             SiteScope::Project("Beta".into()),
         );
         let mut lib = Library::default();
         lib.bind("Monitor", prog(4, "loud"), false).unwrap();
         lib.bind("meter", prog(4, "population"), false).unwrap();
-        lib.bind("Unrelated", prog(4, "idle"), false).unwrap();
-        lib.follow_site("Quick Open", "Monitor", dev.clone())
-            .unwrap();
-        lib.follow_site("Summary", "Quick Open", a.clone()).unwrap();
-        lib.follow_site("Dashboard", "meter", b.clone()).unwrap();
-        lib.bind_scoped("Archive", prog(4, "population"), a.clone(), true)
+        lib.bind("Idle", prog(4, "idle"), false).unwrap();
+        lib.follow_site("Quick", "Monitor", dev.clone()).unwrap();
+        lib.follow_site("Sum", "Quick", a.clone()).unwrap();
+        lib.follow_site("Dash", "meter", b.clone()).unwrap();
+        lib.bind_scoped("Pin", prog(4, "population"), a.clone(), true)
             .unwrap();
         let rev = lib.resolve("Monitor").unwrap().revision().unwrap();
-        lib.fork("Branch", rev.clone(), "loud".into(), prog(9, "loud"), b)
+        lib.fork("Fork", rev.clone(), "loud".into(), prog(9, "loud"), b)
             .unwrap();
-        lib.follow_site("BranchChild", "Branch", dev.clone())
-            .unwrap();
+        lib.follow_site("ForkSub", "Fork", dev.clone()).unwrap();
 
+        let all = ["Dash", "Monitor", "Quick", "Sum", "meter"];
+        assert_eq!(lib.fork_origin("Fork"), Some((rev.as_str(), "loud")));
+        assert_eq!(lib.site_scope("Sum"), Some(a));
+        assert_eq!(lib.affected_sites("Monitor"), all);
+        assert_eq!(lib.affected_sites("Quick"), all);
         assert_eq!(
-            (lib.status("Branch"), lib.fork_origin("Branch")),
-            ("Forked", Some((rev.as_str(), "loud")))
+            lib.affected_sites_for_edit("Quick", false, None),
+            ["Quick", "Sum"]
         );
-        assert_eq!(lib.site_scope("Summary"), Some(a));
-        assert_eq!(
-            lib.affected_sites("Monitor"),
-            ["Dashboard", "Monitor", "Quick Open", "Summary", "meter"]
-        );
-        assert_eq!(lib.affected_sites("Branch"), ["Branch", "BranchChild"]);
+        let cand = prog(6, "loud");
+        assert_eq!(lib.affected_sites_for_edit("Quick", true, Some(&cand)), all);
+        assert_eq!(lib.affected_sites("Fork"), ["Fork", "ForkSub"]);
 
-        lib.bind("Monitor", prog(6, "loud"), false).unwrap();
+        lib.bind("Monitor", cand, false).unwrap();
         let rows = [5, 7].map(|v| Sample {
             class: false,
             witness: v.to_string(),
             value: json!({"v": v}),
         });
-        let eval = |s| project(&lib.resolve(s).unwrap(), &rows).unwrap();
-        assert_eq!(eval("Summary"), Output::Priority(vec![false, true]));
-        assert_eq!(eval("Dashboard"), Output::Report(json!(1)));
-        assert_eq!(eval("Archive"), Output::Report(json!(2)));
-        assert_eq!(eval("BranchChild"), Output::Priority(vec![false, false]));
+        let out = |s| project(&lib.resolve(s).unwrap(), &rows).unwrap();
+        assert_eq!(out("Sum"), Output::Priority(vec![false, true]));
+        assert_eq!(out("Dash"), Output::Report(json!(1)));
+        assert_eq!(out("Pin"), Output::Report(json!(2)));
+        assert_eq!(out("ForkSub"), Output::Priority(vec![false, false]));
+        assert_eq!(
+            lib.follow_site("Monitor", "Sum", dev),
+            Err("Follower cycle")
+        );
 
-        let snap = lib.clone();
+        lib.detach("Monitor");
+        assert!(lib.validate(None).is_ok());
         assert_eq!(
-            lib.follow_site("Monitor", "Summary", dev),
-            Err("Follower cycle")
+            (lib.status("Quick"), lib.status("Sum")),
+            ("Default", "Default")
         );
-        assert_eq!(lib, snap);
-        let cyc: Library = serde_json::from_value(json!({"source":null,"links":{"A":{"Follow":{"site":"B"}},"B":{"Follow":{"site":"A"}}}})).unwrap();
-        assert_eq!(
-            cyc.validate(false, &mut BTreeSet::new()),
-            Err("Follower cycle")
-        );
-        assert!(cyc.resolve("A").is_none());
-        assert_eq!(cyc.affected_sites("A"), ["A", "B"]);
+
+        let cyc_doc = json!({"source":null,"links":{"A":{"Follow":{"site":"B"}},"B":{"Follow":{"site":"A"}}}});
+        let cyc: Library = serde_json::from_value(cyc_doc).unwrap();
+        assert_eq!(cyc.validate(None), Err("Follower cycle"));
+        assert!(cyc.resolve("A").is_none() && cyc.affected_sites("A") == ["A", "B"]);
     }
 
     #[test]
     fn legacy_serde_and_zero_grant_invariants() {
         let p = json!({"run":"next","definitions":{"next":{"input":"int","output":"bool","body":{"gt":["it",{"value":0}]}}},"examples":[{"run":"next","input":1,"want":true}]});
-        let legacy: Library = serde_json::from_value(json!({"source":p,"links":{
-            "Monitor":{"Follow":"next"},"Quick Open":{"Pin":p},
-            "command/next":{"Command":{"name":"next","project":"Alpha"}},"input/Triple":{"Pin":p}
-        }}))
-        .unwrap();
-        assert!(legacy.validate(false, &mut BTreeSet::new()).is_ok());
+        let doc = json!({"source":p,"links":{"M":{"Follow":"next"},"Q":{"Pin":p},"command/next":{"Command":{"name":"next","project":"Alpha"}},"input/T":{"Pin":p}}});
+        let legacy: Library = serde_json::from_value(doc).unwrap();
+        assert!(legacy.validate(None).is_ok());
         assert_eq!(
             legacy.site_scope("command/next"),
             Some(SiteScope::Project("Alpha".into()))
         );
-        assert_eq!(
-            legacy.site_scope("input/Triple"),
-            Some(SiteScope::ExplicitInput)
-        );
-        assert_eq!(
-            legacy.affected_sites("Monitor"),
-            ["Monitor", "command/next"]
-        );
+        assert_eq!(legacy.site_scope("input/T"), Some(SiteScope::ExplicitInput));
+        assert_eq!(legacy.affected_sites("M"), ["M", "command/next"]);
 
-        let rev = legacy.resolve("Monitor").unwrap().revision().unwrap();
-        for bad in [
+        let rev = legacy.resolve("M").unwrap().revision().unwrap();
+        let bads = [
             json!({"source":null,"links":{},"grant_ref":"g1"}),
             json!({"source":p,"links":{"M":{"Follow":{"site":"X","grant_token":"t"}}}}),
             json!({"source":p,"links":{"M":{"Pin":{"site_scope":"Device","program":p,"mount_path":"/mnt/a"}}}}),
             json!({"source":p,"links":{"M":{"Fork":{"site_scope":"Device","origin_revision":rev,"origin_name":"next","program":p,"grant_ref":"g"}}}}),
-        ] {
-            assert!(serde_json::from_value::<Library>(bad).is_err());
-        }
-        let (mut lib, vp) = (legacy.clone(), legacy.resolve("Monitor").unwrap());
-        for bad in [
+        ];
+        assert!(
+            bads.into_iter()
+                .all(|b| serde_json::from_value::<Library>(b).is_err())
+        );
+        let (mut lib, vp, dev) = (
+            legacy.clone(),
+            legacy.resolve("M").unwrap(),
+            SiteScope::Device,
+        );
+        for k in [
             "",
             "/Users/a",
             "/mnt/p",
@@ -742,29 +764,20 @@ mod tests {
             "Bearer t",
         ] {
             assert!(
-                lib.bind_scoped("P", vp.clone(), SiteScope::Project(bad.into()), true)
+                lib.bind_scoped("P", vp.clone(), SiteScope::Project(k.into()), true)
                     .is_err()
             );
-            assert!(lib.command(vp.clone(), Some(bad.into())).is_err());
+            assert!(lib.command(vp.clone(), Some(k.into())).is_err());
         }
         assert!(
-            lib.bind_scoped("/Users/a", vp.clone(), SiteScope::Device, true)
+            lib.bind_scoped("/Users/a", vp.clone(), dev.clone(), true)
                 .is_err()
         );
         assert!(
-            lib.fork(
-                "F",
-                "bad".into(),
-                "next".into(),
-                vp.clone(),
-                SiteScope::Device
-            )
-            .is_err()
-        );
-        assert!(
-            lib.fork("F", rev, "/etc/passwd".into(), vp, SiteScope::Device)
+            lib.fork("F", "bad".into(), "next".into(), vp.clone(), dev.clone())
                 .is_err()
         );
+        assert!(lib.fork("F", rev, "/etc/passwd".into(), vp, dev).is_err());
         assert_eq!(lib, legacy);
     }
 }

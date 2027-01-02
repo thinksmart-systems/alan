@@ -21,10 +21,15 @@ pub(crate) enum SiteScope {
 
 impl SiteScope {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        match self {
-            Self::Project(k) => validate_project_key(k),
-            _ => Ok(()),
-        }
+        let Self::Project(k) = self else {
+            return Ok(());
+        };
+        let b = k.as_bytes();
+        let ok = !b.is_empty() && b.len() <= 128 && b[0].is_ascii_alphanumeric();
+        let ok = ok
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(c));
+        ok.then_some(()).ok_or("Invalid project key")
     }
     pub(crate) fn project(&self) -> Option<&str> {
         match self {
@@ -38,19 +43,9 @@ pub(crate) fn is_path_or_uri(s: &str) -> bool {
     s.starts_with(['/', '~', '.']) || ["//", "..", "\\", "://"].iter().any(|p| s.contains(p))
 }
 
-fn validate_project_key(key: &str) -> Result<(), &'static str> {
-    let b = key.as_bytes();
-    let ok = !b.is_empty() && b.len() <= 128 && b[0].is_ascii_alphanumeric();
-    (ok && b
-        .iter()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
-    .then_some(())
-    .ok_or("Invalid project key")
-}
-
-pub(crate) fn validate_site_key(site: &str) -> Result<(), &'static str> {
-    let ok = !site.is_empty() && site.len() <= 128 && site.trim() == site;
-    (ok && !site.chars().any(char::is_control) && !is_path_or_uri(site))
+pub(crate) fn validate_site_key(s: &str) -> Result<(), &'static str> {
+    let ok = !s.is_empty() && s.len() <= 128 && s.trim() == s && !s.chars().any(char::is_control);
+    (ok && !is_path_or_uri(s))
         .then_some(())
         .ok_or("Invalid site key")
 }
